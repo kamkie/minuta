@@ -3364,12 +3364,18 @@ fn taken(read: std::time::Instant, muted: Option<bool>) -> Reading {
 /// A whole recording with the real Teams thread at its real pace. The script lists
 /// how long each reading takes and its value. Also tells whether the computer kept
 /// that pace.
+fn clock(end: u64, arrived: std::time::Instant) -> Clock {
+    let mut clock = Clock::new(arrived);
+    clock.origins.clear();
+    clock.hear(end, arrived);
+    clock
+}
 async fn recorded_with_teams(
     script: &[(u64, Option<bool>)],
     speech: (u64, u64),
     end: u64,
     early: bool,
-) -> (Vec<(bool, bool, bool)>, bool) {
+) -> (Vec<(bool, bool, bool)>, Duration) {
     let take = Take::new("gemini-transcribe-live-1");
     let (address, server) = leveled(0, true).await;
     let (release, wait) = gate();
@@ -3405,6 +3411,16 @@ async fn recorded_with_teams(
         let pcm = vec![if loud { 3000 } else { 0 }; 1200];
         tx.send(Packet { source: 0, ms, pcm }).unwrap();
     }
+    {
+        // Nothing is shown or saved before a reading covers it.
+        let c = take.feed.lock().unwrap();
+        let saved = std::fs::read_to_string(dir.join("transcript.txt")).unwrap_or_default();
+        let shown = saved.contains("Level") || c.transcript().contains("Level");
+        assert!(
+            !shown || c.mute.sampled >= speech.1,
+            "{script:?} {speech:?}"
+        );
+    }
     drop(tx);
     release.send_replace(true);
     timeout(Duration::from_secs(12), worker)
@@ -3425,7 +3441,7 @@ async fn recorded_with_teams(
             .zip(&rows)
             .all(|(s, row)| s.private_audio == row.1)
     );
-    (rows, behind < Duration::from_millis(100))
+    (rows, behind)
 }
 
 // A reading takes a while. It can begin before Stop and finish after it, and
@@ -3436,7 +3452,7 @@ async fn every_teams_reading_counts_even_if_it_finishes_after_stop() {
     const HELD: (bool, bool, bool) = (true, true, false);
     const COMMAND: (bool, bool, bool) = (true, true, true);
     let (on, muted) = (Some(false), Some(true));
-    let mut runs = vec![];
+    let (mut cases, mut runs) = (vec![], vec![]);
     // Readings start 700 ms after the one before has finished.
     for (name, script, speech, end, treatment) in [
         // The first reading ends at 1375 ms, after Stop. The next one is open.
@@ -3524,15 +3540,45 @@ async fn every_teams_reading_counts_even_if_it_finishes_after_stop() {
             HELD,
         ),
         ("muted", vec![(0, muted)], (900, 1300), 2300, COMMAND),
+        (
+            "muted, lost",
+            vec![(0, muted), (0, None)],
+            (650, 700),
+            700,
+            HELD,
+        ),
         ("open", vec![(0, on)], (900, 1300), 2300, PUBLIC),
     ] {
+        cases.push((name.to_owned(), script, speech, end, treatment));
+    }
+    // One packet or a few, right at the start or right before Stop.
+    for (length, gap) in [(50, 0), (100, 0), (300, 0), (50, 50), (50, 100)] {
+        for (value, treatment) in [(muted, HELD), (on, PUBLIC)] {
+            let script = vec![(1000, value), (80, on)];
+            let speech = (gap, gap + length);
+            cases.push((format!("start {value:?}"), script, speech, 1000, treatment));
+            // No reading follows the third one before Minuta gives up.
+            let script = vec![(0, value), (0, value), (0, value), (3500, value)];
+            let speech = (2200 - gap - length, 2200 - gap);
+            cases.push((format!("end {value:?}"), script, speech, 2200, HELD));
+        }
+    }
+    cases.push(("end".into(), vec![(0, on)], (2150, 2200), 2200, PUBLIC));
+    for (name, script, speech, end, treatment) in cases {
         for early in [true, false] {
-            let script = script.clone();
+            let (name, script) = (name.clone(), script.clone());
             runs.push(async move {
-                let (rows, paced) = recorded_with_teams(&script, speech, end, early).await;
-                // A reading that comes too late on a busy computer holds speech back.
-                if paced || treatment == HELD {
-                    assert_eq!(rows, [treatment; 2], "{name} {early}");
+                let (rows, behind) = recorded_with_teams(&script, speech, end, early).await;
+                // On a busy computer a late reading holds speech back. Audio that is
+                // more than a second late can no longer be told from a pause.
+                let limit = if treatment == HELD {
+                    Clock::LAG_MS
+                } else {
+                    100
+                };
+                if behind < Duration::from_millis(limit) {
+                    let run = (name, speech, early, behind);
+                    assert_eq!(rows, [treatment; 2], "{run:?}");
                 }
             });
         }
@@ -3625,7 +3671,10 @@ async fn captions_without_mute_evidence_stay_private_through_stop() {
                     for ms in (0..=3150).step_by(50) {
                         if let Some(muted) = before.filter(|_| ms % 700 == 0 && ms <= 2100) {
                             let reading = taken(at(ms), Some(muted));
-                            take.feed.lock().unwrap().read_mute(reading, ms, at(ms));
+                            take.feed
+                                .lock()
+                                .unwrap()
+                                .read_mute(reading, &clock(ms + 50, at(ms)));
                         }
                         let loud = (2450..2750).contains(&ms);
                         let pcm = vec![if loud { 3000 } else { 0 }; 1200];
@@ -3644,9 +3693,9 @@ async fn captions_without_mute_evidence_stay_private_through_stop() {
                     });
                     let mut c = take.feed.lock().unwrap();
                     if let Some(last) = last {
-                        c.read_mute(last, 3150, at(3150));
+                        c.read_mute(last, &clock(3200, at(3150)));
                     }
-                    c.finish_mute(3150);
+                    c.finish_mute(3200);
                     c.checkpoint(dir);
                 };
                 let (result, ()) = tokio::join!(run, feed);
@@ -3680,7 +3729,7 @@ fn audio_before_the_first_mute_reading_waits_for_it() {
         c.spans.insert((200, 0), (1000, 0));
         c.insert_language(200, 0, "Early words.", None);
         assert!(c.transcript().is_empty() && c.turns().is_empty());
-        assert!(c.read_mute(taken(at(1200), muted), 1500, at(1500)));
+        assert!(c.read_mute(taken(at(1200), muted), &clock(1500, at(1500))));
         assert_eq!(c.mic_label(200), treatment.0, "{muted:?}");
         assert_eq!(c.may_command(200), treatment.1);
         let speech = meeting_speech(&c.transcript()).contains("Early");
@@ -3721,7 +3770,7 @@ async fn speech_between_an_open_and_a_muted_reading_is_private() {
                             let read = ms - 200;
                             let reading = taken(at(read), Some(read >= 3000));
                             let mut c = take.feed.lock().unwrap();
-                            if c.read_mute(reading, ms, at(ms)) {
+                            if c.read_mute(reading, &clock(ms + 50, at(ms))) {
                                 c.checkpoint(dir);
                             }
                         }
@@ -3752,20 +3801,102 @@ async fn speech_between_an_open_and_a_muted_reading_is_private() {
 fn a_mute_sample_during_a_pause_covers_the_last_packet() {
     let arrived = std::time::Instant::now() + Duration::from_secs(10);
     let ms = Duration::from_millis;
-    assert_eq!(sampled_at(5000, arrived, arrived - ms(700)), 4300);
-    assert_eq!(sampled_at(5000, arrived, arrived + ms(20)), 5020);
-    assert_eq!(sampled_at(5000, arrived, arrived + ms(9000)), 5050);
+    assert_eq!(clock(5050, arrived).earliest(arrived - ms(700)), 4350);
+    assert_eq!(clock(5050, arrived).earliest(arrived + ms(20)), 5050);
+    assert_eq!(clock(5050, arrived).earliest(arrived + ms(9000)), 5050);
+    // Nothing has been heard yet.
+    assert_eq!(clock(0, arrived).earliest(arrived + ms(500)), 0);
     for muted in [false, true] {
         // The mute may have begun before the pause, right after the last sample.
         let mut history = MuteHistory::default();
-        history.observe(4300, Some((arrived - ms(700), false)));
-        assert!(!history.settled(5050));
+        history.observe(4350, Some((arrived - ms(700), false)));
+        assert!(history.settled(4350) && !history.settled(4351));
         let at = arrived + ms(700);
-        history.observe(sampled_at(5000, arrived, at), Some((at, muted)));
-        assert!(history.settled(5050));
+        history.observe(clock(5050, arrived).earliest(at), Some((at, muted)));
+        assert!(history.settled(5050) && !history.settled(5051));
         assert!(!history.touches(4000, 4350));
         assert_eq!(history.touches(4000, 5050), muted);
     }
+}
+
+// Packets that arrive late were captured on time. After a pause the clock is behind
+// for good, so that is soon taken as normal.
+#[test]
+fn late_packets_and_pauses_do_not_move_the_end_of_a_mute() {
+    let start = std::time::Instant::now() + Duration::from_secs(10);
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut clock = Clock::new(start);
+    // Nothing has arrived yet.
+    assert_eq!(clock.latest(at(700)), 700);
+    for ms in (50..=5000).step_by(50) {
+        clock.hear(ms, at(ms + 100));
+    }
+    assert_eq!(clock.latest(at(5000)), 4900);
+    // The next 600 ms arrive together.
+    assert_eq!(clock.latest(at(5600)), 5500);
+    clock.hear(5600, at(5900));
+    assert_eq!(clock.latest(at(5600)), 5500);
+    assert_eq!(clock.earliest(at(5600)), 5300);
+    // Recording is paused for ten seconds.
+    assert_eq!(clock.latest(at(12000)), 6600);
+    for ms in (5650..=6000).step_by(50) {
+        clock.hear(ms, at(ms + 10_100));
+    }
+    assert_eq!(clock.latest(at(16_000)), 5900);
+}
+
+// Every packet is described from its first to its last sample.
+#[test]
+fn mute_evidence_covers_whole_packets() {
+    let start = std::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    // Without a sample not even the first packet is known.
+    let mut history = MuteHistory {
+        tracked: true,
+        ..Default::default()
+    };
+    for end in [1, 50, 100] {
+        assert!(!history.settled(end));
+    }
+    history.observe(0, Some((at(0), true)));
+    assert!(!history.settled(50));
+    history.observe(1500, Some((at(1500), true)));
+    for (from, to, muted) in [(1400, 1500, true), (1450, 1500, true), (1450, 1550, false)] {
+        assert_eq!(history.inside(from, to), muted, "{from}");
+        assert_eq!(history.settled(to), muted, "{from}");
+    }
+    // The signal ends with the packet that begins at 1650 ms.
+    history.observe(1650, None);
+    for from in [1500, 1550, 1600, 1650] {
+        assert!(history.touches(from, from + 50), "{from}");
+        assert!(!history.inside(from, from + 50), "{from}");
+        assert!(!history.covers(from, from + 50), "{from}");
+    }
+    assert!(!history.touches(1700, 1750));
+}
+
+// A mute found by a slow reading is confirmed late, but saved audio from the
+// beginning of that reading is never transcribed again.
+#[test]
+fn saved_audio_is_excluded_from_the_start_of_the_first_muted_reading() {
+    let arrived = std::time::Instant::now() + Duration::from_secs(10);
+    let ago = |ms| arrived - Duration::from_millis(ms);
+    let mut c = Captions::default();
+    c.mute.tracked = true;
+    c.read_mute(taken(ago(2000), Some(false)), &clock(3000, arrived));
+    let reading = Reading::Taken {
+        read: ago(1000),
+        done: ago(400),
+        muted: Some(true),
+    };
+    c.read_mute(reading, &clock(3000, arrived));
+    assert_eq!(c.mute.exclusions(2100, 2200), [(2000, 2650)]);
+    assert_eq!(c.mute.intervals, [(2600, 2600)]);
+    assert!(c.mute.touches(1000, 2600) && !c.mute.inside(2500, 2600));
+    // Packets arrive late, so words spoken just before the mute ended may still
+    // follow the last packet that the open reading saw.
+    c.read_mute(taken(arrived, Some(false)), &clock(3000, arrived));
+    assert!(c.mute.touches(3150, 3200) && !c.mute.touches(3200, 3250));
 }
 
 // Room noise is sent on both sides of every mute and must not hide anything.
