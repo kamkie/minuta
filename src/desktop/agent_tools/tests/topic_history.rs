@@ -314,3 +314,259 @@ fn reasked_question_moves_all_quotes_on_split() {
 fn reasked_question_moves_all_quotes_on_undo() {
     reasked(true);
 }
+
+#[test]
+fn repeated_citation_through_either_alias_preserves_an_independent_answer() {
+    for alias in [0usize, 1] {
+        let mut live = aligned(&["When?", "941", "942", "Confirmed 942"]);
+        let [a, b] = topics(&mut live);
+        let ids = [&a, &b].map(|topic| ask(&mut live, topic, "When?", "year", 1));
+        apply(&mut live, answer(&ids[0], 2, "941"));
+        apply(&mut live, answer(&ids[1], 3, "942"));
+        apply(&mut live, summary(&a, "Beam 941"));
+        merge_topics(&mut live, &a, &b);
+        apply(&mut live, answer(&ids[alias], 4, "942"));
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        merge::undo(&mut live.topics).unwrap();
+        for (topic, known, turn) in [(&a, "941", 2), (&b, "942", 4)] {
+            let item = live.topic(topic);
+            assert_eq!(item.questions[0].known, known);
+            assert_eq!(item.questions[0].answer.as_ref().unwrap()["turn_id"], turn);
+            assert_eq!(item.fields["evidence"]["turn_id"], turn);
+        }
+        assert_eq!(live.topic(&a).fields["summary"], "Beam 941");
+        assert!(
+            live.topic(&a).fields["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["turn_id"] != 4)
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn undo_keeps_the_answer_behind_a_new_open_question(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{
+        desktop::{
+            A,
+            tests::{Fixture, ID},
+        },
+        store,
+    };
+    use gpui_kit::test::TestWindowExt;
+    let mut live = aligned(&["When?", "Where?", "Hill Fort", "Who?", "943"]);
+    let [a, b] = topics(&mut live);
+    let date = ask(&mut live, &a, "When?", "date", 1);
+    let site = ask(&mut live, &b, "Where?", "site", 2);
+    apply(&mut live, answer(&site, 3, "Hill Fort"));
+    ask(&mut live, &b, "Who?", "owner", 4);
+    merge_topics(&mut live, &a, &b);
+    apply(&mut live, answer(&date, 5, "943"));
+    let f = Fixture::new(cx, false);
+    f.resize(cx, 1360., 1300.);
+    let dir = cx.update(|cx| f.entity().read(cx).backend.root.join(ID));
+    store::recover_transcript(&dir, &live.transcript).unwrap();
+    store::save_turns(&dir, &live.rows).unwrap();
+    store::save_topics(&dir, &live.topics).unwrap();
+    f.run(cx, |v, w, cx| {
+        v.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+    });
+    f.until(cx, |v| v.pending == 0);
+    f.run(cx, |_, w, cx| {
+        w.click("UndoMerge", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("spoken-answer-1-0").label(), Some("Hill Fort"));
+    });
+    live.topics = store::topics(&dir).unwrap();
+    let card = live.topic(&b);
+    assert_eq!(card.questions[0].known, "Hill Fort");
+    assert_eq!(card.questions[1].state, AnswerState::Open);
+    assert_eq!(card.detail, "Hill Fort");
+    assert_eq!(card.fields["evidence"]["turn_id"], 3);
+    check_export(&live);
+}
+
+#[test]
+fn withdrawing_one_shared_citation_keeps_the_other_answer_in_the_export() {
+    use crate::store;
+    let mut live = aligned(&["Who owns the rollout?", "Who is on call?", "Ada"]);
+    let [a, _] = topics(&mut live);
+    let owner = ask(&mut live, &a, "Who owns the rollout?", "owner", 1);
+    let call = ask(&mut live, &a, "Who is on call?", "call", 2);
+    apply(&mut live, answer(&owner, 3, "Ada"));
+    apply(&mut live, answer(&call, 3, "Ada"));
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":owner,"state":"open"}),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20261214120000999".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::recover_transcript(dir, &live.transcript).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    live.topics = store::topics(dir).unwrap();
+    let card = live.topic(&a);
+    assert_eq!(card.questions[0].state, AnswerState::Open);
+    assert_eq!(card.questions[1].known, "Ada");
+    assert_eq!(card.detail, "Ada");
+    assert_eq!(card.fields["known"], "Ada");
+    assert_eq!(card.fields["evidence"]["turn_id"], 3);
+    assert!(
+        card.fields["timeline"][2]["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["question_id"] == owner)
+    );
+    store::export(dir).unwrap();
+    assert!(
+        std::fs::read_to_string(dir.join("Minuta.md"))
+            .unwrap()
+            .contains("  - Ada")
+    );
+}
+
+#[test]
+fn same_turn_correction_clears_the_summary_for_a_different_passage() {
+    let mut live = aligned(&["When?", "Friday, sorry, Monday."]);
+    let [a, _] = topics(&mut live);
+    let id = ask(&mut live, &a, "When?", "date", 1);
+    apply(&mut live, answer(&id, 2, "Friday"));
+    apply(&mut live, summary(&a, "Rollout is Friday"));
+    apply(&mut live, answer(&id, 2, "Monday"));
+    assert_eq!(live.topic(&a).detail, "Monday");
+    assert!(!live.topic(&a).fields.contains_key("summary"));
+}
+
+#[test]
+fn folded_answers_only_share_explicit_withdrawals() {
+    for mode in ["withdraw", "source", "destination"] {
+        let mut live = aligned(&["When?", "In 941", "In 942"]);
+        let [a, b] = topics(&mut live);
+        let left = ask(&mut live, &a, "When?", "year", 1);
+        let right = ask(&mut live, &b, "When?", "year", 1);
+        apply(&mut live, answer(&left, 2, "In 941"));
+        apply(&mut live, answer(&right, 3, "In 942"));
+        merge_topics(&mut live, &a, &b);
+        if mode == "withdraw" {
+            apply(
+                &mut live,
+                json!({"op":"update_question","question_id":left,"state":"open"}),
+            );
+        } else {
+            let i = if mode == "source" { 1 } else { 2 };
+            live.rows[i] = TranscriptTurn::new(i as u64 + 1, "Unknown");
+            live.transcript = live
+                .transcript
+                .replace(if i == 1 { "In 941" } else { "In 942" }, "Unknown");
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+        }
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        merge::undo(&mut live.topics).unwrap();
+        conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+        for (topic, turn, valid) in [(&a, 2, mode == "destination"), (&b, 3, mode == "source")] {
+            let q = &live.topic(topic).questions[0];
+            assert_eq!(q.pending(), !valid, "{mode} {topic}");
+            if valid {
+                assert_eq!(q.answer.as_ref().unwrap()["turn_id"], turn);
+                assert_eq!(live.topic(topic).fields["evidence"]["turn_id"], turn);
+            } else {
+                assert!(q.answer.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn rephrased_folded_questions_keep_matching_board_entries() {
+    for answered in [false, true] {
+        let mut live = aligned(&["When?", "When exactly?", "943"]);
+        let [a, b] = topics(&mut live);
+        let ids = [&a, &b].map(|topic| ask(&mut live, topic, "When?", "year", 1));
+        merge_topics(&mut live, &a, &b);
+        ask(&mut live, &b, "When exactly?", "year", 2);
+        if answered {
+            apply(&mut live, answer(&ids[0], 3, "943"));
+        }
+        merge::undo(&mut live.topics).unwrap();
+        for (topic, id) in [a, b].iter().zip(ids) {
+            let item = live.topic(topic);
+            let q = &item.questions[0];
+            assert_eq!(q.question_id, id);
+            assert_eq!(q.pending(), !answered);
+            assert_eq!(item.related.len(), 1);
+            assert_eq!(q.text, item.related[0].text);
+            assert_eq!(q.text, "When exactly?");
+            assert_eq!(q.sources.len(), 2);
+            assert_eq!(q.sources[1]["turn_id"], item.related[0].turn_id);
+        }
+    }
+}
+
+#[test]
+fn shared_answer_quote_survives_withdrawing_either_question_or_asking_again() {
+    for i in [0usize, 1] {
+        for reask in [false, true] {
+            let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Again?"]);
+            let [a, _] = topics(&mut live);
+            let prompts = [("When?", "year"), ("Where?", "site")];
+            let ids = prompts.map(|(text, intent)| ask(&mut live, &a, text, intent, 1));
+            let expected = ["941", "Hill Fort"];
+            for (id, text) in ids.iter().zip(expected) {
+                let mut op = answer(id, 2, text);
+                op["answer_quote"] = json!("In 941 at Hill Fort");
+                apply(&mut live, op);
+            }
+            if reask {
+                ask(&mut live, &a, prompts[i].0, prompts[i].1, 3);
+            } else {
+                apply(
+                    &mut live,
+                    json!({"op":"update_question","question_id":ids[i],"state":"open"}),
+                );
+            }
+            let card = live.topic(&a);
+            assert!(card.questions[i].pending());
+            assert_eq!(card.detail, expected[1 - i]);
+            assert_eq!(card.fields["evidence"]["turn_id"], 2);
+            assert_eq!(card.fields["intent"], prompts[1 - i].1);
+            assert_eq!(card.fields["kind"], "observation");
+            assert_eq!(card.quote, "In 941 at Hill Fort");
+        }
+    }
+}
+
+#[test]
+fn reanchoring_a_folded_fact_changes_only_the_shared_quote() {
+    for shared in [true, false] {
+        let mut live = aligned(&["Ada maps the hill and Ben mops the hill"]);
+        let [a, b] = topics(&mut live);
+        let prior = "Ben mops the hill";
+        let revised = "Ben maps the hill";
+        let own = "Ada maps the hill";
+        live.fact(&a, 1, if shared { prior } else { own }, "Map hill");
+        let entry = live.fact(&b, 1, prior, "Map hill");
+        merge_topics(&mut live, &a, &b);
+        live.rows[0].edit_wording("Ada maps the hill and Ben maps the hill".into());
+        apply(
+            &mut live,
+            json!({"op":"revise_source","topic_id":b,"turn_id":1,
+            "entry_id":entry,"quote":revised,"reanchor":true}),
+        );
+        merge::undo(&mut live.topics).unwrap();
+        for (topic, quote) in [(&a, if shared { revised } else { own }), (&b, revised)] {
+            let card = live.topic(topic);
+            assert_eq!(card.related[0].quote, quote);
+            assert_eq!(card.fields["evidence"]["quote"], quote);
+        }
+    }
+}

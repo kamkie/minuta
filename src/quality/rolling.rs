@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use tokio::{sync::watch, task::JoinHandle};
 
 const PERIOD: u64 = 20_000;
-// The recorder checkpoints the WAV header every five seconds. The extra
-// second also leaves room for mute observations and provisional labels.
+// Allow WAV checkpoints, mute observations and provisional labels to settle.
 const SETTLE: u64 = 6_000;
 
 #[derive(Default)]
@@ -216,8 +215,18 @@ fn defer(c: &mut Captions, chunk: &[Turn]) {
     }
 }
 
-pub(in crate::quality) fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
-    collect(c, file, through, usize::MAX)
+pub(in crate::quality) fn listener_snapshot(c: &Captions, file: &str) -> Result<Vec<Turn>> {
+    collect(c, file, u64::MAX, usize::MAX)
+}
+
+fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
+    let mut turns = collect(c, file, through, usize::MAX)?;
+    // A long continuation can still be open at the first settled tick.
+    // Only the rolling editor must wait for the physical split to settle.
+    if let Some((start, _)) = c.playback_tail {
+        turns.retain(|t| t.source != 1 || t.start != c.offset_ms + start);
+    }
+    Ok(turns)
 }
 
 fn collect(c: &Captions, file: &str, through: u64, limit: usize) -> Result<Vec<Turn>> {
@@ -462,6 +471,33 @@ mod tests {
                 .record(100000, &mut c, Err(Fault::Permanent("quota".into())))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn rolling_playback_waits_for_the_onset_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = live::Feed::default();
+        live::local_playback_tail(&feed, dir.path(), 6000, 14000, "Done.");
+        let offered = {
+            let mut c = feed.lock().unwrap();
+            assert_eq!(c.turns()[0].visible(), "Done.");
+            assert_eq!(listener_snapshot(&c, "audio.wav").unwrap().len(), 1);
+            let batch = snapshot(&c, "audio.wav", PERIOD - SETTLE).unwrap();
+            let offered = batch.len();
+            merge(&mut c, dir.path(), batch, vec![reading("Done. Wait")]);
+            offered
+        };
+        live::local_final(&feed, dir.path(), 1, 13600, 21500, "Wait wait.", true);
+        assert!(live::finish_transcript(&feed, dir.path()).await.is_none());
+        let c = feed.lock().unwrap();
+        let rows = store::load_turns(dir.path(), &c.transcript()).unwrap();
+        assert_eq!(
+            (offered, rows[0].visible(), rows[1].visible()),
+            (0, "Done.", "Wait wait.")
+        );
+        let stable = snapshot(&c, "audio.wav", PERIOD - SETTLE).unwrap();
+        assert_eq!(stable.len(), 1);
+        assert_eq!(stable[0].end, 13600);
     }
 
     #[test]

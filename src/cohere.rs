@@ -556,6 +556,10 @@ impl Phrase {
         finish: bool,
     ) -> Result<()> {
         let Some(start) = self.start else {
+            // Stop, a timeout or a source gap ends any inactive pre-roll.
+            if source == 1 && finish {
+                feed.lock().unwrap().playback_tail = None;
+            }
             return Ok(());
         };
         if source == 0 && self.previous.is_empty() && self.isolated_click() {
@@ -594,8 +598,7 @@ impl Phrase {
                 if at == reading.text.len() {
                     // The onset belongs to this clip until another caption
                     // actually claims it. Stop can arrive on this very packet.
-                    live::local_final(feed, dir, source, start, end, &reading.text, true);
-                    feed.lock().unwrap().playback_tail = Some((start, end));
+                    live::local_playback_tail(feed, dir, start, end, &reading.text);
                     // Only new speech can open the next phrase. Stop or
                     // a source gap must not decode a fragment on its own.
                     *self = Self {
@@ -695,20 +698,28 @@ pub async fn stream(
             phrase.publish(&engine, feed, dir, source, true).await?;
             phrase = Phrase::default();
         }
-        next_ms = Some(p.ms + p.pcm.len() as u64 / 24);
+        let packet_end = p.ms + p.pcm.len() as u64 / 24;
+        next_ms = Some(packet_end);
         let speech = if adaptive {
             detector.speech(&p.pcm, phrase.start.is_some())
         } else {
             live::rms(&p.pcm) > 115.
         };
+        let finish = phrase.push(&p, speech, adaptive);
         if source == 1 {
             let mut captions = feed.lock().unwrap();
             captions.remote_processed = next_ms;
+            // Once quiet packets displace the onset, no future caption can claim it.
+            if phrase.start.is_none()
+                && let Some((_, end)) = captions.playback_tail
+                && packet_end.saturating_sub(phrase.pcm.len() as u64 / 24) >= end
+            {
+                captions.playback_tail = None;
+            }
             if speech {
                 captions.remote_speech_end = next_ms;
             }
         }
-        let finish = phrase.push(&p, speech, adaptive);
         // Coalesce stale previews under load. A final always reaches the worker.
         if finish
             || phrase.start.is_some()
@@ -1142,6 +1153,7 @@ mod tests {
                 result.unwrap();
                 let c = feed.lock().unwrap();
                 let expected_end = start.min(8000);
+                assert!(c.playback_tail.is_none());
                 assert_eq!(
                     c.spans[&(0, 1)].0,
                     expected_end,
