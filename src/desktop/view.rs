@@ -196,12 +196,20 @@ impl Desktop {
         let idle = self.idle();
         let mut list = column().id("list").flex_1();
         if self.history.is_empty() {
+            let note = t(match self.library {
+                Library::Loading => "Loading meetings…",
+                Library::Ready => "Your recordings and notes will appear here.",
+                Library::Failed => "Could not load meetings.",
+            });
             list = list.child(
                 div()
+                    .id("library-status")
+                    .test_support()
+                    .aria_label(note)
                     .p_2()
                     .text_color(c.muted_foreground)
                     .text_size(px(13.))
-                    .child(t("Your recordings and notes will appear here.")),
+                    .child(note),
             );
         }
         for m in &self.history {

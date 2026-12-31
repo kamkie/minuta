@@ -24,8 +24,8 @@ def main():
         speech = stack.enter_context(model.session(n_threads=4))
         turn_model = stack.enter_context(tc.Model(root / "turn.gguf", backend=backend))
         turn = stack.enter_context(turn_model.turn_session(n_threads=4))
-        # Compile shaders before opening capture so first-use latency cannot
-        # fill the packet queue.
+        # Compile shaders before reporting ready. Capture is already running and
+        # its first phrases wait in the packet queue.
         silence = np.zeros(16000, dtype=np.float32)
         speech.run(silence, timestamps="none")
         turn.run(silence)

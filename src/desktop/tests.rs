@@ -955,6 +955,145 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn meeting_list_loads_apart_from_startup_and_ignores_late_results(cx: &mut TestAppContext) {
+    use super::Library;
+    let status = |w: &gpui_kit::Window| w.find("library-status").label().unwrap().to_string();
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        assert!(w.find_all("library-status").is_empty());
+        entity.update(cx, |v, cx| {
+            // Startup again, with a list that takes longer than everything else.
+            v.accounts = serde_json::Value::Null;
+            v.history.clear();
+            v.library = Library::Loading;
+            v.refresh(w, cx);
+            v.history_request += 1;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(status(w), "Loading meetings…");
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        // Devices and accounts arrived, so recording can start.
+        assert!(entity.read(cx).accounts.is_object());
+        assert!(entity.read(cx).idle());
+        assert_eq!(status(w), "Loading meetings…");
+        entity.update(cx, |v, cx| {
+            let request = v.history_request;
+            // A failed first read is not an empty library.
+            v.show_history(request, Err("Meeting file error.".into()));
+            assert_eq!(v.message, "Meeting file error.");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(status(w), "Could not load meetings.");
+        entity.update(cx, |v, cx| {
+            v.show_history(v.history_request, Ok(vec![]));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(status(w), "Your recordings and notes will appear here.");
+        entity.update(cx, |v, cx| v.refresh_history(w, cx));
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        assert!(w.find_all("library-status").is_empty());
+        entity.update(cx, |v, _| {
+            let late = v.history_request - 1;
+            v.message.clear();
+            v.show_history(late, Ok(vec![]));
+            v.show_history(late, Err("Late".into()));
+            assert_eq!((v.history.len(), v.library), (1, Library::Ready));
+            assert!(v.message.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn start_time_includes_saving_the_settings(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = false;
+            v.accounts = serde_json::json!({"whisper":true});
+            v.set("speech", "whisper", w, cx);
+            v.prefs.slow_disk = Duration::from_millis(80);
+            // Stops before devices are opened.
+            let clicked = Instant::now();
+            let request = v.prepare_start(clicked, w, cx).unwrap();
+            assert_eq!(request.clicked, clicked);
+            assert!(request.prepared - request.clicked >= Duration::from_millis(80));
+            assert!(request.prepared <= Instant::now());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn recording_says_that_transcription_is_starting(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        for (starting, text) in [
+            (true, "Recording. Transcription is starting…"),
+            (false, "Waiting for the first turn…"),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.captions(String::new(), cx);
+                v.meter = serde_json::json!({"starting":starting});
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("transcript-empty").label().unwrap(), text);
+        }
+    });
+}
+
+// Measures the real path on this PC. It opens the default output only and
+// deletes the short recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Windows output capture and the Cohere runtime in MINUTA_TEST_HOME"]
+async fn capture_starts_before_the_local_model() {
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    let app = backend(temp.path().join("Spotkania")).unwrap();
+    for _ in 0..3 {
+        let clicked = Instant::now();
+        let output = crate::audio::devices().defaults[1].clone().unwrap();
+        let settings = serde_json::from_value(serde_json::json!({
+            "account":"personal","model":crate::cohere::ID,"languages":["en"],"delay":"minimal",
+            "keywords":[],"context":"","adaptive":true
+        }))
+        .unwrap();
+        let recording = crate::Recording {
+            title: "Start".into(),
+            settings,
+            ids: [vec![], vec![output]],
+            teams: Default::default(),
+            pair: None,
+            resume: None,
+            clicked,
+            prepared: clicked,
+        };
+        let id = crate::start(&app, recording).unwrap();
+        assert_eq!(crate::meter(&app, 0, 0).unwrap()["starting"], true);
+        while crate::meter(&app, 0, 0).unwrap()["starting"] == true {
+            assert!(clicked.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let result = crate::stop(&app, String::new()).await.unwrap();
+        assert!(result["error"].is_null(), "{result}");
+        crate::diagnostics::flush();
+        let log = std::fs::read_to_string(app.root.join(id).join("app.log")).unwrap();
+        for line in log.lines().filter(|l| l.contains("_ms\"")) {
+            println!("{line}");
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -2821,17 +2960,17 @@ async fn record_and_resume_loopback() {
         let list = crate::audio::devices();
         let output = list.defaults[1].clone().unwrap();
         let ids = [vec![], vec!["disconnected".into(), output.clone()]];
-        let id = crate::start(
-            &app,
-            "Loopback".into(),
-            cfg,
-            ids.clone(),
-            Default::default(),
-            None,
-            resume.clone(),
-        )
-        .await
-        .unwrap();
+        let recording = crate::Recording {
+            title: "Loopback".into(),
+            settings: cfg,
+            ids: ids.clone(),
+            teams: Default::default(),
+            pair: None,
+            resume: resume.clone(),
+            clicked: std::time::Instant::now(),
+            prepared: std::time::Instant::now(),
+        };
+        let id = crate::start(&app, recording).unwrap();
         tokio::time::sleep(Duration::from_millis(360)).await;
         crate::pause(&app, true);
         let at = crate::meter(&app, 0, 0).unwrap()["ms"].as_u64().unwrap();
@@ -2839,11 +2978,9 @@ async fn record_and_resume_loopback() {
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert_eq!(crate::meter(&app, 0, 0).unwrap()["ms"], at);
         crate::pause(&app, false);
-        let off = crate::switch_audio(&app, id.clone(), Default::default())
-            .await
-            .unwrap();
+        let off = crate::switch_audio(&app, id.clone(), Default::default()).unwrap();
         assert_eq!(off, [None, None]);
-        let active = crate::switch_audio(&app, id.clone(), ids).await.unwrap();
+        let active = crate::switch_audio(&app, id.clone(), ids).unwrap();
         assert_eq!(active, [None, Some(output)]);
         tokio::time::sleep(Duration::from_millis(320)).await;
         let result = crate::stop(&app, "Draft".into()).await.unwrap();
@@ -3784,14 +3921,14 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
             })
         });
         let settings:live::Settings=serde_json::from_value(json!({"account":"personal","model":"gpt-live-transcribe","languages":["pl","en"],"delay":"minimal","keywords":[],"context":"","adaptive":true})).unwrap();
-        let lanes = f.rt.block_on(live::open(&settings, true, true)).unwrap();
+        let lanes = live::open(&settings, true, true, Instant::now()).unwrap();
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
         additions.send(lanes).unwrap();
         let (_settings, updates) = tokio::sync::watch::channel(settings);
         let (tx, rx) = std::sync::mpsc::sync_channel(100);
         let worker = f.rt.spawn(live::run(
             receiver,
-            rx,
+            rx.into(),
             feed.clone(),
             dir,
             updates,

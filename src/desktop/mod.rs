@@ -78,6 +78,9 @@ const APP_ID: &str = "io.github.kamkie.minuta";
 struct Preferences {
     #[serde(skip)]
     temporary: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    slow_disk: Duration,
     light: Option<bool>,
     polish: bool,
     teams: bool,
@@ -125,6 +128,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             temporary: false,
+            #[cfg(test)]
+            slow_disk: Duration::ZERO,
             light: None,
             polish: false,
             teams: true,
@@ -228,6 +233,8 @@ impl Preferences {
         }
     }
     fn save(&self, root: &Path) -> Result<()> {
+        #[cfg(test)]
+        std::thread::sleep(self.slow_disk);
         if self.temporary {
             return Ok(());
         }
@@ -282,6 +289,15 @@ impl Reply {
     }
 }
 
+/// The meeting list on screen. An empty list means something only once read.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Library {
+    #[default]
+    Loading,
+    Ready,
+    Failed,
+}
+
 struct Desktop {
     backend: Arc<Backend>,
     runtime: tokio::runtime::Handle,
@@ -289,6 +305,9 @@ struct Desktop {
     fields: BTreeMap<&'static str, Entity<InputState>>,
     areas: BTreeMap<&'static str, Entity<TextareaState>>,
     history: Vec<store::Meeting>,
+    library: Library,
+    // Only the latest request may replace the list.
+    history_request: u64,
     devices: devices::DeviceWatch,
     accounts: Value,
     id: Option<String>,
@@ -561,6 +580,8 @@ impl Desktop {
             fields,
             areas,
             history: vec![],
+            library: Library::Loading,
+            history_request: 0,
             devices: Default::default(),
             accounts: Value::Null,
             id: None,
@@ -740,23 +761,64 @@ impl Desktop {
         }
     }
 
-    fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_history(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.history_request += 1;
+        let request = self.history_request;
         self.task(
             w,
             cx,
             |b| async move {
-                let devices = crate::devices(&b);
-                let accounts = crate::accounts(&b);
-                let meetings = crate::history(&b);
-                Ok((devices, accounts, meetings))
+                tokio::task::spawn_blocking(move || crate::history(&b))
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |v, r, _, _| v.show_history(request, r.flatten()),
+        );
+    }
+
+    fn show_history(&mut self, request: u64, result: Result<Vec<store::Meeting>>) {
+        if request != self.history_request {
+            return;
+        }
+        match result {
+            Ok(meetings) => {
+                self.history = meetings;
+                self.library = Library::Ready;
+            }
+            Err(e) => {
+                // Keep the last list that could be read.
+                if self.library == Library::Loading {
+                    self.library = Library::Failed;
+                }
+                self.message = e;
+            }
+        }
+    }
+
+    // Recording needs devices and accounts. The meeting list arrives on its own.
+    fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_history(w, cx);
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let other = b.clone();
+                let (devices, accounts) = tokio::join!(
+                    tokio::task::spawn_blocking(move || crate::devices(&b)),
+                    tokio::task::spawn_blocking(move || crate::accounts(&other)),
+                );
+                Ok((
+                    devices.map_err(|e| e.to_string())?,
+                    accounts.map_err(|e| e.to_string())?,
+                ))
             },
             |v, r, w, cx| {
-                if let Ok((devices, accounts, meetings)) = r {
+                if let Ok((devices, accounts)) = r {
                     let initial = v.accounts.is_null();
                     v.inventory(devices);
                     v.accounts = accounts;
                     if initial {
-                        crate::startup_ready(&v.backend);
+                        crate::startup(&v.backend, "startup_ready");
                         let configured = ["personal", "work"]
                             .into_iter()
                             .filter(|key| {
@@ -784,10 +846,6 @@ impl Desktop {
                     }
                     if !cfg!(test) && v.ui.catalog_checked.is_none() {
                         v.sync_models(w, cx);
-                    }
-                    match meetings {
-                        Ok(h) => v.history = h,
-                        Err(e) => v.message = e,
                     }
                 }
             },
@@ -916,6 +974,7 @@ fn launch() -> Result<()> {
         .build()
         .map_err(|e| e.to_string())?;
     let runtime = rt.handle().clone();
+    crate::startup(&app, "startup_runtime");
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -927,7 +986,10 @@ fn launch() -> Result<()> {
         };
         gpui_kit::open_window(options, cx, move |w, cx| {
             w.set_window_title(crate::WINDOW_TITLE);
-            let view = cx.new(|cx| Desktop::new(app, runtime, w, cx));
+            let view = cx.new(|cx| Desktop::new(app.clone(), runtime, w, cx));
+            crate::startup(&app, "startup_window");
+            // Runs once the window has drawn its first frame.
+            w.on_next_frame(move |_, _| crate::startup(&app, "startup_first_frame"));
             let weak = view.downgrade();
             w.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)

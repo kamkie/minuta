@@ -5,6 +5,7 @@ use crate::{
     live::{self, Feed},
     store::Result,
 };
+use futures_util::future::BoxFuture;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -12,9 +13,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout, Command},
-    sync::{Mutex, mpsc},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{Mutex, mpsc, watch},
     time::timeout,
 };
 
@@ -47,14 +48,22 @@ pub fn check() -> Result<PathBuf> {
 }
 
 struct Worker {
-    child: Child,
-    output: BufReader<ChildStdout>,
+    // Dropping the worker ends its process.
+    _child: Option<Child>,
+    input: Box<dyn AsyncWrite + Send + Unpin>,
+    output: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
 }
-#[derive(Clone)]
-pub struct Engine(Arc<Mutex<Slot>>);
+type Starter = Arc<dyn Fn() -> BoxFuture<'static, Result<Worker>> + Send + Sync>;
 
-#[derive(Default)]
+#[derive(Clone)]
+pub struct Engine {
+    slot: Arc<Mutex<Slot>>,
+    // Closes with the last handle, which ends a load or a request nobody awaits.
+    owner: Arc<watch::Sender<()>>,
+}
+
 struct Slot {
+    starter: Starter,
     worker: Option<Worker>,
     failures: u8,
     #[cfg(test)]
@@ -127,6 +136,13 @@ pub(crate) fn failed() -> String {
     )
     .into()
 }
+fn unavailable() -> String {
+    tr(
+        "Cohere did not start. Audio recording continues without live text. Check cohere.ps1 and the graphics driver.",
+        "Nie uruchomiono Cohere. Nagrywanie trwa bez tekstu na żywo. Sprawdź cohere.ps1 i sterownik graficzny.",
+    )
+    .into()
+}
 fn recovered() -> String {
     tr(
         "Cohere resumed. The transcript may have a gap.",
@@ -140,28 +156,88 @@ fn mark_recovered(feed: &Feed) {
     // input ends its outage, but a different warning may have taken priority.
     let mut captions = feed.lock().unwrap();
     if let Some(error) = &captions.error
-        && (*error == failed() || *error == missing())
+        && (*error == failed() || *error == missing() || *error == unavailable())
     {
         captions.error = Some(recovered());
     }
 }
 
 impl Engine {
+    /// Load the models while capture is already running. Phrases spoken in the
+    /// meantime queue behind the load.
+    pub fn launch(feed: &Feed, dir: &Path, since: std::time::Instant) -> Self {
+        Self::load(Arc::new(|| Box::pin(Worker::start())), feed, dir, since)
+    }
+
+    fn new(starter: Starter) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(Slot {
+                starter,
+                worker: None,
+                failures: 0,
+                #[cfg(test)]
+                failed_starts: 0,
+            })),
+            owner: Arc::new(watch::channel(()).0),
+        }
+    }
+
+    fn load(starter: Starter, feed: &Feed, dir: &Path, since: std::time::Instant) -> Self {
+        let engine = Self::new(starter);
+        // Take the lock before anyone else has the engine, so that no phrase can
+        // overtake this load and start a second worker.
+        let mut slot = engine
+            .slot
+            .clone()
+            .try_lock_owned()
+            .expect("a new slot is free");
+        let mut abandoned = engine.owner.subscribe();
+        let (feed, dir) = (feed.clone(), dir.to_owned());
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                result = (slot.starter)() => result,
+                _ = abandoned.changed() => return,
+            };
+            crate::diagnostics::recognizer(&dir, None, since, result.is_ok());
+            let mut captions = feed.lock().unwrap();
+            captions.starting = [false; 2];
+            match result {
+                Ok(worker) => slot.worker = Some(worker),
+                Err(error) => {
+                    // The next phrase tries again after a short delay.
+                    slot.failures = 1;
+                    captions.error = Some(if error == missing() {
+                        error
+                    } else {
+                        unavailable()
+                    });
+                }
+            }
+        });
+        engine
+    }
+
+    #[cfg(test)]
     pub async fn start() -> Result<Self> {
-        Ok(Self(Arc::new(Mutex::new(Slot {
-            worker: Some(Worker::start().await?),
-            ..Default::default()
-        }))))
+        let engine = Self::new(Arc::new(|| Box::pin(Worker::start())));
+        engine.slot.lock().await.worker = Some(Worker::start().await?);
+        Ok(engine)
     }
 
     async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
         // A cancelled caller can leave the queue, but once a frame starts,
         // its owner must read the reply before releasing the shared worker.
-        let mut slot = self.0.clone().lock_owned().await;
+        let mut slot = self.slot.clone().lock_owned().await;
         let audio = pcm.to_vec();
-        tokio::spawn(async move { slot.decode(&audio, assess).await })
-            .await
-            .map_err(|_| failed())?
+        let mut abandoned = self.owner.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                reading = slot.decode(&audio, assess) => reading,
+                _ = abandoned.changed() => Err(failed()),
+            }
+        })
+        .await
+        .map_err(|_| failed())?
     }
 }
 impl Slot {
@@ -184,7 +260,7 @@ impl Slot {
             slot.failed_starts -= 1;
             return Err(failed());
         }
-        let mut worker = Worker::start().await?;
+        let mut worker = (slot.starter)().await?;
         let reply = worker.decode(pcm, assess).await?;
         slot.failures = 0;
         slot.worker = Some(worker);
@@ -206,7 +282,8 @@ impl Worker {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| failed())?;
-        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut output: BufReader<Box<dyn AsyncRead + Send + Unpin>> =
+            BufReader::new(Box::new(child.stdout.take().unwrap()));
         let mut ready = String::new();
         timeout(Duration::from_secs(90), output.read_line(&mut ready))
             .await
@@ -215,7 +292,11 @@ impl Worker {
         if !matches!(ready.trim(), "vulkan" | "cpu") {
             return Err(failed());
         }
-        Ok(Self { child, output })
+        Ok(Self {
+            input: Box::new(child.stdin.take().unwrap()),
+            _child: Some(child),
+            output,
+        })
     }
     async fn decode(&mut self, pcm: &[i16], assess: bool) -> Result<Reading> {
         let mut data = Vec::with_capacity(5 + pcm.len() * 2);
@@ -224,13 +305,8 @@ impl Worker {
         data.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
         let mut line = String::new();
         timeout(Duration::from_secs(30), async {
-            let input = self
-                .child
-                .stdin
-                .as_mut()
-                .ok_or(std::io::ErrorKind::BrokenPipe)?;
-            input.write_all(&data).await?;
-            input.flush().await?;
+            self.input.write_all(&data).await?;
+            self.input.flush().await?;
             self.output.read_line(&mut line).await
         })
         .await
@@ -448,6 +524,80 @@ pub async fn stream(
         {
             phrase.publish(&engine, feed, dir, source, finish).await?;
         }
+    }
+}
+
+/// A recognizer behind an in-memory pipe, for tests without the runtime.
+#[cfg(test)]
+pub(crate) mod mock {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// Answers each request with its loudest sample in thousands.
+    fn worker() -> Worker {
+        let (input, mut requests) = tokio::io::duplex(1 << 16);
+        let (mut replies, output) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut header = [0; 5];
+            while requests.read_exact(&mut header).await.is_ok() {
+                let count = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+                let mut pcm = vec![0; count * 2];
+                requests.read_exact(&mut pcm).await.unwrap();
+                let peak = pcm
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b))
+                    .max();
+                let text = format!("Phrase {}.", peak.unwrap() / 1000);
+                let reply = serde_json::json!({"text":text,"ended":true});
+                if replies
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Worker {
+            _child: None,
+            input: Box::new(input),
+            output: BufReader::new(Box::new(output)),
+        }
+    }
+
+    /// Each entry is one load: a gate to wait for and whether it succeeds. The
+    /// last one repeats. The counter tells how many loads are still running.
+    pub fn engine(
+        feed: &Feed,
+        dir: &Path,
+        loads: Vec<(Option<watch::Receiver<bool>>, bool)>,
+    ) -> (Engine, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Running(Arc<AtomicUsize>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let running = Arc::new(AtomicUsize::new(0));
+        let (count, attempt) = (running.clone(), AtomicUsize::new(0));
+        let starter: Starter = Arc::new(move || {
+            let n = attempt.fetch_add(1, Ordering::SeqCst).min(loads.len() - 1);
+            let (gate, ok) = loads[n].clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            let guard = Running(count.clone());
+            Box::pin(async move {
+                let _guard = guard;
+                if let Some(mut gate) = gate {
+                    let _ = gate.wait_for(|open| *open).await;
+                }
+                if ok { Ok(worker()) } else { Err(failed()) }
+            })
+        });
+        let engine = Engine::load(starter, feed, dir, std::time::Instant::now());
+        (engine, running)
     }
 }
 
@@ -690,6 +840,10 @@ mod tests {
         assert_eq!(feed.lock().unwrap().defer_turn, None);
     }
 
+    fn process(slot: &mut Slot) -> &mut Child {
+        slot.worker.as_mut().unwrap()._child.as_mut().unwrap()
+    }
+
     #[tokio::test]
     #[ignore = "Requires the local Cohere runtime"]
     async fn cohere_worker_recovery() {
@@ -697,34 +851,15 @@ mod tests {
         let other = engine.clone();
         let silence = vec![0; SECOND];
         engine.decode(&silence, false).await.unwrap();
-        let process = engine
-            .0
-            .lock()
-            .await
-            .worker
-            .as_ref()
-            .unwrap()
-            .child
-            .id()
-            .unwrap();
+        let pid = process(&mut *engine.slot.lock().await).id().unwrap();
         // Poll once, then drop the dictation wait while its task owns the pipe.
         tokio::select! {
             biased;
             _ = other.decode(&silence,false) => panic!("worker finished synchronously"),
             _ = std::future::ready(()) => {}
         }
-        assert_eq!(
-            engine.0.lock().await.worker.as_ref().unwrap().child.id(),
-            Some(process)
-        );
-        engine
-            .0
-            .lock()
-            .await
-            .worker
-            .as_mut()
-            .unwrap()
-            .child
+        assert_eq!(process(&mut *engine.slot.lock().await).id(), Some(pid));
+        process(&mut *engine.slot.lock().await)
             .kill()
             .await
             .unwrap();
@@ -732,13 +867,13 @@ mod tests {
             tokio::join!(engine.decode(&silence, true), other.decode(&silence, false));
         mic.unwrap();
         assert!(playback.unwrap().ended);
-        assert!(engine.0.lock().await.worker.is_some());
+        assert!(engine.slot.lock().await.worker.is_some());
 
         let dir = tempfile::tempdir().unwrap();
         let feed = Feed::default();
         let (tx, mut rx) = mpsc::channel(64);
         {
-            let mut slot = engine.0.lock().await;
+            let mut slot = engine.slot.lock().await;
             slot.worker = None;
             slot.failed_starts = 2;
         }
@@ -758,7 +893,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(feed.lock().unwrap().error, Some(recovered()));
-        let slot = engine.0.lock().await;
+        let slot = engine.slot.lock().await;
         assert!(slot.worker.is_some());
         assert_eq!(slot.failures, 0);
     }

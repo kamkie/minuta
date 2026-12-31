@@ -626,6 +626,9 @@ pub(super) fn t(key: &str) -> &str {
         "No microphone signal yet. Check that your microphone is on." => {
             "Brak sygnału z mikrofonu. Sprawdź, czy mikrofon jest włączony."
         }
+        "Loading meetings…" => "Ładowanie spotkań…",
+        "Could not load meetings." => "Nie udało się wczytać spotkań.",
+        "Recording. Transcription is starting…" => "Nagrywam. Uruchamiam transkrypcję…",
         "Your recordings and notes will appear here." => {
             "Tutaj znajdziesz swoje nagrania i notatki."
         }

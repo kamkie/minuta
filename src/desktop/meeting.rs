@@ -623,11 +623,19 @@ impl Desktop {
                 .push((index, entry.clone()));
         }
         if private.is_empty() && lines.is_empty() && preview.is_empty() {
-            d = d.child(self.small(if live {
+            let note = if live && self.meter["starting"] == true {
+                t("Recording. Transcription is starting…")
+            } else if live {
                 t("Waiting for the first turn…")
             } else {
                 t("No transcript.")
-            }));
+            };
+            d = d.child(
+                self.small(note)
+                    .id("transcript-empty")
+                    .test_support()
+                    .aria_label(note),
+            );
         }
         let generation = self.generation;
         let selected = self.session.correction;

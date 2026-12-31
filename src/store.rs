@@ -544,15 +544,56 @@ pub fn rename_meeting(dir: &Path, title: &str) -> Result<()> {
     Ok(())
 }
 
+// Opening files dominates a cold list. More readers stop helping beyond this.
+const READERS: usize = 8;
+
 pub fn list(root: &Path) -> Result<Vec<Meeting>> {
-    let mut items: Vec<_> = fs::read_dir(root)
+    let mut dirs: Vec<_> = fs::read_dir(root)
         .map_err(message)?
         .flatten()
-        .filter_map(|entry| read(&entry.path()).ok())
-        .filter(|m| folder(root, &m.id).is_ok())
+        .map(|entry| entry.path())
         .collect();
+    dirs.sort();
+    let mut items = parallel(&dirs, READERS, |dir| {
+        read(dir).ok().filter(|m| folder(root, &m.id).is_ok())
+    });
     items.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(items)
+}
+
+/// Map items on a few threads. Results keep the order of the input, whichever
+/// thread finishes first.
+fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    map: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut found = vec![];
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(i) else {
+                return found;
+            };
+            if let Some(row) = map(item) {
+                found.push((i, row));
+            }
+        }
+    };
+    let mut rows = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..workers.min(items.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        jobs.into_iter()
+            .flat_map(|job| {
+                job.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Vec<_>>()
+    });
+    rows.sort_by_key(|(i, _)| *i);
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1571,6 +1612,46 @@ pub fn export(dir: &Path) -> Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_list_is_newest_first_whichever_reader_finishes_first() {
+        let root = tempfile::tempdir().unwrap();
+        let ids: Vec<_> = (0..40).map(|n| format!("202501020304050{n:02}")).collect();
+        for id in &ids {
+            let dir = root.path().join(id);
+            fs::create_dir(&dir).unwrap();
+            let meeting = Meeting {
+                id: id.clone(),
+                title: format!("Meeting {id}"),
+                ..Default::default()
+            };
+            save(&dir, &meeting).unwrap();
+        }
+        fs::create_dir(root.path().join("unfinished")).unwrap();
+        fs::write(root.path().join(&ids[3]).join("meeting.json"), "{").unwrap();
+        let expected: Vec<_> = ids.iter().rev().filter(|id| **id != ids[3]).collect();
+        for _ in 0..5 {
+            let meetings = list(root.path()).unwrap();
+            assert_eq!(meetings.iter().map(|m| &m.id).collect::<Vec<_>>(), expected);
+        }
+        assert!(list(&root.path().join("missing")).is_err());
+        assert!(list(&root.path().join(&ids[3])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_readers_are_bounded_and_keep_the_input_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let rows = parallel(&(0..24).collect::<Vec<u64>>(), READERS, |&n| {
+            peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // Later items finish first.
+            std::thread::sleep(std::time::Duration::from_millis(24 - n));
+            active.fetch_sub(1, Ordering::SeqCst);
+            (n % 5 != 0).then_some(n)
+        });
+        assert_eq!(rows, (0..24).filter(|n| n % 5 != 0).collect::<Vec<_>>());
+        assert!((2..=READERS).contains(&peak.load(Ordering::SeqCst)));
+    }
     #[test]
     fn manual_export_round_trip_preserves_external_edits_and_line_endings() {
         let meeting = Meeting {

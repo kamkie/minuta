@@ -229,7 +229,7 @@ impl Desktop {
                 v.task(
                     w,
                     cx,
-                    |b| async move { Ok(crate::switch_audio(&b, id, ids).await) },
+                    |b| async move { Ok(crate::switch_audio(&b, id, ids)) },
                     move |v, result, _, _| {
                         v.devices.pending = false;
                         if generation != v.generation || !v.recording || v.session.stopping {
