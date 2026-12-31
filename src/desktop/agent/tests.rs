@@ -3530,63 +3530,119 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
     }
 }
 
-/// The next batch brings only a few earlier captions along. Older skipped ones
-/// still get their clips with their text.
+/// The next batch brings only a few earlier captions along. Older ones that no
+/// update answered still get their clips, even on a new thread.
 #[gpui_kit::test]
-fn skipped_captions_get_their_clips_however_old_they_are(cx: &mut gpui_kit::TestAppContext) {
-    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
-    capture(&dir);
-    let mut server = attach(&f, &agent, context.path());
-    let script = f.rt.spawn(async move {
-        server.persist().await;
-        for turn in ["one", "two"] {
-            server.begin(turn).await;
-            server
-                .item("started", turn, json!({"type":"commandExecution"}))
-                .await;
-            server.respond("turn/interrupt", json!({})).await;
-            server.usage(turn, [100, 0, 10], [100, 0, 10]).await;
-            server.finish(turn, "interrupted").await;
-        }
-        for (turn, heard) in [("three", vec![1, 2, 3]), ("four", vec![])] {
-            let p = server
-                .respond("turn/start", json!({"turn":{"id":turn}}))
-                .await;
-            assert_eq!(clips(&p), heard);
-            if turn == "three" {
-                assert!(message(&p).contains("### Still to cover"));
-                let map = state(&p)["audio_map"].clone();
-                assert_eq!(map[0]["text"], "We ordered 40 trays of salmn");
+fn unanswered_captions_get_their_clips_however_old_they_are(cx: &mut gpui_kit::TestAppContext) {
+    for (start, skipped, replaced, muted, heard) in [
+        (AgentAudio::Off, true, false, false, vec![1, 2, 3]),
+        (AgentAudio::Off, true, true, false, vec![1, 2, 3]),
+        (AgentAudio::Off, true, true, true, vec![1, 3]),
+        // Text that an update answered is never sent as audio.
+        (AgentAudio::Off, false, true, false, vec![]),
+        // This thread already holds the clips.
+        (AgentAudio::Single, true, false, false, vec![]),
+        (AgentAudio::Single, true, true, false, vec![1, 2, 3]),
+        // A new thread does not hear the whole meeting again.
+        (AgentAudio::Single, false, true, false, vec![]),
+    ] {
+        let case = format!("{start:?} skipped:{skipped} replaced:{replaced} muted:{muted}");
+        let (Recording { f, dir, context }, agent) = record(cx, start);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 22);
+        let (reader, writer) = split(client);
+        let other = peer(stream);
+        let name = case.clone();
+        let script = f.rt.spawn(async move {
+            let mut old = None;
+            server.persist().await;
+            for turn in ["one", "two"] {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":turn}}))
+                    .await;
+                let first = turn == "one" && start == AgentAudio::Single;
+                assert_eq!(clips(&p), if first { vec![1, 2, 3] } else { vec![] });
+                if skipped {
+                    server
+                        .item("started", turn, json!({"type":"commandExecution"}))
+                        .await;
+                    server.respond("turn/interrupt", json!({})).await;
+                    server.usage(turn, [100, 0, 10], [100, 0, 10]).await;
+                    server.finish(turn, "interrupted").await;
+                } else {
+                    server.answer(turn, &update(json!({})), 100).await;
+                }
             }
-            server.answer(turn, &update(json!({})), 200).await;
-        }
-        assert!(server.receive().await.is_none());
-    });
-    spin(&f);
-    for round in 0..4 {
-        act(&f, cx, |v, w, cx| {
-            let count = [0, 16, 17, 18][round];
-            let more = (0..count).map(|n| format!("\n[01:{n:02}] Ada · Item {n}"));
-            let text = format!("{}{}", TALK.trim_end(), more.collect::<String>());
-            let mut rows = TranscriptTurn::legacy(&text);
-            rows[..3].clone_from_slice(&TranscriptTurn::legacy(TALK)[..3]);
-            v.update_captions(text, rows, cx);
-            if round == 2 {
-                v.click(A::AgentAudio("single".into()), w, cx);
+            if replaced {
+                old = Some(std::mem::replace(&mut server, other));
+                server.respond("config/read", json!({"config":{}})).await;
+                let request = server.receive().await.unwrap();
+                assert_eq!(request["method"], "thread/resume");
+                server
+                    .send(json!({"id":request["id"],"error":{"code":-32600,
+                        "message":"no rollout found for thread id a"}}))
+                    .await;
+                server.persist().await;
+            }
+            for (turn, heard) in [("three", heard), ("four", vec![])] {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":turn}}))
+                    .await;
+                assert_eq!(clips(&p), heard, "{name} {turn}");
+                if !heard.is_empty() {
+                    let late = message(&p).contains("### Still to cover");
+                    assert_eq!(late, !replaced, "{name}");
+                    let map = state(&p)["audio_map"].clone();
+                    assert_eq!(map[0]["text"], "We ordered 40 trays of salmn");
+                }
+                server.answer(turn, &update(json!({})), 200).await;
+            }
+            assert!(server.receive().await.is_none());
+            if let Some(mut old) = old {
+                assert!(old.receive().await.is_none());
             }
         });
-        update_now(&f, cx);
-        if round < 2 {
-            f.until(cx, |v| {
-                let activity = v.agent().unwrap().activity();
-                activity.is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+        spin(&f);
+        let mut next = Some((reader, writer));
+        for round in 0..4 {
+            if round == 2
+                && replaced
+                && let Some((reader, writer)) = next.take()
+            {
+                f.rt.block_on(agent.attach(reader, writer, context.path()))
+                    .unwrap();
+            }
+            act(&f, cx, |v, w, cx| {
+                let count = [0, 16, 17, 18][round];
+                let more = (0..count).map(|n| format!("\n[01:{n:02}] Ada · Item {n}"));
+                let mut text = format!("{}{}", TALK.trim_end(), more.collect::<String>());
+                let mut rows = TranscriptTurn::legacy(&text);
+                rows[..3].clone_from_slice(&TranscriptTurn::legacy(TALK)[..3]);
+                if muted {
+                    let line = TALK.lines().nth(1).unwrap();
+                    let words = line.split_once(" · ").unwrap().1;
+                    let private = format!("[00:05] {} · {words}", crate::live::MUTED);
+                    text = text.replacen(line, &private, 1);
+                }
+                v.update_captions(text, rows, cx);
+                if round == 2 {
+                    v.click(A::AgentAudio("single".into()), w, cx);
+                }
             });
-            assert!(agent.skip(false));
+            update_now(&f, cx);
+            if round < 2 && skipped {
+                f.until(cx, |v| {
+                    let activity = v.agent().unwrap().activity();
+                    activity.is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+                });
+                assert!(agent.skip(false));
+            }
+            f.until(cx, idle);
         }
-        f.until(cx, idle);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
     }
-    end(&f, cx, agent);
-    f.rt.block_on(script).unwrap();
 }
 
 /// The switch can come while a batch runs. What it covers is no new speech.

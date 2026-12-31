@@ -428,6 +428,9 @@ struct State {
     // without attached audio. Its clips stay out of every thread of this
     // recording, whatever mode the user picks later.
     excluded: BTreeSet<u64>,
+    // Speech that an accepted update answered in any thread. The rest still
+    // needs its clips, however old it is.
+    answered: BTreeSet<u64>,
     thread: Option<String>,
     // Only the known thread will do. A new one would lose the meeting.
     closing: bool,
@@ -1690,9 +1693,19 @@ impl Agent {
             edited,
             mut fresh,
         } = self.watch.lock().outstanding(&all, last);
-        // Skipped captions can be older than the recent ones in the batch.
+        // Unanswered captions can be older than the recent ones in the batch. A
+        // new thread no longer knows which ones were skipped.
         let mut audible = extra.turns.clone();
-        audible.extend(late.iter().map(|t| (*t).clone()));
+        audible.extend(
+            all.iter()
+                .filter(|t| t["index"].as_u64() <= last)
+                .filter(|t| {
+                    t["turn_id"]
+                        .as_u64()
+                        .is_some_and(|id| !state.answered.contains(&id))
+                })
+                .map(|t| (*t).clone()),
+        );
         let (wav, mut map) = if state.effective.audio == AgentAudio::Single {
             let known = state.heard.union(&state.excluded).copied().collect();
             prepare_clips(app, dir, id, &audible, &known, pending).await?
@@ -1942,7 +1955,7 @@ impl Agent {
             }
         };
         let own = applied.inspect_err(|_| self.bill(mode, charge))?;
-        // Speech that no update answered still needs its clips.
+        state.answered.extend(asked.keys());
         if state.effective.audio != AgentAudio::Single {
             state.excluded.extend(asked.keys());
         }
