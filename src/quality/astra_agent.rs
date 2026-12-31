@@ -949,6 +949,12 @@ impl Agent {
         std::mem::take(&mut self.watch.lock().skipped)
     }
 
+    /// Captions that accepted updates answered. An urgent request can add some
+    /// that were not in the batch.
+    pub fn covered(&self) -> BTreeSet<u64> {
+        self.watch.lock().covered.keys().copied().collect()
+    }
+
     /// Stop the running turn. What it had already said stays in the thread.
     pub fn skip(&self, answer: bool) -> bool {
         let mut state = self.watch.lock();

@@ -3351,6 +3351,146 @@ fn speech_processed_without_the_audio_lane_reaches_it_only_as_text(
     }
 }
 
+/// A hint request can add captions to a running turn. If the turn answers them,
+/// they are no new speech for the audio lane. Otherwise they still are.
+#[gpui_kit::test]
+fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Steer {
+        Answered,
+        Refused,
+        Skipped,
+    }
+    for (start, steer, next, heard) in [
+        // The clips that the next listener receives once caption 3 arrives.
+        (AgentAudio::Off, Steer::Answered, "ephemeral", vec![3]),
+        (AgentAudio::Single, Steer::Answered, "ephemeral", vec![3]),
+        (AgentAudio::Off, Steer::Refused, "ephemeral", vec![2, 3]),
+        (AgentAudio::Single, Steer::Refused, "ephemeral", vec![2, 3]),
+        (AgentAudio::Off, Steer::Skipped, "ephemeral", vec![1, 2, 3]),
+        (AgentAudio::Off, Steer::Answered, "single", vec![3]),
+        (AgentAudio::Off, Steer::Refused, "single", vec![2, 3]),
+        // The same thread still gets the clip of a caption it read as text.
+        (AgentAudio::Single, Steer::Answered, "single", vec![2, 3]),
+    ] {
+        let case = format!("{start:?} {steer:?} {next}");
+        let (Recording { f, dir, context }, agent) = record(cx, start);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let (single, name, expected) = (next == "single", case.clone(), heard.clone());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":"first"}}))
+                .await;
+            let first = if start == AgentAudio::Single {
+                vec![1]
+            } else {
+                vec![]
+            };
+            assert_eq!(clips(&p), first, "{name}");
+            server
+                .item("started", "first", json!({"type":"commandExecution"}))
+                .await;
+            let request = server.receive().await.unwrap();
+            assert_eq!(request["method"], "turn/steer");
+            let p = &request["params"];
+            assert!(message(p).contains("[00:05]"), "{}", message(p));
+            // Steering is text in every mode.
+            assert_eq!(p["input"].as_array().unwrap().len(), 1);
+            if steer == Steer::Refused {
+                server
+                    .send(json!({"id":request["id"],"error":{"code":-32600,
+                        "message":"no active turn to steer"}}))
+                    .await;
+            } else {
+                server
+                    .send(json!({"id":request["id"],"result":{"turnId":"first"}}))
+                    .await;
+            }
+            if steer == Steer::Skipped {
+                server.respond("turn/interrupt", json!({})).await;
+                server.usage("first", [100, 0, 10], [100, 0, 10]).await;
+                server.finish("first", "interrupted").await;
+            } else {
+                server.answer("first", &update(json!({})), 100).await;
+            }
+            if single {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":"next"}}))
+                    .await;
+                assert_eq!(clips(&p), expected, "{name}");
+                server.answer("next", &update(json!({})), 200).await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, _, cx| reveal(v, 1, cx));
+        update_now(&f, cx);
+        f.until(cx, |v| {
+            let activity = v.agent().unwrap().activity();
+            activity.is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+        });
+        act(&f, cx, |v, w, cx| {
+            reveal(v, 2, cx);
+            v.session.hint_requested = true;
+            v.preempt_agent(w, cx);
+            assert!(v.session.drafts.agent.as_ref().unwrap().steering);
+        });
+        if steer == Steer::Skipped {
+            f.until(cx, |v| !v.session.drafts.agent.as_ref().unwrap().steering);
+            assert!(agent.skip(false));
+        }
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            assert!(v.message.is_empty(), "{case}: {}", v.message);
+            let covered = match steer {
+                Steer::Answered => vec![1, 2],
+                Steer::Refused => vec![1],
+                Steer::Skipped => vec![],
+            };
+            let known = v.session.drafts.covered.iter().copied();
+            assert_eq!(known.collect::<Vec<_>>(), covered, "{case}");
+            v.click(A::AgentAudio(next.into()), w, cx);
+        });
+        f.until(cx, idle);
+        let listener = (!single).then(|| {
+            let mut lane = attach_lane(&f, &agent);
+            let name = case.clone();
+            f.rt.spawn(async move {
+                lane.isolate().await;
+                let p = lane.respond("turn/start", json!({"turn":{"id":"e"}})).await;
+                assert_eq!(lane_clips(&p), heard, "{name}");
+                lane.finish("e", "completed").await;
+                assert!(lane.receive().await.is_none());
+            })
+        });
+        act(&f, cx, |v, w, cx| {
+            if steer == Steer::Answered {
+                // Nothing new to hear yet.
+                assert!(!v.drive_editor(w, cx), "{case}");
+            }
+            reveal(v, 3, cx);
+            if !single {
+                assert!(v.drive_editor(w, cx), "{case}");
+            }
+        });
+        if single {
+            update_now(&f, cx);
+        }
+        f.until(cx, idle);
+        end(&f, cx, agent);
+        f.rt.block_on(async {
+            script.await.unwrap();
+            if let Some(listener) = listener {
+                listener.await.unwrap();
+            }
+        });
+    }
+}
+
 /// The switch can come while a batch runs. What it covers is no new speech.
 #[gpui_kit::test]
 fn audio_lane_enabled_during_a_batch_skips_what_the_batch_covers(

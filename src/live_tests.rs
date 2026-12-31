@@ -2917,7 +2917,7 @@ async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech()
         let dir = take.dir.path();
         timeout(
             Duration::from_secs(20),
-            crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings),
+            crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings, &direct()),
         )
         .await
         .unwrap()
@@ -2948,13 +2948,17 @@ async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech()
 // Gemini closes or stays silent with queued speech unanswered.
 #[tokio::test]
 async fn queued_speech_without_an_answer_is_reported_after_stop() {
-    for (answers, closes, voiced, gap) in [
-        (0, true, 1000, true),
-        (0, false, 600, true),
-        (1, true, 1000, true),
-        (2, true, 1000, false),
+    for (answers, text, closes, voiced, gap) in [
+        (0, "Words.", true, 1000, true),
+        (0, "Words.", false, 600, true),
+        (1, "Words.", true, 1000, true),
+        (2, "Words.", true, 1000, false),
+        // An empty answer loses the phrase just the same.
+        (2, "", true, 1000, true),
+        (2, " ", false, 600, true),
         // Two clicks are not worth a warning.
-        (0, true, 50, false),
+        (0, "Words.", true, 50, false),
+        (2, "", true, 50, false),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
@@ -2967,7 +2971,7 @@ async fn queued_speech_without_an_answer_is_reported_after_stop() {
                 ends += usize::from(text.contains("audioStreamEnd"));
             }
             for _ in 0..answers {
-                let event = json!({"serverContent":{"inputTranscription":{"text":"Words."}}});
+                let event = json!({"serverContent":{"inputTranscription":{"text":text}}});
                 ws.send(Message::Text(event.to_string().into()))
                     .await
                     .unwrap();
@@ -2995,17 +2999,119 @@ async fn queued_speech_without_an_answer_is_reported_after_stop() {
         let dir = take.dir.path();
         timeout(
             Duration::from_secs(14),
-            crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings),
+            crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings, &direct()),
         )
         .await
         .unwrap()
         .unwrap();
         server.await.unwrap();
         let c = take.feed.lock().unwrap();
-        assert_eq!(c.lines.len(), answers);
+        let rows = if text.trim().is_empty() { 0 } else { answers };
+        assert_eq!(c.lines.len(), rows);
         let notice = c.recognition_warning(false).unwrap_or_default();
         let expected = "Me • Gemini did not return all of the speech.";
         assert_eq!(notice.starts_with(expected), gap, "{answers} {closes}");
         assert_eq!(notice.is_empty(), !gap);
+    }
+}
+
+// The provider names the audio it answers by its level, so the test knows the
+// true source of every caption. Each answer comes in two parts.
+#[tokio::test]
+async fn queued_mute_changes_open_separate_gemini_sessions() {
+    for interims in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let mut level = 0;
+                    while let Some(Ok(message)) = ws.next().await {
+                        let Ok(v) = serde_json::from_slice::<Value>(&message.into_data()) else {
+                            continue;
+                        };
+                        let input = &v["realtimeInput"];
+                        if let Some(data) = input["audio"]["data"].as_str() {
+                            let pcm = STANDARD.decode(data).unwrap();
+                            let samples = pcm.as_chunks::<2>().0.iter();
+                            let loudest = samples.map(|s| i16::from_le_bytes(*s)).max();
+                            level = level.max(loudest.unwrap());
+                        }
+                        if input["audioStreamEnd"] != true || level == 0 {
+                            continue;
+                        }
+                        for part in ["one", "two"] {
+                            let text = format!("Level {level} {part}");
+                            let kinds = ["interimInputTranscription", "inputTranscription"];
+                            for kind in &kinds[usize::from(!interims)..] {
+                                let event = json!({"serverContent":{*kind:{"text":text}}});
+                                let event = Message::Text(event.to_string().into());
+                                ws.send(event).await.unwrap();
+                            }
+                        }
+                        level = 0;
+                    }
+                });
+            }
+        });
+        let take = Take::new("gemini-transcribe-live-1");
+        {
+            let mut c = take.feed.lock().unwrap();
+            let read = std::time::Instant::now();
+            for ms in [3000, 4500, 6000] {
+                let at = read + Duration::from_millis(ms);
+                c.observe_mute(ms, Some((at, true)));
+            }
+            let at = read + Duration::from_millis(6300);
+            c.observe_mute(6300, Some((at, false)));
+        }
+        let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
+        for ms in (0..10_000).step_by(50) {
+            let level = match ms {
+                500..1500 => 3000,
+                4000..5000 => 4000,
+                8000..9000 => 5000,
+                _ => 0,
+            };
+            let packet = Packet {
+                source: 0,
+                ms,
+                pcm: vec![level; 1200],
+            };
+            tx.try_send(packet).unwrap();
+        }
+        let (dial, _, calls) = dialer(vec![Ok(address)], None);
+        let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+        let ws = dial(take.settings.clone(), 0).await.unwrap();
+        let run =
+            crate::gemini::stream(ws, 0, &mut rx, &take.feed, take.dir.path(), settings, &dial);
+        let stop = async {
+            while take.feed.lock().unwrap().lines.len() < 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(tx);
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async { tokio::join!(run, stop) })
+            .await
+            .unwrap();
+        result.unwrap();
+        server.abort();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let saved = std::fs::read_to_string(take.dir.path().join("transcript.txt")).unwrap();
+        let c = take.feed.lock().unwrap();
+        assert_eq!(saved, c.transcript());
+        assert_eq!(c.recognition_warning(false), None);
+        for (line, row) in saved.lines().zip(c.turns()) {
+            let muted = line.contains("Level 4000");
+            assert_eq!(muted_line(line), muted, "{saved}");
+            assert_eq!(row.private_audio, muted, "{saved}");
+            assert_eq!(c.command_eligible(row.turn_id), muted, "{saved}");
+        }
+        for (level, time) in [(3000, "[00:0"), (4000, "[00:04]"), (5000, "[00:08]")] {
+            let lines = saved.lines().filter(|l| l.contains(&level.to_string()));
+            assert_eq!(lines.filter(|l| l.starts_with(time)).count(), 2, "{saved}");
+        }
     }
 }
