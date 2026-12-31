@@ -3314,7 +3314,8 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             let p = next.speech("recovery", &[2, 3]).await;
             assert!(state(&p)["review_clips"].is_null());
             assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
-            assert!(message(&p).contains("Meeting background"));
+            assert_eq!(message(&p).contains("Meeting background"), !saved);
+            assert_eq!(message(&p).contains("40 trays of salmn"), !saved);
             assert!(message(&p).contains("Who brings the rice?"));
             if outage {
                 next.miss_deadline("recovery", 400).await;

@@ -1527,6 +1527,9 @@ impl Agent {
         if replacing && (new || requested.audio == AgentAudio::Single) {
             state.forget_pending();
         }
+        // A resumed saved thread still has its transcript. Only a new
+        // thread needs Minuta to rebuild the meeting background.
+        state.rebuilding = new && replacing;
         if new {
             // A name is a convenience. The thread works without one.
             if self.config.kind == AgentKind::Persisted {
@@ -1539,9 +1542,6 @@ impl Agent {
                 state.heard.clear();
                 state.unreviewed.clear();
             }
-            // Thread history and work already committed to Minuta have
-            // different lifetimes. Restore context even after a settings change.
-            state.rebuilding |= replacing;
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
