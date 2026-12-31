@@ -4,7 +4,7 @@ use crate::store::{Highlight, Kind, SpokenQuestion, Topic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) fn same(a: &Value, b: &Value) -> bool {
+pub(in crate::desktop) fn same(a: &Value, b: &Value) -> bool {
     a["quote"] == b["quote"]
         && match (a["turn_id"].as_u64(), b["turn_id"].as_u64()) {
             (Some(left), Some(right)) => left == right,

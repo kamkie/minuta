@@ -267,3 +267,47 @@ fn undo_uses_the_destinations_latest_answer_in_live_notes() {
 fn undo_follows_the_renamed_intent_in_live_notes() {
     check_returned_answers(true);
 }
+
+fn reasked(undo: bool) {
+    let mut live = aligned(&["When?", "941", "When exactly?", "943", "Gate"]);
+    let [a, b] = topics(&mut live);
+    let id = ask(&mut live, &a, "When?", "year", 1);
+    live.fact(&b, 5, "Gate", "East gate");
+    merge_topics(&mut live, &a, &b);
+    apply(&mut live, answer(&id, 2, "941"));
+    assert_eq!(ask(&mut live, &b, "When exactly?", "year", 3), id);
+    apply(&mut live, answer(&id, 4, "943"));
+    let target = if undo {
+        merge::undo(&mut live.topics).unwrap();
+        a
+    } else {
+        apply(
+            &mut live,
+            json!({"op":"split_topic","source_topic_id":b,
+            "new_title":"Dating","move_entry_ids":[id]}),
+        )["topic_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let turns = |topic: &str| {
+        live.topic(topic).fields["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["turn_id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&target), [1, 2, 3, 4]);
+    assert_eq!(turns(&b), [5]);
+}
+
+#[test]
+fn reasked_question_moves_all_quotes_on_split() {
+    reasked(false);
+}
+
+#[test]
+fn reasked_question_moves_all_quotes_on_undo() {
+    reasked(true);
+}

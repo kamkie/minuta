@@ -1,6 +1,7 @@
 //! Apply proposed changes only against the completed turns sent for analysis.
 use super::{
     actions, hint_key,
+    merge::history,
     store::{AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus},
 };
 use serde_json::{Value, json};
@@ -339,6 +340,13 @@ fn update_question(
         }
     }
     if let Some(i) = existing {
+        // A repeated question can also withdraw a previous answer. Keep its
+        // citation with this ID before replacing the stored question.
+        match (&item.questions[i].answer, &q.answer) {
+            (Some(_), None) => history::withdraw_answer(item, i),
+            (Some(old), Some(new)) if !history::same(old, new) => history::remember_answer(item, i),
+            _ => {}
+        }
         item.questions[i] = q;
     } else {
         item.questions.push(q);
