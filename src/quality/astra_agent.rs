@@ -2700,6 +2700,11 @@ impl Agent {
             });
         }
         self.bill("final", charge.as_ref());
+        Ok(())
+    }
+
+    pub async fn check_final_audio(&self, app: &App, dir: &Path, id: &str, delta: &Value) {
+        let state = self.state.lock().await;
         if state.effective.audio == AgentAudio::Single {
             // Look for one still-readable clip using the same recording,
             // privacy and edit checks as the live drain. A transport loss or
@@ -2713,7 +2718,6 @@ impl Agent {
                 self.watch.lock().recovery_audio = more;
             }
         }
-        Ok(())
     }
 
     /// End the live role and leave the thread ready for Codex Desktop. The

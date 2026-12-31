@@ -5299,6 +5299,69 @@ fn clips_of_earlier_recordings_are_never_sent(cx: &mut gpui_kit::TestAppContext)
 }
 
 #[gpui_kit::test]
+fn complete_draft_still_checks_unheard_clips_without_a_final_turn(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for drop_both in [true, false] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let script = f.rt.spawn(async move {
+            server.temporary_or_resume(false).await;
+            server.speech("text", &[]).await;
+            server
+                .answer("text", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            if drop_both {
+                let lost = server.receive().await.unwrap();
+                assert_eq!(clips(&lost["params"]), [1, 2, 3]);
+                server = peer(stream);
+                server.temporary_or_resume(false).await;
+                let retry = server.receive().await.unwrap();
+                assert_eq!(clips(&retry["params"]), [1, 2, 3]);
+            } else {
+                server.speech("drain", &[1, 2, 3]).await;
+                server.answer("drain", &update(json!({})), 200).await;
+                assert!(server.receive().await.is_none());
+            }
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        // The live feed is switching to the archive. Text is ready, clips are not.
+        act(&f, cx, |v, _, _| {
+            *v.backend.processing.lock().unwrap() = true
+        });
+        update_now(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            *v.backend.processing.lock().unwrap() = false;
+            assert!(v.session.drafts.ready.is_some(), "{}", v.message);
+        });
+        assert_eq!(agent.covered(), [1, 2, 3].into());
+        assert!(agent.listened().is_empty());
+        stop(&f, cx);
+        f.rt.block_on(script).unwrap();
+        assert_eq!(f.rt.block_on(agent.reconnections()), usize::from(drop_both));
+        assert_eq!(agent.listened().len(), if drop_both { 0 } else { 3 });
+        assert_eq!(agent.recovery_pending(), drop_both);
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert_eq!(summary.contains("analysis is incomplete"), drop_both);
+        let (overview, details) = store::note_parts(&summary);
+        let (tldr, note) = store::note_layers(overview);
+        assert!(tldr.contains("40 trays.") && note.contains("Salmon ordered."));
+        assert!(details.contains("00:01 · Ada"));
+        assert!(
+            !agent
+                .replay_events()
+                .iter()
+                .any(|(_, e)| e["task"] == "final")
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn small_audio_backlog_after_final_compaction_or_two_disconnects_warns(
     cx: &mut gpui_kit::TestAppContext,
 ) {
