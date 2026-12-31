@@ -1,6 +1,6 @@
 //! Live gauges: the mirrored energy graph in the recording bar and the
 //! METRICS panel with analysis lanes and costs.
-use super::view::{clock, column, heading, icon, left_row, row};
+use super::view::{clock, column, disclosure, heading, icon, left_row, row};
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -799,9 +799,9 @@ impl Desktop {
         let full = short + line + GAP + kpi_height(inner);
         let open = !self.ui.metrics_collapsed && short <= room;
         let tiles = open && full <= room;
-        let title = format!("{} {}", if open { "▾" } else { "▸" }, t("Metrics"));
-        let mut name = left_row().gap_2().child(
-            heading(title.clone(), c.muted_foreground)
+        let title = t("Metrics");
+        let mut name = left_row().gap_1().child(disclosure(open, cx)).child(
+            heading(title, c.muted_foreground)
                 .id("metrics-title")
                 .test_support()
                 .aria_label(title.to_uppercase()),
@@ -821,8 +821,9 @@ impl Desktop {
             );
         }
         let mut header = row().h(px(HEADER)).flex_shrink_0().gap_1p5().child(
-            self.control(A::FoldMetrics, t("Metrics"), false, true, cx)
+            self.control(A::FoldMetrics, title, false, true, cx)
                 .toggled(open)
+                .aria_expanded(open)
                 .flex_1()
                 .min_w_0()
                 .h(px(HEADER))

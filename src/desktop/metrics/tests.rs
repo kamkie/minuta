@@ -800,13 +800,35 @@ fn hidden_transcript_releases_all_space_with_or_without_metrics(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn metrics_disclosure_tracks_automatic_folding_when_space_runs_out(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, _, cx| entity.update(cx, meeting));
+    for (height, expanded) in [(900., true), (470., false), (900., true)] {
+        f.resize(cx, 600., height);
+        f.run(cx, |entity, w, cx| {
+            w.render_frame(cx);
+            assert!(!entity.read(cx).ui.metrics_collapsed);
+            let fold = w.find("FoldMetrics");
+            assert_eq!(fold.bounds().size.height, px(HEADER));
+            assert_eq!(fold.expanded(), Some(expanded));
+            assert_eq!(fold.checked(), Some(expanded));
+            assert_eq!(!w.find_all("metrics/Bill").is_empty(), expanded);
+            assert!(inside(&at(w, "metrics-title"), &fold.bounds()));
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 900.);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, meeting);
         w.render_frame(cx);
-        assert_eq!(w.find("metrics-title").label(), Some("▾ METRICS"));
+        assert_eq!(w.find("metrics-title").label(), Some("METRICS"));
+        assert_eq!(w.find("FoldMetrics").label(), Some("Metrics"));
+        assert_eq!(w.find("FoldMetrics").expanded(), Some(true));
+        assert_eq!(w.find("metrics/Bill").expanded(), None);
         assert_eq!(w.find("FoldMetrics").checked(), Some(true));
         let open = at(w, "metrics-panel");
         let hints = at(w, "hint-list");
@@ -817,7 +839,8 @@ fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
 
         w.click("FoldMetrics", cx);
         w.render_frame(cx);
-        assert_eq!(w.find("metrics-title").label(), Some("▸ METRICS"));
+        assert_eq!(w.find("metrics-title").label(), Some("METRICS"));
+        assert_eq!(w.find("FoldMetrics").expanded(), Some(false));
         assert_eq!(w.find("FoldMetrics").checked(), Some(false));
         assert_eq!(w.find("metrics-summary").label(), Some("$0.60 · 87.9%"));
         assert_eq!(w.find_all("analysis-lag").len(), 1);
@@ -833,7 +856,9 @@ fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("metrics-title").label(), Some("▸ METRYKI"));
+        assert_eq!(w.find("metrics-title").label(), Some("METRYKI"));
+        assert_eq!(w.find("FoldMetrics").label(), Some("Metryki"));
+        assert_eq!(w.find("FoldMetrics").expanded(), Some(false));
         crate::i18n::set_ui_language("en");
         w.click("FoldMetrics", cx);
         w.render_frame(cx);

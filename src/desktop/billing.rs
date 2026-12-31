@@ -301,6 +301,16 @@ fn amount_row(label: impl Into<String>, amount: String) -> Div {
         )
 }
 
+fn token_count(n: u64) -> String {
+    let mut digits = n.to_string();
+    let mut end = digits.len();
+    while end > 3 {
+        end -= 3;
+        digits.insert(end, '\u{202f}');
+    }
+    digits
+}
+
 fn seconds(value: &Value, samples: u64) -> String {
     value.as_f64().filter(|_| samples > 0).map_or_else(
         || "—".into(),
@@ -483,9 +493,7 @@ impl Desktop {
                 (t("Output"), "output"),
                 (t("Including reasoning"), "reasoning"),
             ] {
-                let value = task[key]
-                    .as_u64()
-                    .map_or_else(|| "—".into(), |n| n.to_string());
+                let value = task[key].as_u64().map_or_else(|| "—".into(), token_count);
                 group = group.child(
                     row()
                         .justify_between()
@@ -751,7 +759,7 @@ mod tests {
                 w.render_frame(cx);
                 assert_eq!(w.find(id).expanded(), Some(true));
             }
-            assert_eq!(w.find(("input", 0usize)).label(), Some("Input · 1000"));
+            assert_eq!(w.find(("input", 0usize)).label(), Some("Input · 1\u{202f}000"));
             assert_eq!(w.find(("reasoning", 0usize)).label(), Some("Including reasoning · 5"));
             assert_eq!(w.find(("reasoning", 1usize)).label(), Some("Including reasoning · —"));
             entity.update(cx, |v, cx| {
@@ -777,8 +785,9 @@ mod tests {
                     v.ui.layout_revision += 1;
                     v.ui.show(Page::Costs);
                     v.ui.bill = true;
+                    v.session.show_cost_tokens = true;
                     v.meter = json!({"ms":60000, "costs":{"speech":"whisper","audio_usd":0.012, "repair_usd":0.012, "repair_ms":3500,
-                      "tasks":[{"mode":"memory","model":"gpt-6.3-astra","calls":2, "plan_calls":1,
+                      "tasks":[{"mode":"memory","model":"gpt-6.3-astra","calls":2, "plan_calls":1, "input":1312000, "output":0,
                          "missing":1, "usd":0,"timing":{"count":1,"auto":0,"wait_ms":0,"last":{"total_ms":12345}}}]}});
                     cx.notify();
                 });
@@ -810,6 +819,11 @@ mod tests {
                     top = recent.bottom();
                 }
                 assert!(w.find("cost-tokens").bounds().top() >= w.find("repair-charge").bounds().bottom());
+                let input = w.find(("input", 0usize));
+                assert!(input.label().unwrap().ends_with("1\u{202f}312\u{202f}000"));
+                assert!(input.bounds().left() >= body.left() && input.bounds().right() <= body.right());
+                assert_eq!(input.bounds().size.height, px(18.));
+                assert!(w.find(("output", 0usize)).label().unwrap().ends_with(" · 0"));
                 crate::i18n::set_ui_language("en");
             });
         }
