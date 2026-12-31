@@ -109,6 +109,47 @@ pub(in crate::desktop) fn compose_edits(
     Some(parts)
 }
 
+/// The same original quote can occur again inside a replacement. Unchanged
+/// context on either side keeps its ownership even when byte lengths shift.
+pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
+    if quote.is_empty()
+        || row.manual_edit.is_some()
+        || row.resegment.is_some()
+        || row
+            .correction
+            .as_ref()
+            .is_none_or(|edit| edit.source != "memory")
+    {
+        return false;
+    }
+    let Some(spans) = spans(row) else {
+        return false;
+    };
+    spans.iter().any(|span| {
+        let raw = &span.edit.heard;
+        let shown = &span.edit.likely;
+        let prefix = raw
+            .bytes()
+            .zip(shown.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = raw
+            .bytes()
+            .rev()
+            .zip(shown.bytes().rev())
+            .take(raw.len().min(shown.len()) - prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let left = span.shown.start + prefix;
+        let right = span.shown.end - suffix;
+        // Include overlapping copies and quotes crossing a deletion point.
+        row.display_text
+            .char_indices()
+            .take_while(|(i, _)| *i < right)
+            .any(|(i, _)| i + quote.len() > left && row.display_text[i..].starts_with(quote))
+    })
+}
+
 pub(in crate::desktop) fn original_answer<'a>(
     row: &'a TranscriptTurn,
     quote: &str,

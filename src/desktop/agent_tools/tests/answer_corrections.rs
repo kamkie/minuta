@@ -48,6 +48,46 @@ fn original_and_corrected_anchors_are_distinct() {
 }
 
 #[test]
+fn shared_context_keeps_its_original_anchor_when_the_replacement_changes_length() {
+    for (raw, heard, likely, shared) in [
+        (
+            "We lend fifteen blue chairs.",
+            "fifteen blue",
+            "fifty blue",
+            "blue chairs",
+        ),
+        (
+            "We lend fifteen chairs on Friday.",
+            "fifteen chairs on Friday",
+            "fifty chairs on Friday",
+            "on Friday",
+        ),
+        (
+            "Wypożyczamy piętnaście krzeseł w piątek.",
+            "piętnaście krzeseł",
+            "pięćdziesiąt krzeseł",
+            "krzeseł w piątek",
+        ),
+        (
+            "We lend fifteen blue chairs.",
+            "lend fifteen",
+            "lend fifty",
+            "We lend",
+        ),
+    ] {
+        let mut live = meeting(raw);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        let saved = live.rows[1].correction.as_ref().unwrap();
+        assert_eq!(saved.heard, heard);
+        assert_eq!(saved.likely, likely);
+        let reply = live.board(json!([answer(shared)]));
+        assert_eq!(statuses(&reply), ["ok"], "{raw} {reply}");
+        let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+        assert_eq!(proof["quote"], shared);
+    }
+}
+
+#[test]
 fn disjoint_replacements_keep_their_own_boundaries() {
     for together in [true, false] {
         for reverse in [true, false] {
@@ -71,6 +111,7 @@ fn disjoint_replacements_keep_their_own_boundaries() {
             }
             for (quote, raw) in [
                 ("fifty chairs", "fifteen chairs"),
+                ("on Friday", "on Friday"),
                 ("to Beth", "to Ben"),
                 (
                     "fifty chairs on Friday to Beth",

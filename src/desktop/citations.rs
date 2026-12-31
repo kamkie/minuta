@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 mod corrections;
 use corrections::corrected_quote;
-pub(super) use corrections::{compose_edits, original_answer};
+pub(super) use corrections::{answer_moved, compose_edits, original_answer};
 mod timing;
 pub(super) use timing::Interval;
 
@@ -51,33 +51,6 @@ pub(super) struct Citations<'a> {
 fn unique(text: &str, quote: &str) -> bool {
     text.find(quote)
         .is_some_and(|at| Some(at) == text.rfind(quote))
-}
-
-/// An original quote may also occur at a different location inside the
-/// replacement. Check every possible start, including overlapping copies.
-pub(super) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
-    let Some(edit) = row.correction.as_ref() else {
-        return false;
-    };
-    if quote.is_empty()
-        || row.manual_edit.is_some()
-        || row.resegment.is_some()
-        || edit.source != "memory"
-    {
-        return false;
-    }
-    let Some(at) = row.raw_text.find(&edit.heard) else {
-        return false;
-    };
-    let end = at + edit.likely.len();
-    row.display_text
-        .char_indices()
-        .take_while(|(i, _)| *i < end)
-        .any(|(i, _)| {
-            i + quote.len() > at
-                && row.display_text[i..].starts_with(quote)
-                && row.raw_text.get(i..i + quote.len()) != Some(quote)
-        })
 }
 
 fn moved_correction(
