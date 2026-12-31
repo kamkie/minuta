@@ -3331,6 +3331,48 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_redact_private_markers_before_recovery_and_receipts() {
+    let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);
+    live.rows[0].private_audio = true;
+    live.transcript = live
+        .transcript
+        .replace("[00:01] Ada", &format!("[00:01] {}", crate::live::MUTED));
+    for (id, excerpt) in [(1, "Private excerpt"), (2, "Muted excerpt")] {
+        let body = format!(
+            "Public [[t{id}:{excerpt}]]\nSafe [[t{id}:{excerpt}\nNext [[t{id}:{excerpt} [[t3:Shared]]\nAnother [[t {id}:{excerpt}]]"
+        );
+        let rev = live.rev("note_rev");
+        let reply = note(
+            &mut live,
+            rev,
+            json!([{
+                "op":"upsert_section","layer":"details","heading":"Survey","section_id":"lot","markdown":body
+            }]),
+        );
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(
+            reply["results"][0]["unresolved_sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(!reply.to_string().contains(excerpt));
+        for rendered in [
+            live.engine.note.render(),
+            crate::desktop::render_details(&body, &live.transcript, &live.rows),
+        ] {
+            assert!(
+                !rendered.contains(excerpt) && !rendered.contains("[[t"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("Next Shared (00:02–00:03)"), "{rendered}");
+            assert!(!rendered.contains("00:00") && !rendered.contains("00:01"));
+        }
+    }
+}
+
+#[test]
 fn timeline_citations_report_malformed_sources_in_note_receipts() {
     let mut live = aligned(&["Survey complete"]);
     let reply = note(

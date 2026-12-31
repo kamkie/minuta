@@ -208,15 +208,36 @@ impl Citations<'_> {
         let mut rest = text;
         while let Some((before, token)) = rest.split_once("[[t") {
             out.push_str(before);
+            let raw = token;
+            let token = token.trim_start_matches([' ', '\t']);
             let digits = token.bytes().take_while(u8::is_ascii_digit).count();
             if digits == 0 && !token.starts_with(':') {
                 out.push_str("[[t");
-                rest = token;
+                rest = raw;
                 continue;
             }
             let (number, after_id) = token.split_at(digits);
             let id = number.parse::<u64>().ok();
             let body = after_id.strip_prefix(':').unwrap_or(after_id);
+            // Handle private sources before recovering malformed prose. Neither
+            // the note nor the next Agent receipt should repeat their excerpt.
+            if let Some(&i) = id.and_then(|id| self.positions.get(&id))
+                && (self.rows[i].private_audio
+                    || lines
+                        .get(i)
+                        .is_some_and(|line| crate::live::muted_line(line)))
+            {
+                unresolved.push(json!({"turn_id":id,"quote":""}));
+                rest = match body.split_once("]]") {
+                    Some((excerpt, tail)) if !excerpt.contains("[[t") => tail,
+                    _ => {
+                        let end = body.find(['\n', '\r']).unwrap_or(body.len());
+                        let next = body[..end].find("[[t").unwrap_or(end);
+                        &body[next..]
+                    }
+                };
+                continue;
+            }
             // A broken opener cannot consume another reference or the prose
             // between them. Drop just the opener and resume scanning.
             let Some((quote, tail)) = body
@@ -248,14 +269,8 @@ impl Citations<'_> {
             if interval.is_none_or(|time| time.approximate) {
                 unresolved.push(json!({"turn_id":id,"quote":quote}));
             }
-            let private = self.positions.get(&id).is_some_and(|&i| {
-                self.rows[i].private_audio
-                    || lines
-                        .get(i)
-                        .is_some_and(|line| crate::live::muted_line(line))
-            });
             let slot = details && interval.is_some() && timestamp_slot(&out, tail, quote);
-            let inline = !quote.is_empty() && !private && !slot;
+            let inline = !quote.is_empty() && !slot;
             // Keep a range or hyphenated word intact when the quote begins it.
             let attached = inline
                 && tail
