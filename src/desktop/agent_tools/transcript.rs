@@ -104,6 +104,7 @@ pub(in crate::desktop) fn revisable(row: &TranscriptTurn) -> bool {
 // boundaries keep the highlighted span readable.
 fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> TranscriptTurn {
     let mut next = row.clone();
+    next.remember_evidence();
     next.memory_edits.clear();
     next.correction_terms = edit
         .vocabulary
@@ -693,7 +694,7 @@ pub(super) fn apply(
         })?;
     let mut next = if let Some(segment) = &row.resegment {
         let mut next = row.clone();
-        next.remember_segment();
+        next.remember_evidence();
         next.resegment = Some(Resegmentation {
             group: segment.group.clone(),
             text: update.display_text,

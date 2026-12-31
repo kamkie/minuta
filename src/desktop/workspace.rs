@@ -51,7 +51,11 @@ pub(super) struct MeetingSession {
     pub talk: Option<talk::Talk>,
     pub voice_entries: Vec<talk::Entry>,
     pub voice_pending: bool,
+    pub editing_command: Option<usize>,
+    pub command_feedback: Option<(String, String)>,
     pub reinterpret: Option<reinterpret::RetryTurn>,
+    pub reinterpret_error: Option<(u64, String)>,
+    pub lanes: Vec<metrics::Lane>,
     pub recheck: Option<u64>,
     pub recheck_request: Option<u64>,
     pub recheck_retried: bool,
@@ -345,7 +349,9 @@ impl Desktop {
                 self.close_modal(w, cx);
             } else if self.ui.visible(Page::Language) && !self.get("term_filter", cx).is_empty() {
                 self.set("term_filter", "", w, cx);
-            } else if (self.reply.is_some() || self.session.ask_topic.is_some())
+            } else if (self.reply.is_some()
+                || self.session.ask_topic.is_some()
+                || self.session.editing_command.is_some())
                 && self.areas["question"]
                     .read(cx)
                     .focus_handle(cx)

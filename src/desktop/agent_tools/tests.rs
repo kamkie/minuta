@@ -2523,3 +2523,93 @@ fn details_alone_cannot_export_an_empty_overview() {
     assert!(crate::store::export_overview(dir.path(), &summary).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn revised_sources_replace_or_retract_only_the_cited_item_without_answering_it() {
+    let mut live = Live::new(TALK);
+    let topic =
+        live.board(json!([{"op":"create_topic","title":"Order"}]))["results"][0]["topic_id"]
+            .clone();
+    let fact = live.fact(topic.as_str().unwrap(), 1, "40 trays", "40 trays ordered");
+    let opened=live.board(json!([{"op":"open_question","topic_id":topic,"intent":"owner","text":"Who brings the rice?","turn_ids":[2]}]));
+    let id = opened["results"][0]["question_id"].clone();
+    let replace = |quote: &str, text: Value| json!({"op":"revise_source","topic_id":topic,"turn_id":2,"quote":quote,"text":text,"question_id":id});
+    assert_eq!(
+        statuses(&live.board(json!([replace("rice", Value::Null)]))),
+        ["invalid"]
+    );
+    live.rows[1].edit_wording("Who brings the bread?".into());
+    live.rows[0].edit_wording("We ordered 14 trays of salmon".into());
+    let briefing = live.lend(|engine, m| engine.briefing(m));
+    assert_eq!(briefing["revised_sources"][0]["question_id"], id);
+    assert_eq!(
+        briefing["revised_sources"][0]["caption"],
+        "Who brings the bread?"
+    );
+    assert_eq!(briefing["revised_sources"][1]["entry_id"], fact);
+    let before = json!(live.topics);
+    assert_eq!(
+        statuses(&live.board(json!([replace("rice", json!("Invalid"))]))),
+        ["invalid"]
+    );
+    assert_eq!(json!(live.topics), before);
+    let changes=live.board(json!([replace("bread",json!("Who brings bread?")),
+        {"op":"revise_source","topic_id":topic,"entry_id":fact,"turn_id":1,"quote":"14 trays","text":"14 trays ordered"}]));
+    assert_eq!(statuses(&changes), ["ok", "ok"], "{changes}");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let saved: MeetingTopics = serde_json::from_value(json!(live.topics)).unwrap();
+    let q = &saved.topics[0].questions[0];
+    assert_eq!(q.question_id, id);
+    assert_eq!(q.text, "Who brings bread?");
+    assert_eq!(saved.topics[0].related[1].text, q.text);
+    assert_eq!(q.sources[0]["quote"], "bread");
+    assert!(q.pending() && q.answer.is_none());
+    assert_eq!(saved.topics[0].related[0].entry_id, fact);
+    assert_eq!(saved.topics[0].related[0].text, "14 trays ordered");
+    live.rows[1].edit_wording("Rice arrived.".into());
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(live.topics.topics[0].questions.len(), 1);
+    let mut op = replace("Rice arrived", Value::Null);
+    assert_eq!(statuses(&live.board(json!([op]))), ["invalid"]);
+    op["retract"] = json!(true);
+    let reply = live.board(json!([op]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(live.topics.topics[0].questions.is_empty());
+    assert_eq!(live.topics.topics[0].related.len(), 1);
+}
+
+#[test]
+fn cosmetic_source_reanchors_preserve_progress_until_the_question_changes() {
+    let mut live = Live::new(TALK);
+    let topic =
+        live.board(json!([{"op":"create_topic","title":"Delivery"}]))["results"][0]["topic_id"]
+            .clone();
+    let question=live.board(json!([{"op":"open_question","topic_id":topic,"intent":"owner","text":"Who brings the rice?","turn_ids":[2]}]))["results"][0]["question_id"].clone();
+    let partial=live.board(json!([{"op":"update_question","question_id":question,"state":"partial","known":"Ben","gaps":["time"],"answer_turn_id":3,"answer_quote":"Ben brings the rice"}]));
+    assert_eq!(statuses(&partial), ["ok"], "{partial}");
+    let progress = live.topics.topics[0].questions[0].clone();
+    assert_eq!(progress.state, AnswerState::Partial);
+    assert!(progress.answer.is_some());
+    let mut op = json!({"op":"revise_source","topic_id":topic,"turn_id":2,"question_id":question,"reanchor":true});
+    for caption in ["Who brings the rice.", "Who brings the rice!"] {
+        live.rows[1].edit_wording(caption.into());
+        op["quote"] = json!(caption);
+        let receipt = live.board(json!([op]));
+        assert_eq!(receipt["results"][0]["reanchored"], true, "{receipt}");
+        let q = &live.topics.topics[0].questions[0];
+        assert_eq!(q.sources[0]["quote"], caption);
+        assert_eq!(q.state, progress.state);
+        assert_eq!(q.answer, progress.answer);
+        assert_eq!(q.known, progress.known);
+        assert_eq!(q.gaps, progress.gaps);
+        op["reanchor"] = json!(false);
+        op["text"] = json!(progress.text);
+    }
+    live.rows[1].edit_wording("Who orders fish?".into());
+    op["quote"] = json!("orders fish");
+    op["text"] = json!("Who orders fish?");
+    assert_eq!(statuses(&live.board(json!([op]))), ["ok"]);
+    let q = &live.topics.topics[0].questions[0];
+    assert_eq!(q.state, AnswerState::Open);
+    assert!(q.answer.is_none() && q.gaps.is_empty() && q.known.is_empty());
+}

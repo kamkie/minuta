@@ -108,6 +108,7 @@ fn options(cwd: &Path) -> ThreadOptions<'_> {
         mode: ThreadMode::Agent {
             kind: AgentKind::Persisted,
             allowed_mcp: &[],
+            fast: false,
             web_search: WebSearch::Disabled,
         },
     }
@@ -155,6 +156,7 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
     options.mode = ThreadMode::Agent {
         kind: AgentKind::Persisted,
         allowed_mcp: &["allowed"],
+        fast: false,
         web_search: WebSearch::Cached,
     };
     let tools = [
@@ -201,8 +203,8 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
                 "model":"astra","modelProvider":"openai","allowProviderModelFallback":false,
                 "ephemeral":false,"historyMode":"paginated","cwd":cwd,"runtimeWorkspaceRoots":roots,
                 "sandbox":"read-only","approvalPolicy":"never","approvalsReviewer":"user","useSearchMcp":false,
-                "serviceName":"minuta_astra_agent","developerInstructions":"Use the supplied context.",
-                "config":{"notify":[],"web_search":"cached","mcp_servers":{
+                "serviceTier":null,"serviceName":"minuta_astra_agent","developerInstructions":"Use the supplied context.",
+                "config":{"notify":[],"features.fast_mode":true,"web_search":"cached","mcp_servers":{
                     "global":{"enabled":false},"project":{"enabled":false},"dotted.name":{"enabled":false}
                 }},
                 "dynamicTools":[f,{"type":"namespace","name":"notes","description":"Notes","tools":[f]}]
@@ -270,7 +272,7 @@ async fn rejects_mismatched_effective_settings_and_malformed_sources() {
         assert!(params.get("runtimeWorkspaceRoots").is_none());
         assert_eq!(
             params["config"],
-            json!({"notify":[],"web_search":"disabled"})
+            json!({"notify":[],"features.fast_mode":true,"web_search":"disabled"})
         );
     }
 }
@@ -283,6 +285,7 @@ async fn resume_rename_update_inject_and_delete() {
     options.mode = ThreadMode::Agent {
         kind: AgentKind::Persisted,
         allowed_mcp: &[],
+        fast: true,
         web_search: WebSearch::Live,
     };
     let items = vec![
@@ -294,6 +297,8 @@ async fn resume_rename_update_inject_and_delete() {
             rpc.resume("b", &options).await,
             Err(Fault::Verification{thread_id,..}) if thread_id=="a"
         ));
+        rpc.set_fast("a", false).await.unwrap();
+        rpc.set_fast("a", true).await.unwrap();
         rpc.set_name("a", "Meeting").await.unwrap();
         rpc.update_settings("a", Approval::OnRequest).await.unwrap();
         rpc.inject_items("a", items.clone()).await.unwrap();
@@ -318,12 +323,20 @@ async fn resume_rename_update_inject_and_delete() {
             }
             assert_eq!(
                 p,
-                json!({"threadId":id,"excludeTurns":true,"model":"astra","modelProvider":"openai",
+                json!({"threadId":id,"excludeTurns":true,"serviceTier":"fast","model":"astra","modelProvider":"openai",
                 "cwd":cwd,"useSearchMcp":false,"approvalPolicy":"never","approvalsReviewer":"user","sandbox":"read-only",
-                "config":{"notify":[],"web_search":"live"},"developerInstructions":"Use the supplied context."})
+                "config":{"notify":[],"features.fast_mode":true,"web_search":"live"},"developerInstructions":"Use the supplied context."})
             );
         }
         for (method, params) in [
+            (
+                "thread/settings/update",
+                json!({"threadId":"a","serviceTier":null}),
+            ),
+            (
+                "thread/settings/update",
+                json!({"threadId":"a","serviceTier":"fast"}),
+            ),
             ("thread/name/set", json!({"threadId":"a","name":"Meeting"})),
             (
                 "thread/settings/update",
@@ -747,6 +760,7 @@ async fn slow_allowed_server_does_not_delay_disabled_server_checks_on_start_or_r
     options.mode = ThreadMode::Agent {
         kind: AgentKind::Persisted,
         allowed_mcp: &["slow"],
+        fast: false,
         web_search: WebSearch::Disabled,
     };
     let client = async {
@@ -1138,9 +1152,10 @@ async fn shutdown_is_bounded_even_if_the_peer_stops_reading() {
 #[ignore = "installed Codex CLI and ChatGPT login, zero model turns"]
 async fn ephemeral_agent_handshake() {
     let cwd = std::env::current_dir().unwrap();
-    let (rpc, _events) = Rpc::launch(&cwd, Handler(Default::default()), LaunchOptions::default())
-        .await
-        .unwrap();
+    let (rpc, mut events) =
+        Rpc::launch(&cwd, Handler(Default::default()), LaunchOptions::default())
+            .await
+            .unwrap();
     let thread = rpc
         .start_thread(
             &ThreadOptions {
@@ -1148,6 +1163,7 @@ async fn ephemeral_agent_handshake() {
                 mode: ThreadMode::Agent {
                     kind: AgentKind::Ephemeral,
                     allowed_mcp: &[],
+                    fast: true,
                     web_search: WebSearch::Cached,
                 },
                 ..options(&cwd)
@@ -1156,6 +1172,24 @@ async fn ephemeral_agent_handshake() {
         )
         .await
         .unwrap();
+    assert_eq!(thread.service_tier.as_deref(), Some("priority"));
+    for (enable, expected) in [(false, "default"), (true, "priority")] {
+        rpc.set_fast(&thread.id, enable).await.unwrap();
+        let change = timeout(WAIT, async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.method == "thread/settings/updated"
+                    && event.params["threadId"] == thread.id
+                {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(change.params["threadId"], thread.id);
+        assert_eq!(change.params["threadSettings"]["serviceTier"], expected);
+    }
     rpc.unsubscribe(&thread.id).await.unwrap();
     rpc.shutdown().await.unwrap();
 }

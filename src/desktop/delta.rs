@@ -98,10 +98,11 @@ impl Desktop {
                     continue;
                 }
                 // The turn may have ended while this call was queued.
-                let _ = view.update(cx, |v, cx| {
+                let _ = view.update_in(cx, |v, w, cx| {
+                    let command = request.private_command;
                     request.apply(|call| {
                         if v.generation == generation {
-                            v.delta_call(call, cx)
+                            v.apply_delta_call(call, command, Some(w), cx)
                         } else {
                             closed()
                         }
@@ -158,8 +159,40 @@ impl Desktop {
         self.orientation()?["state"]["transcript_rev"].as_u64()
     }
 
-    /// Apply one call completely or leave the meeting unchanged.
+    #[cfg(test)]
     pub(super) fn delta_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
+        self.apply_delta_call(call, false, None, cx)
+    }
+
+    /// Apply one call completely or leave the meeting unchanged.
+    fn apply_delta_call(
+        &mut self,
+        call: &ToolCall,
+        command: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Value {
+        if command
+            && (!self.recording
+                || self.paused
+                || self.session.stopping
+                || !self.session.voice_pending)
+        {
+            return closed();
+        }
+        if command && call.tool == "private_command" {
+            let Some(w) = window else { return closed() };
+            return self.execute_command_ops(&call.arguments, w, cx);
+        }
+        if command && call.tool == "command_state" {
+            let Some(mut delta) = self.orientation() else {
+                return closed();
+            };
+            if let Some(live) = &self.session.drafts.delta {
+                delta["state"]["note"] = live.engine.note.state(true);
+            }
+            return delta;
+        }
         let manual = self.get("manual", cx);
         let (hold, ms) = (self.hold_presentation(), self.ms());
         let writable = !self.session.stopping;
@@ -169,14 +202,28 @@ impl Desktop {
         let mut engine = delta.engine.clone();
         let mut topics = self.topics.clone();
         let mut cards = self.hints.clone();
-        let mut run = self.session.hint_run.clone();
+        let mut run = if command {
+            Some(hints::HintRun {
+                requested: true,
+                invited: true,
+                goal: self.get("goal", cx),
+                prior: cards
+                    .iter()
+                    .filter(|h| !h.hidden && !h.pinned)
+                    .map(|h| (h.hint_id, h.clone()))
+                    .collect(),
+                ..Default::default()
+            })
+        } else {
+            self.session.hint_run.clone()
+        };
         let mut out = engine.call(
             &mut Meeting {
                 topics: &mut topics,
                 transcript: &self.transcript,
                 rows: &self.turns,
                 voice_choices: &self.meter["voiceChoices"],
-                notes: self.session.update_highlights.then_some(manual.as_str()),
+                notes: (command || self.session.update_highlights).then_some(manual.as_str()),
                 hints: &mut cards,
                 run: run.as_mut(),
                 hold,
@@ -202,7 +249,9 @@ impl Desktop {
             }
         }
         // Ranking state follows the cards, so a failed save can be retried.
-        self.session.hint_run = run;
+        if !command {
+            self.session.hint_run = run;
+        }
         if !out.transcript_changes.is_empty() {
             let ids = out
                 .transcript_changes

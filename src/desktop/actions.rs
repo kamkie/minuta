@@ -16,6 +16,7 @@ pub(super) enum Flag {
     UseQa,
     AutoRepair,
     AstraDelta,
+    AgentFast,
     AgentPersist,
     Listen,
     Final,
@@ -647,6 +648,16 @@ impl Desktop {
                 }
             }
         }
+        if let Some((id, _)) = &self.session.reinterpret_error {
+            let before = self.turns.iter().position(|r| r.turn_id == *id);
+            let after = rows.iter().find(|r| r.turn_id == *id);
+            if before.is_none_or(|i| after.is_none_or(|r| r.visible() != self.turns[i].visible())) {
+                self.session.reinterpret_error = None;
+                if let Some(i) = before {
+                    self.list.remeasure_items(i..i + 1);
+                }
+            }
+        }
         if let Some(id) = self.session.turn_menu {
             // The other audio channel may insert an earlier turn while a paid
             // retry is in flight. Track the selected utterance across that move.
@@ -757,6 +768,7 @@ impl Desktop {
             if !revise || !update.attributes(&rows[i]) {
                 update.dialogue.clone_from(&rows[i].dialogue);
             }
+            update.inherit_evidence(&rows[i]);
             update.reconcile_dialogue(&lines[i]);
             rows[i] = update.clone();
             accepted.push(update);
@@ -2197,6 +2209,7 @@ impl Desktop {
                 self.review(edit, w, cx);
             }
             A::Reply(arg) => {
+                self.session.editing_command = None;
                 self.reply = arg;
                 self.session.ask_topic = None;
                 self.areas["question"].update(cx, |e, cx| e.focus(w, cx));
@@ -2213,6 +2226,9 @@ impl Desktop {
                 crate::set_note_selection(&self.backend, id, index, part, !*flag)?;
                 *flag = !*flag;
             }
+            A::Ask if self.session.editing_command.is_some() => {
+                self.run_edited_command(w, cx)?;
+            }
             A::Steer | A::ClearDirection => {
                 if !self.recording || self.session.stopping || self.session.finishing {
                     return Ok(());
@@ -2222,6 +2238,7 @@ impl Desktop {
                     if text.is_empty() || self.session.image.is_some() {
                         return Ok(());
                     }
+                    self.session.editing_command = None;
                     self.set("question", "", w, cx);
                     text
                 } else {
@@ -2276,6 +2293,9 @@ impl Desktop {
                     self.log_hint_action(i, "addressed");
                 }
             }
+            A::VoiceCommand(i) if self.session.editing_command == Some(i) => {
+                self.run_edited_command(w, cx)?;
+            }
             A::VoiceCommand(i) => {
                 if let Some(entry) = self.session.voice_entries.get(i) {
                     self.interpret_turn(entry.text.clone(), self.fresh_voice_question(cx), w, cx)?;
@@ -2290,6 +2310,7 @@ impl Desktop {
                     self.session.tab = Tab::Questions;
                 }
                 if let A::FollowUp(i) = action {
+                    self.session.editing_command = None;
                     self.reply = Some(i);
                     self.session.ask_topic = None;
                 } else if let A::EditVoice(i) = action {
@@ -2301,6 +2322,8 @@ impl Desktop {
                         .into());
                     }
                     if let Some(entry) = self.session.voice_entries.get(i) {
+                        self.session.editing_command =
+                            (entry.destination == talk::Destination::Command).then_some(i);
                         self.reply = entry
                             .reply
                             .filter(|i| self.questions.get(*i).is_some_and(|q| q.answer.is_some()));
@@ -2322,6 +2345,7 @@ impl Desktop {
                         .into();
                     } else {
                         let text = q.text.clone();
+                        self.session.editing_command = None;
                         self.reply = None;
                         self.session.ask_topic = Some(board::topic_key(&self.topics.topics[n]));
                         self.set("question", text, w, cx);
@@ -2742,6 +2766,12 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
+            Flag::AgentFast if self.agent_settings_enabled() => {
+                if let Some(agent) = self.agent() {
+                    self.prefs.agent_fast = agent.fast_mode();
+                }
+                &mut self.prefs.agent_fast
+            }
             Flag::AgentPersist if idle && !self.private_meeting() => &mut self.prefs.agent_persist,
             Flag::AstraDelta if idle => &mut self.prefs.astra_live_delta,
             Flag::Listen => &mut self.prefs.listen,
@@ -2749,6 +2779,11 @@ impl Desktop {
             _ => return Ok(()),
         };
         *flag = !*flag;
+        if arg == Flag::AgentFast {
+            self.persist(cx)?;
+            self.refresh_agent_options(Some(self.prefs.agent_fast), w, cx);
+            return Ok(());
+        }
         if arg == Flag::UseQa && !self.prefs.use_qa {
             self.session.qa_due = None;
             self.session.socket = Default::default();

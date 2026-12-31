@@ -350,51 +350,82 @@ impl Desktop {
             self.voice_target(cx)
         };
         let feed = live::Feed::default();
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.session.talk = Some(Talk {
             destination,
             holding: true,
             feed: feed.clone(),
             release: Some(tx),
         });
+        let correction = (destination == Destination::Command
+            && self.agent().is_some()
+            && self.prefs.agent_audio != agent::AgentAudio::Off)
+            .then(|| self.id.clone())
+            .flatten();
         let worker = feed.clone();
         let generation = self.generation;
         self.message.clear();
         self.task(
-            w, cx,
-            move |_| async move {
-                let listen = live::dictate(audio, settings, &worker, engine);
-                tokio::pin!(listen);
-                let result = tokio::select! {
-                    result = &mut listen => {
-                        // Even a failed connection must keep the microphone isolated until release.
-                        let _ = rx.await;
-                        result
-                    },
-                    released = &mut rx => match released {
-                        Err(_) => Ok(String::new()),
-                        Ok(()) => tokio::time::timeout(Duration::from_secs(60),listen)
-                            .await.unwrap_or_else(|_| Err(tr("Voice input timed out.", "Upłynął czas rozpoznawania mowy.").into()))
-                    }
-                };
-                let ms = worker.lock().unwrap().sent_ms[0];
-                meeting.lock().unwrap().sent_ms[0] += ms;
+            w,
+            cx,
+            move |b| async move {
+                let listen = live::dictate(
+                    audio,
+                    settings.clone(),
+                    &worker,
+                    engine,
+                    correction.is_some(),
+                );
+                let (result, clip) = finish_dictation(listen, rx, &worker, &meeting).await;
+                if let (Some(id), Some(pcm)) = (correction, clip) {
+                    let dir = store::folder(&b.root, &id)?;
+                    let provisional = result.as_deref().unwrap_or_default();
+                    let reading =
+                        crate::quality::read_clip(&pcm, &settings, Some(provisional), |charge| {
+                            crate::update_bill(&b, &dir, &id, |report| {
+                                report.astra(charge, true);
+                                Ok(())
+                            })
+                        });
+                    return Ok(check_clip(reading, Duration::from_secs(9))
+                        .await
+                        .map_or(result, Ok));
+                }
                 Ok(result)
             },
             move |v, result, w, cx| {
-                if generation != v.generation || !v.session.talk.as_ref().is_some_and(|t| Arc::ptr_eq(&t.feed,&feed)) {
+                if generation != v.generation
+                    || !v
+                        .session
+                        .talk
+                        .as_ref()
+                        .is_some_and(|t| Arc::ptr_eq(&t.feed, &feed))
+                {
                     return;
                 }
                 let sent = v.session.talk.as_ref().is_some_and(|t| !t.holding);
-                v.end_talk(true,cx);
+                v.end_talk(true, cx);
                 let result = result.flatten().and_then(|text| {
-                    if !sent || target.account != v.prefs.account || !v.analysis_enabled() || !v.recording || v.paused {
+                    if !sent
+                        || target.account != v.prefs.account
+                        || !v.analysis_enabled()
+                        || !v.recording
+                        || v.paused
+                    {
                         return Err(tr("Voice input cancelled.", "Anulowano głos.").into());
                     }
-                    if text.trim().is_empty(){return Err(tr("Nothing heard. Hold and try again.","Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.").into())}
-                    v.dispatch_voice(ms,destination,text,target,w,cx)
+                    if text.trim().is_empty() {
+                        return Err(tr(
+                            "Nothing heard. Hold and try again.",
+                            "Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.",
+                        )
+                        .into());
+                    }
+                    v.dispatch_voice(ms, destination, text, target, w, cx)
                 });
-                if let Err(e) = result { v.message=e; }
+                if let Err(e) = result {
+                    v.message = e;
+                }
             },
         );
         Ok(())
@@ -406,7 +437,8 @@ impl Desktop {
         };
         if talk.holding {
             if let Some(s) = self.backend.recording.lock().unwrap().as_ref() {
-                s.recorder.release();
+                s.recorder
+                    .release(!cancel && talk.destination == Destination::Command);
             }
             talk.holding = false;
             if !cancel && let Some(tx) = talk.release.take() {
@@ -417,6 +449,32 @@ impl Desktop {
             self.session.talk = None;
         }
         cx.notify();
+    }
+
+    pub(super) fn run_edited_command(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let words = self.get("question", cx).trim().to_owned();
+        if self.session.voice_pending
+            || !self.can_ask()
+            || words.is_empty()
+            || self.session.image.is_some()
+        {
+            return Ok(());
+        }
+        self.dispatch_voice(
+            self.ms(),
+            Destination::Command,
+            words,
+            self.voice_target(cx),
+            w,
+            cx,
+        )?;
+        self.session.editing_command = None;
+        self.set("question", "", w, cx);
+        Ok(())
     }
 
     pub(super) fn interpret_turn(
@@ -437,6 +495,40 @@ impl Desktop {
             return Ok(());
         };
         let command_ms = self.ms();
+        if let Some(agent) = self.agent().cloned().filter(|_| self.recording) {
+            if self.paused || self.session.stopping || !self.can_ask() {
+                return Err(tr(
+                    "Voice commands unavailable.",
+                    "Polecenia głosowe są niedostępne.",
+                )
+                .into());
+            }
+            let generation = self.generation;
+            self.session.voice_pending = true;
+            self.session.command_feedback = Some((
+                text.clone(),
+                tr("Running command…", "Wykonuję polecenie…").into(),
+            ));
+            if !self.ui.visible(Page::Ask) {
+                self.select_panel(Page::Ask, w, cx);
+            }
+            let words = text.clone();
+            self.task(w,cx,move |b| async move {
+                let dir=store::folder(&b.root,&id)?;
+                agent.command(&b,&dir,&id,words).await.map_err(crate::notes::Failure::message)
+            },move |v,result,_,_| {
+                if generation!=v.generation {return;}
+                v.session.voice_pending=false;
+                let feedback=match result {
+                    Ok((answer,receipts))=>command_result(answer,&receipts),
+                    Err(error)=>error
+                };
+                v.meeting_event(json!({"kind":"command_route","command_ms":command_ms,"action":"astra_agent"}));
+                v.session.command_feedback=Some((text,feedback));
+                v.ui.answer_scroll.scroll_to_bottom();
+            });
+            return Ok(());
+        }
         let model = self.get("memory_model", cx);
         let generation = self.generation;
         let account = target.account.clone();
@@ -523,6 +615,50 @@ impl Desktop {
         );
         Ok(())
     }
+    pub(super) fn execute_command_ops(
+        &mut self,
+        args: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Value {
+        let current = self
+            .orientation()
+            .is_some_and(|delta| delta["state"]["board_rev"] == args["base_rev"]);
+        let mut results = Vec::new();
+        for op in args["ops"].as_array().into_iter().flatten() {
+            let text = op["text"].as_str().unwrap_or_default().trim();
+            let action = match op["op"].as_str() {
+                Some("dismiss_hints") => VoiceAction::DismissHints,
+                Some("undo_merge") if current => VoiceAction::UndoMerge,
+                Some("undo_merge") => {
+                    let message = tr(
+                        "The topics have changed. Repeat the command.",
+                        "Tematy się zmieniły. Powtórz polecenie.",
+                    );
+                    results.push(json!({"status":"stale","message":message}));
+                    continue;
+                }
+                Some("add_task") if !text.is_empty() => VoiceAction::AddAction,
+                Some("add_personal_note") if !text.is_empty() => VoiceAction::Note,
+                _ => {
+                    let message = tr("Invalid voice command.", "Nieprawidłowe polecenie głosowe.");
+                    results.push(json!({"status":"invalid","message":message}));
+                    continue;
+                }
+            };
+            let intent = Intent {
+                action,
+                text: text.into(),
+                topic_ids: vec![],
+            };
+            results.push(match self.execute_voice(intent, w, cx) {
+                Ok(()) => json!({"op":op["op"],"status":"ok"}),
+                Err(message) => json!({"op":op["op"],"status":"error","message":message}),
+            });
+        }
+        json!({"results":results})
+    }
+
     pub(super) fn dismiss_cues(&mut self, cx: &App) -> Result<()> {
         for i in 0..self.hints.len() {
             if !self.hints[i].hidden && !self.hints[i].pinned {
@@ -749,5 +885,151 @@ impl Desktop {
             UseTurn::Action => self.add_task(text, self.turns.get(i).map(|t| t.turn_id), cx),
             UseTurn::Command => self.interpret_turn(text, self.voice_target(cx), w, cx),
         }
+    }
+}
+
+type Dictation = (Result<String>, Option<Vec<i16>>);
+
+async fn finish_dictation(
+    listen: impl Future<Output = Dictation>,
+    mut release: tokio::sync::oneshot::Receiver<()>,
+    worker: &live::Feed,
+    meeting: &live::Feed,
+) -> Dictation {
+    tokio::pin!(listen);
+    let cancelled = || (Ok(String::new()), None);
+    let result = tokio::select! {
+        result=&mut listen=>{
+            // Keep the microphone isolated until release even on early failure.
+            if release.await.is_ok(){result}else{cancelled()}
+        },
+        released=&mut release=>match released {
+            Err(_)=>cancelled(),
+            Ok(())=>tokio::time::timeout(Duration::from_secs(60),listen)
+                .await.unwrap_or_else(|_| (Err(tr("Voice input timed out.", "Upłynął czas rozpoznawania mowy.").into()),None))
+        }
+    };
+    let ms = worker.lock().unwrap().sent_ms[0];
+    meeting.lock().unwrap().sent_ms[0] += ms;
+    result
+}
+
+async fn check_clip(
+    reading: impl Future<Output = Result<String>>,
+    limit: Duration,
+) -> Option<String> {
+    tokio::time::timeout(limit, reading).await.ok()?.ok()
+}
+
+fn command_result(answer: Option<String>, receipts: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(answer) = answer.filter(|a| !a.trim().is_empty()) {
+        lines.push(answer);
+    }
+    for (field, label) in [
+        ("command_ops", tr("Private command", "Polecenie prywatne")),
+        ("note_ops", tr("Working note", "Notatka robocza")),
+        ("board_ops", tr("Topics", "Tematy")),
+        ("hint_ops", tr("Hints", "Podpowiedzi")),
+    ] {
+        let receipt = &receipts[field];
+        if receipt.is_null() {
+            continue;
+        }
+        let rows = receipt
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(receipt));
+        let mut applied = 0;
+        for row in rows {
+            if row["status"] != "ok" {
+                let reason = row["message"]
+                    .as_str()
+                    .or_else(|| row["code"].as_str())
+                    .unwrap_or_else(|| tr("Change rejected", "Zmiana odrzucona"));
+                lines.push(format!("{label} · {reason}"));
+            } else if field == "command_ops" {
+                lines.push(
+                    match row["op"].as_str() {
+                        Some("dismiss_hints") => tr("Hints dismissed", "Ukryto podpowiedzi"),
+                        Some("add_task") => tr("Action added", "Dodano zadanie"),
+                        Some("add_personal_note") => tr("Note added", "Dodano notatkę"),
+                        Some("undo_merge") => tr("Merge undone", "Cofnięto połączenie"),
+                        _ => label,
+                    }
+                    .into(),
+                );
+            } else {
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            lines.push(format!(
+                "{label} · {applied} {}",
+                tr("applied", "zastosowano")
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(tr("No changes applied.", "Nie wprowadzono zmian.").into());
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, check_clip, command_result, finish_dictation, live};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn early_failure_then_escape_still_accounts_for_sent_audio() {
+        let worker = live::Feed::default();
+        let meeting = live::Feed::default();
+        worker.lock().unwrap().sent_ms[0] = 325;
+        meeting.lock().unwrap().sent_ms[0] = 100;
+        let (send, release) = tokio::sync::oneshot::channel();
+        let wait = finish_dictation(
+            async { (Err("offline".into()), Some(vec![1])) },
+            release,
+            &worker,
+            &meeting,
+        );
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(send);
+        let (text, clip) = wait.await;
+        assert!(text.unwrap().is_empty() && clip.is_none());
+        assert_eq!(meeting.lock().unwrap().sent_ms[0], 425);
+    }
+
+    #[tokio::test]
+    async fn private_reading_falls_back_on_failure_or_timeout() {
+        let deadline = Duration::from_millis(5);
+        assert_eq!(
+            check_clip(async { Ok("jabłko rower zegar".into()) }, deadline)
+                .await
+                .as_deref(),
+            Some("jabłko rower zegar")
+        );
+        assert!(
+            check_clip(async { Err("offline".into()) }, deadline)
+                .await
+                .is_none()
+        );
+        assert!(check_clip(std::future::pending(), deadline).await.is_none());
+    }
+
+    #[test]
+    fn answer_and_rejected_operations_are_both_visible() {
+        let feedback = command_result(
+            Some("Forty.".into()),
+            &json!({"note_ops":[{"status":"ok"},{"status":"invalid","message":"Unknown section"}],"board_ops":{"status":"error","code":"save_failed"}}),
+        );
+        assert!(
+            feedback.contains("Forty.")
+                && feedback.contains("Unknown section")
+                && feedback.contains("save_failed")
+                && feedback.contains('1')
+        );
     }
 }

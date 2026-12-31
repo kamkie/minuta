@@ -17,6 +17,7 @@ use std::{
 };
 
 const RATE: u32 = 24_000;
+const COMMAND_TAIL: Duration = Duration::from_millis(275);
 const PACKET_FRAMES: usize = RATE as usize / 20;
 
 #[derive(Debug)]
@@ -162,8 +163,12 @@ impl Recorder {
         self.mix.lock().unwrap().hold(Instant::now())
     }
 
-    pub fn release(&self) {
-        self.mix.lock().unwrap().release(Instant::now());
+    pub fn release(&self, command: bool) {
+        let now = Instant::now();
+        self.mix
+            .lock()
+            .unwrap()
+            .release(if command { now + COMMAND_TAIL } else { now });
     }
 
     pub fn start(
@@ -499,6 +504,18 @@ struct Mix {
 
 impl Mix {
     fn hold(&mut self, now: Instant) -> Result<PrivateAudio, String> {
+        if self
+            .private
+            .back()
+            .and_then(|p| p.end)
+            .is_some_and(|end| end > frames(self.elapsed(now)))
+        {
+            return Err(crate::i18n::tr(
+                "Finishing the previous voice command",
+                "Kończę poprzednie polecenie głosowe",
+            )
+            .into());
+        }
         if self.started.is_none()
             || !self.enabled[0]
             || self.private.back().is_some_and(|p| p.end.is_none())
@@ -528,7 +545,7 @@ impl Mix {
     fn release(&mut self, now: Instant) {
         let end = frames(self.elapsed(now));
         if let Some(window) = self.private.back_mut() {
-            window.end.get_or_insert(end);
+            window.end = Some(window.end.map_or(end, |prior| prior.min(end)));
         }
     }
 
@@ -1200,6 +1217,32 @@ mod tests {
             vec![pcm16(0.4); 1200]
         );
         assert!(secret.packets.is_closed());
+    }
+
+    #[test]
+    fn command_release_tail_stays_private_and_preserves_playback() {
+        let mut mix = routed();
+        let start = Instant::now();
+        mix.pause(false, start);
+        let mut audio = mix.hold(start).unwrap();
+        mix.release(start + Duration::from_millis(125) + COMMAND_TAIL);
+        assert_eq!(
+            mix.hold(start + Duration::from_millis(250)).err().unwrap(),
+            crate::i18n::tr(
+                "Finishing the previous voice command",
+                "Kończę poprzednie polecenie głosowe"
+            )
+        );
+        let mut public = vec![[0.4, 0.2]; 12000];
+        mix.separate(0, &mut public);
+        assert_eq!(public[..9600], vec![[0., 0.2]; 9600]);
+        assert_eq!(public[9600..], vec![[0.4, 0.2]; 2400]);
+        let mut words = vec![];
+        while let Ok(packet) = audio.packets.try_recv() {
+            words.extend(packet.pcm);
+        }
+        assert_eq!(words, vec![pcm16(0.4); 9600]);
+        assert!(audio.packets.is_closed());
     }
 
     #[test]

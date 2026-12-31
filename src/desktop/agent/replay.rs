@@ -97,12 +97,12 @@ fn astra_agent_replay(cx: &mut gpui_kit::TestAppContext) {
     println!("rollout              {}", path.display());
     println!("rollout size         {} bytes", history.len());
     println!("rollout entries      {:?}", entries(&history));
-    if audio != AgentAudio::Single {
-        assert!(
-            !history.contains("data:audio"),
-            "the saved thread contains audio"
-        );
-    }
+    assert!(
+        !history.contains("data:audio")
+            && !history.contains("inputAudio")
+            && !history.contains("localAudio"),
+        "the saved thread contains audio"
+    );
 }
 
 const ORIENTATION: Duration = Duration::from_millis(200);
@@ -151,7 +151,7 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
                     .await;
                 let p = &request["params"];
                 let text = p["input"][0]["text"].as_str().unwrap();
-                let reply = if p.get("outputSchema").is_some() {
+                let reply = if !text.starts_with("### Meeting starting") {
                     // Captions arrive once, in the order they were heard.
                     for line in text.lines().filter(|l| l.contains("Item ")) {
                         assert!(line.contains(&format!("Item {heard} is redy")), "{line}");
@@ -165,7 +165,7 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
                     // Only the orientation. The handover runs no turn.
                     assert!(text.starts_with("### Meeting starting"), "{text}");
                     tokio::time::sleep(ORIENTATION).await;
-                    "Ready.".into()
+                    super::tests::update(json!({}))
                 };
                 server.answer(&name, &reply, turn * 100).await;
             }

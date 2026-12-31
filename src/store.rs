@@ -828,19 +828,39 @@ impl TranscriptTurn {
             || self.prior_evidence.iter().any(|text| text.contains(quote))
     }
 
-    pub fn remember_segment(&mut self) {
-        if self.resegment.is_some() {
-            self.remember_evidence();
+    // A revised source quotes what the user saw. Earlier evidence can
+    // instead refer to the audio reading behind that presentation.
+    fn archive_readings(&self, history: &mut Vec<String>) {
+        for text in [self.visible(), self.evidence_text()] {
+            if !text.is_empty() && text != self.raw_text && !history.iter().any(|old| old == text) {
+                history.push(text.to_owned());
+            }
         }
     }
 
     pub fn remember_evidence(&mut self) {
-        let text = self.evidence_text();
-        if !text.is_empty()
-            && text != self.raw_text
-            && !self.prior_evidence.iter().any(|old| old == text)
-        {
-            self.prior_evidence.push(text.to_owned());
+        let mut history = std::mem::take(&mut self.prior_evidence);
+        self.archive_readings(&mut history);
+        self.prior_evidence = history;
+    }
+
+    pub fn edit_wording(&mut self, text: String) {
+        if self.visible() != text {
+            self.remember_evidence();
+        }
+        self.manual_edit = Some(text);
+    }
+
+    /// Keep the history of the current row even if the replacement was
+    /// prepared against an earlier snapshot of the same physical turn.
+    pub fn inherit_evidence(&mut self, old: &Self) {
+        if self.visible() != old.visible() {
+            old.archive_readings(&mut self.prior_evidence);
+        }
+        for text in &old.prior_evidence {
+            if !self.prior_evidence.contains(text) {
+                self.prior_evidence.push(text.clone());
+            }
         }
     }
 
@@ -848,7 +868,7 @@ impl TranscriptTurn {
         if self.resegment.is_none() {
             return;
         }
-        self.remember_segment();
+        self.remember_evidence();
         self.resegment = None;
         self.manual_edit = None;
         // A group audio reading lives in the overlay. Physical readings
@@ -1083,8 +1103,7 @@ pub fn load_turns(dir: &Path, text: &str) -> Result<Vec<TranscriptTurn>> {
     for (row, line) in turns.iter_mut().zip(text.lines()) {
         let words = TranscriptTurn::words(line);
         if row.visible() != words {
-            row.remember_segment();
-            row.manual_edit = Some(words.to_owned());
+            row.edit_wording(words.to_owned());
         }
         row.reconcile_dialogue(line);
     }

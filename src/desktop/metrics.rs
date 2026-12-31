@@ -20,6 +20,8 @@ const SETTLED: u64 = 15;
 /// One background session and the oldest speech it still owes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Lane {
+    /// Physical index of the first pending caption, before KPI grace periods.
+    pub frontier: Option<(usize, u64, Option<usize>)>,
     pub id: &'static str,
     pub name: &'static str,
     /// Seconds since the oldest waiting caption started. Zero when caught up.
@@ -50,11 +52,13 @@ impl Lane {
 
 #[derive(Default)]
 struct Queue {
+    first: Option<usize>,
     turns: usize,
     oldest: Option<u64>,
 }
 impl Queue {
-    fn add(&mut self, start: Option<u64>) {
+    fn add(&mut self, index: usize, start: Option<u64>) {
+        self.first.get_or_insert(index);
         self.turns += 1;
         self.oldest = self.oldest.or(start);
     }
@@ -338,9 +342,10 @@ impl Desktop {
         let notes = board && self.prefs.auto_notes && !astra;
         let draft = !astra && self.live_drafts(cx) && !drafts.unavailable();
         let editor = analysis && self.audio_lane();
+        let serial = editor && self.prefs.agent_audio == agent::AgentAudio::Single;
         let [mut main, mut noted, mut drafted, mut heard] = [(); 4].map(|_| Queue::default());
         let mut now = self.ms();
-        for (row, line) in self.turns.iter().zip(self.lines.iter()) {
+        for (i, (row, line)) in self.turns.iter().zip(self.lines.iter()).enumerate() {
             if row.hidden() || row.private_audio || live::muted_line(line) {
                 continue;
             }
@@ -355,17 +360,20 @@ impl Desktop {
             for (queue, waiting) in [
                 (
                     &mut main,
-                    board && !skipped && !drafts.covered.contains(&row.turn_id),
+                    board
+                        && !skipped
+                        && (!drafts.covered.contains(&row.turn_id)
+                            || serial && self.audio_pending(row)),
                 ),
                 (&mut noted, notes && !drafts.noted.contains(&row.turn_id)),
                 (
                     &mut drafted,
                     draft && !drafts.drafted.contains(&row.turn_id),
                 ),
-                (&mut heard, editor && self.audio_pending(row)),
+                (&mut heard, editor && !serial && self.audio_pending(row)),
             ] {
                 if waiting {
-                    queue.add(start);
+                    queue.add(i, start);
                 }
             }
         }
@@ -376,6 +384,12 @@ impl Desktop {
             Lane {
                 id,
                 name,
+                // A just-arrived caption has no measurable lag yet. In a short
+                // pane even two "0s behind" rows can displace the speaker menu.
+                frontier: queue
+                    .first
+                    .filter(|_| delay > 0)
+                    .map(|i| (i, delay, Some(queue.turns))),
                 delay: if settled { 0 } else { delay },
                 turns: Some(if settled { 0 } else { queue.turns }),
                 grace,
@@ -383,9 +397,25 @@ impl Desktop {
         };
         let audio = |id, name, start: Option<u64>, grace| {
             let delay = start.map_or(0, |at| now.saturating_sub(at) / 1000);
+            let first = if editor && id == "audio-lag" {
+                heard.first
+            } else {
+                start.and_then(|from| {
+                    self.turns.iter().zip(self.lines.iter()).position(|(r, l)| {
+                        !r.hidden()
+                            && !r.private_audio
+                            && !live::muted_line(l)
+                            && r.span.map_or_else(
+                                || super::meeting::caption_ms(r, l).is_some_and(|at| at >= from),
+                                |s| s.end > from,
+                            )
+                    })
+                })
+            };
             Lane {
                 id,
                 name,
+                frontier: first.filter(|_| delay > 0).map(|i| (i, delay, None)),
                 delay: if delay < SETTLED { 0 } else { delay },
                 turns: None,
                 grace,
@@ -411,7 +441,7 @@ impl Desktop {
             let name = tr("Draft", "Szkic");
             lanes.push(text("draft-lag", name, &drafted, 285));
         }
-        if editor {
+        if editor && !serial {
             lanes.push(audio("audio-lag", "Audio", heard.oldest, SETTLED));
         } else if let Some(lane) = self.meter["audio_lane"].as_object() {
             // A pass every 20 seconds reads speech settled for six.
@@ -432,6 +462,24 @@ impl Desktop {
             ));
         }
         lanes
+    }
+
+    pub(super) fn refresh_lanes(&mut self, cx: &App) {
+        let lanes = self.lanes(cx);
+        let slots = |lanes: &[Lane]| {
+            lanes
+                .iter()
+                .filter_map(|l| l.frontier.map(|f| f.0))
+                .collect::<Vec<_>>()
+        };
+        let old = slots(&self.session.lanes);
+        let new = slots(&lanes);
+        if old != new {
+            for i in old.into_iter().chain(new).filter(|i| *i < self.lines.len()) {
+                self.list.remeasure_items(i..i + 1);
+            }
+        }
+        self.session.lanes = lanes;
     }
 
     pub(super) fn lag_color(delay: u64, pending: Option<usize>, cx: &App) -> Hsla {
@@ -573,10 +621,10 @@ impl Desktop {
         }
         let c = cx.theme().colors;
         let inner = (width - 2. * PAD).max(1.);
-        let lanes = self.lanes(cx);
+        let lanes = self.session.lanes.as_slice();
         let astra = self.session.drafts.listener.is_some() && self.analysis_enabled();
         let base = 16. + HEADER;
-        let pills = (!lanes.is_empty()).then(|| self.lane_rows(&lanes, inner, cx));
+        let pills = (!lanes.is_empty()).then(|| self.lane_rows(lanes, inner, cx));
         let short = base + pills.as_ref().map_or(0., |(_, tall)| GAP + tall);
         let line = if astra { GAP + LINE } else { 0. };
         let full = short + line + GAP + kpi_height(inner);
@@ -638,7 +686,7 @@ impl Desktop {
             }
         } else {
             header = header
-                .children(Lane::worst(&lanes).map(|l| self.lane_pill(l, cx).flex_shrink_0()))
+                .children(Lane::worst(lanes).map(|l| self.lane_pill(l, cx).flex_shrink_0()))
                 .children(self.agent_stop(cx));
             d = d.child(header);
         }

@@ -225,6 +225,19 @@ impl Server {
             .await
     }
 
+    /// One short command on a fresh isolated thread. The live update path
+    /// already uses low effort and supports the same inline WAV input.
+    pub async fn command_clip(
+        &mut self,
+        wav: Vec<u8>,
+        prompt: String,
+        schema: Value,
+        bill: &mut impl FnMut(pricing::Charge) -> store::Result<()>,
+    ) -> Result<String> {
+        let thread = self.rpc.thread().await?;
+        self.update(&thread, prompt, wav, schema, bill).await
+    }
+
     pub async fn transcribe(
         &mut self,
         wav: Vec<u8>,

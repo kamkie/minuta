@@ -477,11 +477,11 @@ fn metrics_sit_above_the_panes_in_every_layout(cx: &mut TestAppContext) {
 fn rail_labels_fit_both_languages_and_collapse_on_short_windows(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     let order = [
-        "rail/Panel(Ask)",
         "rail/HideTranscript",
         "rail/HideHints",
         "rail/HideNotes",
         "rail/Toggle(Metrics)",
+        "rail/Panel(Ask)",
         "rail/Panel(Audio)",
         "rail/Panel(Models)",
         "rail/Bill",
@@ -914,6 +914,7 @@ fn text_drafts_have_a_lane_with_a_slow_schedule(cx: &mut TestAppContext) {
 #[test]
 fn the_folded_panel_names_the_largest_delay() {
     let lane = |id, delay, grace| Lane {
+        frontier: None,
         id,
         name: id,
         delay,

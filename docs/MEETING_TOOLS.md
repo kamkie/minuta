@@ -97,9 +97,9 @@ Hints and questions use the same meeting context. A private question can stream 
 
 ## Hold for command
 
-During recording, hold **Hold for command** in the recording bar, speak and release to send. In a small window the button reads **Command** or shows only its icon. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. The live analysis model interprets the command. These requests can incur API charges.
+During recording, hold **Hold for command** in the recording bar, speak and release to send. In a small window the button reads **Command** or shows only its icon. Press **Esc** to cancel. Ask a question, dictate a note, add a topic or task, request a hint or say “Clear all hints.” The selected transcription service processes this audio. With Astra Agent, commands go straight to the meeting thread. Ask it to reorganize the working note, change the board, show a hint or answer directly. You can also ask it to append to **My notes**, add a personal task, clear unpinned hints or undo the last topic merge. **Questions** shows the answer and any changes that could not be applied. Use **Edit in Questions → Run edited command** to run a correction. Other modes use the live analysis model. These requests can incur API charges.
 
-Minuta separates the held microphone interval from the meeting audio and transcript. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
+Minuta keeps the held microphone interval and the first 275 ms after command release out of the meeting audio and transcript. With Astra Agent audio enabled, a temporary Codex session checks commands up to 30 seconds long against the provisional transcript. If the check fails or takes more than nine seconds, Minuta uses the provisional text. The transcript view interleaves timestamped private input from `voice-input.json`. This file stays separate from the shared transcript and Markdown export. Computer audio continues recording. **Teams keeps its own microphone setting.** Other people can still hear you when Teams is unmuted.
 
 In **My notes**, use **Hold to dictate** to append speech directly. Release to keep it or press **Esc** to cancel. As with typed notes, saved dictation is included in the full export. While you hold, the recording bar shows the live text. Confirmations appear in the panel footer and disappear after 15 seconds.
 
@@ -209,18 +209,19 @@ A label turns amber at 30 seconds and red at one minute. Audio passes and drafts
 
 This experimental mode uses the ChatGPT plan signed in to Codex on this PC. It is unavailable in private meetings. Astra receives new captions and updates topics, questions, hints and the note in small steps. Your own edits stay protected.
 
-You can change the following settings between recordings.
+You can change Fast mode, web search and audio during a recording. Choose the context folder and whether to save the thread before you start.
 
 - **Context folder** is where the thread starts. Astra reads the folder's `AGENTS.md` and useful files before the first captions. Without a choice it uses the meeting's own folder.
-- **Web search** is off by default. When it is on, search queries based on the meeting go to the web.
-- **Text only** corrects captions from context. **2-lane audio** (default) sends eligible speech clips to a second, temporary session. It has up to 45 seconds after Stop to finish corrections. If a question is pending, that window starts after the answer finishes or you cancel it. **1-session audio** is experimental. The main thread receives the clips and corrects captions directly.
-- **Keep in Codex Desktop** is on by default. Saved threads include private questions and answers. With **1-session audio** they also include audio, which can make the history large. Turn this off to use a temporary thread.
+- **Fast mode** selects the fast Codex service tier for the meeting thread. Changes take effect after the current turn. If Codex declines the change, Minuta shows a notice and keeps the previous tier.
+- **Web search** is off by default. When it is on, search queries based on the meeting go to the web. After the current turn Minuta resumes the saved thread with the new setting. A temporary thread starts fresh with the meeting state.
+- **Text only** corrects captions from context. **2-lane audio** (default) sends eligible speech clips to a second, temporary session. It has up to 45 seconds after Stop to finish corrections. If a question is pending, that window starts after the answer finishes or you cancel it. **1-session audio** processes one lane at a time. A temporary main thread can hear clips directly. With saved history, a temporary audio check runs separately from the text updates.
+- **Keep in Codex Desktop** is on by default. Saved threads include the text of private commands, questions and answers. Audio stays out of saved threads. Turn this off to use a temporary thread.
 
 **Ask** waits for the current update and answers in the same thread without changing the note or topics. Use **Stop answer** to cancel a live answer. After Stop, questions resume the saved thread with the latest transcript excerpt and **My notes**. If Codex Desktop has it open, ask there or close it first.
 
 Meetings without a saved thread use the profile's question model after Stop. If Codex reports a permanent thread failure, Minuta keeps the link and retries the same question with that model. Further questions use the profile until you reopen the meeting. You can choose the fallback model in **Models and account → Assistant** when using a temporary session or when the open meeting needs a fallback.
 
-During the recording the **Metrics** panel shows what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. With Metrics hidden, the button moves to the header of the hints, live notes or transcript. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
+Thin lines in **Live transcript** appear before each lane’s oldest pending turn. Each line disappears when its lane catches up. During the recording the **Metrics** panel shows what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. With Metrics hidden, the button moves to the header of the hints, live notes or transcript. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 
 At Stop Minuta saves the note. For persistent sessions it also leaves a message in the thread that says where the meeting files are. This uses no quota. **Open in Codex** above the saved meeting continues the conversation in Codex Desktop. Narrow windows shorten it to **Codex**. The icon beside it copies the thread ID, which you can read in the tooltip. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
 

@@ -636,6 +636,27 @@ impl Desktop {
         let speaker_width = px(if width < 420. { 68. } else { 96. });
         let speaker_cell = move || div().w(speaker_width).max_w(relative(0.35)).flex_shrink_0();
         let marker_cell = || div().w(px(16.)).flex_shrink_0();
+        let frontiers = self
+            .session
+            .lanes
+            .iter()
+            .filter_map(|lane| {
+                let (index, delay, count) = lane.frontier?;
+                let label = format!("{} · {}", lane.name, resources::lag_label(delay, count));
+                let color = match lane.id {
+                    "audio-lag" | "repair-lag" => rgb(if cx.theme().is_dark() {
+                        0xbb9af7
+                    } else {
+                        0x7546ac
+                    })
+                    .into(),
+                    "analysis-lag" => c.primary,
+                    _ => c.success,
+                };
+                Some((index, lane.id, label, color))
+            })
+            .collect::<Vec<_>>();
+        let failure = self.session.reinterpret_error.clone();
         let transcript = list(self.list.clone(), move |i, _, cx| {
             let mut slot = column().w_full().flex_shrink_0();
             if let Some(entries) = private.get(&i) {
@@ -783,6 +804,78 @@ impl Desktop {
             };
             if turns.get(i).is_some_and(store::TranscriptTurn::hidden) {
                 return slot.into_any_element();
+            }
+            // Coincident lanes share a row so their labels do not push
+            // another speaker out of a short transcript pane.
+            let mut here = frontiers
+                .iter()
+                .filter(|(index, ..)| *index == i)
+                .peekable();
+            if here.peek().is_some() {
+                slot = slot.child(
+                    row()
+                        .w_full()
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .gap_2()
+                        .px_1p5()
+                        .children(here.map(|(_, id, label, color)| {
+                            row()
+                                .id(format!("frontier-{id}"))
+                                .test_support()
+                                .aria_label(label.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(8.))
+                                        .h(px(1.))
+                                        .bg(color.opacity(0.42)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(*color)
+                                        .truncate()
+                                        .child(label.clone()),
+                                )
+                        })),
+                );
+            }
+            if let Some((id, error)) = &failure
+                && turns.get(i).is_some_and(|t| t.turn_id == *id)
+            {
+                let view = weak.clone();
+                let target = *id;
+                slot = slot.child(
+                    column()
+                        .id("reinterpret-error")
+                        .test_support()
+                        .aria_label(error.clone())
+                        .text_xs()
+                        .text_color(c.danger)
+                        .child(error.clone())
+                        .child(
+                            Button::new("reinterpret-retry-astra")
+                                .small()
+                                .ghost()
+                                .label(tr("Retry with Astra", "Ponów z Astrą"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = view.update(cx, |v, cx| {
+                                        if v.generation == generation
+                                            && let Some(index) =
+                                                v.turns.iter().position(|r| r.turn_id == target)
+                                        {
+                                            v.click(A::Edit(index), w, cx);
+                                            v.click(A::TurnActions(true), w, cx);
+                                            v.click(A::RetryAstra, w, cx);
+                                        }
+                                    });
+                                }),
+                        ),
+                );
             }
             let (stamp, speaker, text) = actions::split_line(line);
             let mut r = div()
@@ -1342,7 +1435,9 @@ impl Desktop {
         } else if metrics.is_some() {
             ((metrics_height + panes) / body).clamp(0.65, most.max(0.65))
         } else {
-            0.65
+            // Reserve enough height for the header, vocabulary strip, two
+            // captions and their lane markers, even when the sidebar is open.
+            ((body - 216.) / body).clamp(0.55, 0.65)
         };
         let edge = view::panel_edge(cx);
         let mut panes = div()

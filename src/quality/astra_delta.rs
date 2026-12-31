@@ -209,6 +209,7 @@ fn forbidden(method: &str, p: &Value) -> bool {
 
 /// One tool call waiting for the thread that owns the meeting.
 pub struct ToolRequest {
+    pub private_command: bool,
     pub(super) call: ToolCall,
     pub(super) grant: Arc<Grant>,
     pub(super) reply: oneshot::Sender<Value>,
@@ -260,7 +261,12 @@ impl ToolHandler for Bridge {
             .ok_or(NOT_RUNNING)?;
         let (reply, response) = oneshot::channel();
         self.calls
-            .send(ToolRequest { call, grant, reply })
+            .send(ToolRequest {
+                call,
+                grant,
+                reply,
+                private_command: false,
+            })
             .map_err(|_| "The meeting is closed")?;
         let reply = response.await.map_err(|_| "The meeting is closed")?;
         Ok(vec![Content::Text {
@@ -454,6 +460,30 @@ impl Connection {
         }
     }
 
+    // Codex acknowledges the request with {} and reports the actual tier
+    // separately. Preserve late usage while waiting at the turn boundary.
+    pub async fn set_fast(&mut self, fast: bool) -> Result<bool, rpc::Fault> {
+        while let Ok(event) = self.events.try_recv() {
+            self.meter(&event);
+        }
+        self.rpc.set_fast(&self.thread, fast).await?;
+        timeout(Duration::from_secs(3), async {
+            while let Some(event) = self.events.recv().await {
+                self.meter(&event);
+                if event.method == "thread/settings/updated"
+                    && event.params["threadId"] == self.thread
+                {
+                    return Ok(super::astra_agent::fast_tier(
+                        event.params["threadSettings"]["serviceTier"].as_str(),
+                    ));
+                }
+            }
+            Err(rpc::Fault::Disconnected)
+        })
+        .await
+        .unwrap_or(Err(rpc::Fault::Timeout))
+    }
+
     pub fn turn_id(&self) -> Option<&str> {
         self.turn.as_deref()
     }
@@ -585,7 +615,7 @@ impl Connection {
             .watch
             .as_ref()
             .filter(|_| self.mode != "followup")
-            .map(|watch| watch.begin(self.mode == "ask"));
+            .map(|watch| watch.begin(self.mode == "ask" || self.mode == "voice"));
         loop {
             tokio::select! {
                 event = self.events.recv() => {

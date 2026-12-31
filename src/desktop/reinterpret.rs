@@ -82,6 +82,21 @@ impl Desktop {
         else {
             return d;
         };
+        if let Some((_, error)) = self
+            .session
+            .reinterpret_error
+            .as_ref()
+            .filter(|(id, _)| *id == row.turn_id)
+        {
+            d = d.child(
+                div()
+                    .id("reinterpret-reason")
+                    .test_support()
+                    .aria_label(error.clone())
+                    .text_color(cx.theme().colors.danger)
+                    .child(error.clone()),
+            );
+        }
         if row.manual_edit.is_some() {
             return d.child(self.small(tr("Manually edited", "Poprawiono ręcznie")));
         }
@@ -229,6 +244,11 @@ impl Desktop {
             settings.context.extend(title.chars().take(100));
             settings.context.push('\n');
         }
+        if let Some((old, _)) = self.session.reinterpret_error.take()
+            && let Some(i) = self.turns.iter().position(|t| t.turn_id == old)
+        {
+            self.list.remeasure_items(i..i + 1);
+        }
         let token = Arc::new(());
         self.session.reinterpret = Some(RetryTurn {
             row: row.clone(),
@@ -310,7 +330,11 @@ impl Desktop {
                     }
                     Err(error) => {
                         v.session.reinterpret = None;
-                        v.message = error;
+                        v.session.reinterpret_error=Some((turn_id,format!("{engine} · {error}")));
+                        if let Some(i)=v.turns.iter().position(|t|t.turn_id==turn_id){
+                            v.list.remeasure_items(i..i+1);
+                        }
+                        cx.notify();
                     }
                 }
             },
@@ -348,7 +372,7 @@ impl Desktop {
             )
             .into());
         }
-        row.remember_segment();
+        row.remember_evidence();
         if edited != *text {
             row.manual_edit = Some(edited.clone());
         }
@@ -459,6 +483,57 @@ mod tests {
                 assert_eq!(saved.turns[0].visible(), "Corrected");
                 assert_eq!(saved.turns[0].evidence_text(), "Corrected");
             })
+        });
+    }
+    #[gpui_kit::test]
+    fn failed_reinterpretation_stays_by_the_caption_with_an_astra_retry(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::Tab;
+        use gpui_kit::test::TestWindowExt;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.session.tab = Tab::Full;
+                v.click(A::Edit(0), w, cx);
+                v.click(A::TurnActions(true), w, cx);
+                v.click(A::RetryAudio, w, cx);
+            })
+        });
+        f.until(cx, |v| v.pending == 0);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                let (turn, message) = v.session.reinterpret_error.as_ref().unwrap();
+                assert_eq!(*turn, v.turns[0].turn_id);
+                assert!(message.starts_with("gpt-transcribe · "));
+                v.click(A::CloseTurn, w, cx);
+            });
+            w.render_frame(cx);
+            assert!(
+                w.find("reinterpret-error")
+                    .label()
+                    .unwrap()
+                    .contains("gpt-transcribe")
+            );
+            w.click("reinterpret-retry-astra", cx);
+        });
+        f.until(cx, |v| v.pending == 0);
+        f.run(cx, |v, _, cx| {
+            assert!(
+                v.read(cx)
+                    .session
+                    .reinterpret_error
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .starts_with("gpt-6.3-astra")
+            );
+            v.update(cx, |v, cx| {
+                let mut row = v.turns[0].clone();
+                row.edit_wording("New wording".into());
+                v.update_captions("[00:02] Ja · New wording".into(), vec![row], cx);
+                assert!(v.session.reinterpret_error.is_none());
+            });
         });
     }
 }

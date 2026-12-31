@@ -186,6 +186,7 @@ pub enum ThreadMode<'a> {
         kind: AgentKind,
         allowed_mcp: &'a [&'a str],
         web_search: WebSearch,
+        fast: bool,
     },
     IsolatedEphemeral {
         base_instructions: String,
@@ -204,6 +205,7 @@ pub struct ThreadOptions<'a> {
 #[derive(Debug, PartialEq)]
 pub struct Thread {
     pub id: String,
+    pub service_tier: Option<String>,
     pub instruction_sources: Vec<PathBuf>,
 }
 
@@ -514,6 +516,7 @@ impl Rpc {
                 kind,
                 allowed_mcp,
                 web_search,
+                fast,
             } => {
                 if options.mode.ephemeral() && resume.is_some()
                     || *kind == AgentKind::Followup && resume.is_none()
@@ -521,6 +524,12 @@ impl Rpc {
                     return Err(Fault::Protocol("invalid agent session"));
                 }
                 let disabled = self.disabled_servers(&cwd, allowed_mcp).await?;
+                // Enable the tier selector even when starting at the default
+                // tier. settings/update cannot change feature flags later.
+                // A nested features table replaces the launch-time overrides
+                // on Codex 0.180, re-enabling apps and plugins.
+                params["config"]["features.fast_mode"] = json!(true);
+                params["serviceTier"] = json!(fast.then_some("fast"));
                 params["config"]["web_search"] = json!(web_search);
                 if !disabled.is_empty() {
                     params["config"]["mcp_servers"] = Value::Object(disabled.clone());
@@ -605,6 +614,17 @@ impl Rpc {
     pub async fn set_name(&self, id: &str, name: &str) -> Result<()> {
         self.call("thread/name/set", json!({"threadId":id,"name":name}))
             .await?;
+        Ok(())
+    }
+
+    pub async fn set_fast(&self, id: &str, fast: bool) -> Result<()> {
+        self.call(
+            "thread/settings/update",
+            json!({
+                "threadId": id, "serviceTier": fast.then_some("fast")
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -822,5 +842,6 @@ fn verify_thread(
     Ok(Thread {
         id,
         instruction_sources,
+        service_tier: response["serviceTier"].as_str().map(str::to_owned),
     })
 }

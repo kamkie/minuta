@@ -19,8 +19,10 @@ mod astra_api;
 mod astra_codex;
 mod astra_delta;
 mod listener;
-pub use astra::{reinterpret_astra, rolling::Rolling};
-pub use astra_agent::{Activity, Agent, Config as AgentConfig, thread_name};
+pub use astra::{read_clip, reinterpret_astra, rolling::Rolling};
+pub use astra_agent::{
+    Activity, Agent, AgentAudio, AgentOptions, Config as AgentConfig, thread_name,
+};
 pub use astra_agent_rpc::{AgentKind, Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
 pub use astra_codex::review_login;
 pub use astra_delta::{Bill, ToolRequest};
@@ -341,6 +343,7 @@ impl Turn {
             } else {
                 "repair"
             };
+            row.remember_evidence();
             row.display_text = repaired.clone();
             row.memory_edits.clear();
             row.correction = Some(store::Correction {
@@ -1216,6 +1219,7 @@ impl Archive {
                 };
                 t.line = line;
                 let mut next = update.clone();
+                next.inherit_evidence(row);
                 if !update.attributes(row) {
                     next.dialogue.clone_from(&row.dialogue);
                 }
@@ -1607,20 +1611,13 @@ impl Archive {
                 let previous = self
                     .sheet
                     .turns
-                    .iter_mut()
-                    .filter_map(|t| t.layer.as_mut())
-                    .map(|r| {
-                        r.remember_segment();
-                        (r.turn_id, &r.prior_evidence)
-                    })
+                    .iter()
+                    .filter_map(|t| t.layer.as_ref())
+                    .map(|r| (r.turn_id, r))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 for row in earlier.turns.iter_mut().filter_map(|t| t.layer.as_mut()) {
-                    if let Some(history) = previous.get(&row.turn_id) {
-                        for text in *history {
-                            if !row.prior_evidence.contains(text) {
-                                row.prior_evidence.push(text.clone());
-                            }
-                        }
+                    if let Some(old) = previous.get(&row.turn_id) {
+                        row.inherit_evidence(old);
                     }
                 }
                 self.sheet = earlier;
@@ -1689,8 +1686,7 @@ impl Archive {
                     .ok_or(crate::i18n::tr("No turn.", "Brak wypowiedzi."))?;
                 let text = clean(&text)?;
                 if let Some(row) = &mut t.layer {
-                    row.remember_segment();
-                    row.manual_edit = Some(text.clone());
+                    row.edit_wording(text.clone());
                 }
                 t.line = t.format_line(t.speaker(), &text);
                 t.repaired = true;
@@ -2846,6 +2842,54 @@ mod tests {
         archive.commit(&dir, &before, "").unwrap();
         let md = fs::read_to_string(dir.join("Minuta.md")).unwrap();
         assert!(md.contains("## Transkrypcja\r\n\r\n[00:02] Ja · OK"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_manual_and_undo_keep_all_earlier_visible_quotes() {
+        let dir = fixture();
+        let original = "[00:01] Ada · Original";
+        fs::write(dir.join("transcript.txt"), original).unwrap();
+        let mut archive = Archive::load(&dir, original, 4500, "en").unwrap();
+        for wording in ["First correction", "Second correction"] {
+            let before = archive.clone();
+            let mut row = archive.sheet.turns[0].layer.clone().unwrap();
+            row.display_text = wording.into();
+            row.correction = Some(store::Correction {
+                heard: row.raw_text.clone(),
+                likely: wording.into(),
+                reason: "context".into(),
+                source: "memory".into(),
+                vocabulary: false,
+                confidence: 1.,
+            });
+            archive.correct_words(&[row]);
+            archive
+                .commit(&dir, &before, &before.sheet.render())
+                .unwrap();
+        }
+        let before = archive.clone();
+        archive
+            .edit(Action::Edit {
+                id: 0,
+                text: "User wording".into(),
+            })
+            .unwrap();
+        archive
+            .commit(&dir, &before, &before.sheet.render())
+            .unwrap();
+        let mut reopened = Archive::load(&dir, &archive.sheet.render(), 4500, "en").unwrap();
+        let before = reopened.clone();
+        reopened.edit(Action::Undo).unwrap();
+        reopened
+            .commit(&dir, &before, &before.sheet.render())
+            .unwrap();
+        let doc = store::document(&dir).unwrap();
+        let row = &doc.turns[0];
+        assert_eq!(row.visible(), "Second correction");
+        for old in ["First correction", "Second correction", "User wording"] {
+            assert!(row.supports(old), "{old}: {:?}", row.prior_evidence);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -567,6 +567,7 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
         return false;
     }
     let mut next = new.clone();
+    next.inherit_evidence(row);
     // Pairing and Teams matches are derived on read. A wording edit must
     // not make their temporary protection permanent in the raw timeline.
     next.speaker_locked = row.speaker_locked;
@@ -2205,7 +2206,44 @@ pub async fn run(
     }
 }
 
+// Forward packets immediately. Keep only complete short commands for the
+// optional isolated second reading, never a truncated prefix of a long hold.
 pub async fn dictate(
+    mut audio: crate::audio::PrivateAudio,
+    settings: Settings,
+    feed: &Feed,
+    engine: Option<crate::cohere::Engine>,
+    retain: bool,
+) -> (Result<String>, Option<Vec<i16>>) {
+    if !retain {
+        return (recognize(audio, settings, feed, engine).await, None);
+    }
+    let (tx, packets) = tokio::sync::mpsc::channel(240);
+    let stream = crate::audio::PrivateAudio {
+        packets,
+        incomplete: audio.incomplete.clone(),
+    };
+    let forward = async {
+        let mut clip = Some(Vec::new());
+        while let Some(packet) = audio.packets.recv().await {
+            if let Some(pcm) = &mut clip {
+                if pcm.len() + packet.pcm.len() <= 24_000 * 30 {
+                    pcm.extend_from_slice(&packet.pcm);
+                } else {
+                    clip = None;
+                }
+            }
+            let _ = tx.send(packet).await;
+        }
+        drop(tx);
+        clip.filter(|pcm| {
+            !pcm.is_empty() && !audio.incomplete.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    };
+    tokio::join!(recognize(stream, settings, feed, engine), forward)
+}
+
+async fn recognize(
     mut audio: crate::audio::PrivateAudio,
     settings: Settings,
     feed: &Feed,
