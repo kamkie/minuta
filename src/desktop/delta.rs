@@ -207,7 +207,7 @@ impl Desktop {
         self.session.drafts.delta = Some(delta);
         Some(if agent {
             // Stays local. The session knows which captions its thread lacks.
-            json!({"state":state,"document":assistant::turns(&self.transcript, &self.turns, 0)})
+            json!({"state":state,"document":assistant::agent_turns(&self.transcript, &self.turns)})
         } else {
             json!({"state":state,"edited_turns":edited})
         })
@@ -250,12 +250,40 @@ impl Desktop {
             let Some(w) = window else { return closed() };
             return self.execute_command_ops(&call.arguments, w, cx);
         }
-        if command && call.tool == "command_state" {
+        if command && call.tool == "command_state"
+            || source == ToolSource::Update && call.tool == "agent_state" && self.agent().is_some()
+        {
             let Some(mut delta) = self.orientation() else {
                 return closed();
             };
             if let Some(live) = &self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
+            }
+            if call.arguments["background"] == true {
+                let visible = delta["document"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t["hidden"] != true && t["muted"] != true)
+                    .filter_map(|t| t["turn_id"].as_u64())
+                    .collect::<std::collections::BTreeSet<_>>();
+                for (row, topic) in delta["state"]["topics"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .zip(&self.topics.topics)
+                {
+                    row["summary"] = json!(topic.fields.get("summary"));
+                    row["facts"] = topic
+                        .related
+                        .iter()
+                        .filter(|h| h.kind != store::Kind::Question && visible.contains(&h.turn_id))
+                        .map(|h| {
+                            json!({"entry_id":h.entry_id,"kind":h.kind,"text":h.text,
+                                "turn_id":h.turn_id,"owner":h.owner,"deadline":h.deadline})
+                        })
+                        .collect();
+                }
             }
             return delta;
         }

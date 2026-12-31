@@ -75,6 +75,18 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
         .collect()
 }
 
+/// Live questions and updates must use the same visible transcript. Keep
+/// physical slots for cursor comparisons when a mute covers part of a row.
+pub(super) fn agent_turns(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
+    let mut document = turns(text, rows, 0);
+    for (turn, row) in document.iter_mut().zip(rows) {
+        if row.private_audio {
+            *turn = json!({"hidden":true,"turn_id":row.turn_id,"index":turn["index"]});
+        }
+    }
+    document
+}
+
 fn corrected_guidance(
     guidance: &mut Value,
     i: usize,
@@ -1626,7 +1638,7 @@ impl Desktop {
         let model = if mode == "ask" && self.agent_questions() {
             extra.listener = self.question_listener(&id);
             if self.recording {
-                extra.turns = turns(&sent.snapshot, &sent.rows, 0);
+                extra.turns = agent_turns(&sent.snapshot, &sent.rows);
             }
             extra.meeting_context = self.get("context", cx);
             self.question_model(cx)

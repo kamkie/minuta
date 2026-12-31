@@ -3242,7 +3242,7 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             let p = next.speech("recovery", &[2, 3]).await;
             assert!(state(&p)["review_clips"].is_null());
             assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
-            assert!(message(&p).contains("Recent background"));
+            assert!(message(&p).contains("Meeting background"));
             assert!(message(&p).contains("Who brings the rice?"));
             if outage {
                 next.miss_deadline("recovery", 400).await;
@@ -3537,6 +3537,108 @@ fn backlog(dir: &Path) -> (Vec<String>, Vec<TranscriptTurn>) {
         "languages":[],"latest":"audio.wav","model":"whisper"});
     std::fs::write(dir.join("quality.json"), archive.to_string()).unwrap();
     (lines, rows)
+}
+
+#[gpui_kit::test]
+fn replacement_context_reaches_the_first_question_command_or_update(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::desktop::talk::Destination;
+    for action in ["ask", "command", "update", "stall"] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        let (mut lines, mut rows) = backlog(&dir);
+        rows[0].manual_edit = Some("Revised first item".into());
+        lines[0] = "[00:00] Ada · Revised first item".into();
+        lines[1] = format!("[00:00] {} · Order 2", crate::live::MUTED);
+        rows[3].private_audio = true;
+        let mut old = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let mut next = peer(stream);
+        let script = f.rt.spawn(async move {
+            old.temporary_or_resume(false).await;
+            old.respond("turn/start",json!({"turn":{"id":"first"}})).await;
+            old.answer("first",&update(json!({"note_ops":complete_note(),"board_ops":[
+                {"op":"create_topic","title":"Food","summary":null,"ref":"new-1"},
+                {"op":"add_fact","topic_id":"new-1","kind":"decision","text":"Confirmed lunch","turn_id":5,
+                    "quote":"Order 5","replaces_entry_id":null,"owner":null,"deadline":null}
+            ]})),100).await;
+            if action == "stall" {
+                for (id, clip) in [("late",23),("again",24)] {
+                    old.speech(id, &[clip]).await;
+                    old.miss_deadline(id, clip*100).await;
+                }
+            }
+            assert!(old.receive().await.is_none());
+            next.temporary_or_resume(false).await;
+            let p = next.speech("replacement", if action == "stall" { &[23,24] } else { &[] }).await;
+            let snapshot = state(&p);
+            assert!(message(&p).contains("Order 5\n"), "{action}: {}",message(&p));
+            assert!(message(&p).contains("Revised first item"));
+            for omitted in ["Order 1\n","Order 2\n","Order 4\n"] {
+                assert!(!message(&p).contains(omitted), "{action}: {omitted}");
+            }
+            assert_eq!(snapshot["note"]["sections"][0]["markdown"], "Salmon ordered.");
+            let fact = &snapshot["topics"][0]["facts"][0];
+            assert_eq!(fact["text"], "Confirmed lunch");
+            assert!(fact["entry_id"].as_str().is_some_and(|id| !id.is_empty()));
+            next.answer("replacement", &update(json!({"answer":"Lunch."})),100).await;
+            if action=="stall" {
+                let p = next.begin("question").await;
+                assert!(message(&p).contains("What was order 5?"));
+                assert!(!p["additionalContext"].to_string().contains("Order 4"));
+                next.answer("question",&update(json!({"answer":"Lunch."})),200).await;
+            }
+            assert!(next.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        let counts: &[usize] = if action == "stall" {
+            &[22, 23, 24]
+        } else {
+            &[24]
+        };
+        for &count in counts {
+            act(&f, cx, |v, _, cx| {
+                v.update_captions(lines[..count].join("\n"), rows[..count].to_vec(), cx)
+            });
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        if action != "stall" {
+            act(&f, cx, |v, w, cx| {
+                v.click(A::AgentSearch("live".into()), w, cx)
+            });
+            f.until(cx, idle);
+        }
+        if action == "stall" {
+            act(&f, cx, |v, w, cx| v.automate(Duration::ZERO, w, cx));
+            f.until(cx, idle);
+        }
+        act(&f, cx, |v, w, cx| match action {
+            "ask" | "stall" => {
+                v.set("question", "What was order 5?", w, cx);
+                v.click(A::Ask, w, cx);
+            }
+            "command" => v
+                .dispatch_voice(
+                    1000,
+                    Destination::Command,
+                    "Review lunch.".into(),
+                    v.voice_target(cx),
+                    w,
+                    cx,
+                )
+                .unwrap(),
+            _ => {
+                v.session.refresh_board = true;
+                v.request("memory", w, cx).unwrap();
+            }
+        });
+        f.until(cx, idle);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
 }
 
 #[gpui_kit::test]
