@@ -111,12 +111,13 @@ def index_cache(spans, cache):
             continue
         seen[key] = row
         if row["status"] == "ok" or (row["status"] == "stale" and "scores" in row):
-            ready = row["ready_ms"]
-            if type(ready) is not int or ready < row["end_ms"]:
-                raise ValueError("impossible completion time")
             row = dict(row, probs=detectors.distribution(labels, row["scores"]))
-            if ready - row["end_ms"] > detectors.MAX_AGE:
-                row["status"] = "stale"
+            if row["status"] == "ok" or "ready_ms" in row:
+                ready = row.get("ready_ms")
+                if type(ready) is not int or ready < row["end_ms"]:
+                    raise ValueError("impossible completion time")
+                if ready - row["end_ms"] > detectors.MAX_AGE:
+                    row["status"] = "stale"
         grouped[row["id"]].append(row)
     if seen.keys() != expected.keys():
         raise ValueError("incomplete cache")

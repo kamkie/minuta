@@ -104,12 +104,13 @@ def observe(worker, settings, batch, clock=None):
             start = load.now()
             at = row["end_ms"]
             dispatch = max(at, previous) if clock is None else max(at, start - clock)
-            if clock is not None and dispatch - at >= MAX_AGE:
+            expired = dispatch - at >= MAX_AGE
+            if clock is not None and expired:
                 row["status"] = "stale"
                 return
             # The pipe watchdog kills a wedged native process. Never retry a failed model.
             result = json.loads(replay.worker_read(worker, 2, data))
-            previous = math.ceil(dispatch + load.now() - start)
+            elapsed = load.now() - start
             if "error" in result:
                 settings["failure"] = result["error"]
                 row["status"] = "failed"
@@ -117,9 +118,13 @@ def observe(worker, settings, batch, clock=None):
             probs = distribution(settings["labels"], result["scores"])
             settings.update(cpu_ms=result["cpu_ms"], peak_bytes=result["peak_bytes"])
             # Retain late computations for offline classification, never for timed decisions.
-            row.update(ready_ms=previous, inference_ms=result["inference_ms"],
-                       status="stale" if previous - at > MAX_AGE else "ok",
-                       scores=result["scores"], **alternatives(probs))
+            row.update(inference_ms=result["inference_ms"], scores=result["scores"], **alternatives(probs))
+            if expired:
+                # This offline-only computation would never have occupied the paced worker.
+                row["status"] = "stale"
+            else:
+                previous = math.ceil(dispatch + elapsed)
+                row.update(ready_ms=previous, status="stale" if previous - at > MAX_AGE else "ok")
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
             settings["failure"] = type(error).__name__
             row["status"] = "failed"

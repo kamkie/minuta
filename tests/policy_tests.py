@@ -165,6 +165,7 @@ class PolicyTests(unittest.TestCase):
                 r["scores"] = r["scores"] + [0.] * len(extra)
         late, _, dropped, _ = right["observations"]
         late.update(status="stale", ready_ms=1501)
+        del late["ready_ms"]  # Expired before dispatch, scored for offline comparison only.
         dropped.update(status="dropped")
         del dropped["scores"], dropped["ready_ms"]
         decisions = compare(spans, right)["predictions"]

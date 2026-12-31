@@ -105,6 +105,17 @@ class DetectorTests(unittest.TestCase):
             d.observe(True, dict(labels=LABELS), batch(), 0)
         self.assertEqual([r["status"] for r in rows], ["ok", "ok", "dropped"])
 
+    def test_expired_offline_inference_does_not_delay_later_windows(self):
+        for duration, expected in ((450, 10), (300, 16)):
+            rows = [dict(end_ms=500 * i) for i in range(1, 21)]
+            times = [0, 1900] + [0, duration] * 19
+            with patch.object(d.load, "now", side_effect=times), \
+                    patch.object(d.replay, "worker_read", return_value=fake_reply()):
+                d.observe(True, dict(labels=LABELS), [(r, b"x") for r in rows])
+            self.assertTrue(all(r["scores"] for r in rows))
+            self.assertEqual([r.get("ready_ms") for r in rows[:3]], [2400, None, None])
+            self.assertEqual(sum(r["status"] == "ok" for r in rows), expected)
+
     def test_unavailable_startup_and_off_have_no_transcript(self):
         args = SimpleNamespace(backend="off", home=Path("."), assets=Path("."), threads=2,
                                tiny_dll_sha256="", fixture=None, split="tune", sliding=False, load=False)
