@@ -5024,3 +5024,65 @@ fn private_command_undo_restores_all_topic_statuses(cx: &mut gpui_kit::TestAppCo
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
+
+#[gpui_kit::test]
+fn skipped_preview_does_not_schedule_a_review_before_the_next_audio_batch(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    capture(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("first").await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        let p = server.begin("skip").await;
+        assert_eq!(state(&p)["note_due"], false);
+        server.stream_cards("skip", &everything()).await;
+        server.respond("turn/interrupt", json!({})).await;
+        server.finish("skip", "interrupted").await;
+        let p = server
+            .respond("turn/start", json!({"turn":{"id":"recover"}}))
+            .await;
+        assert_eq!(clips(&p), [2, 3]);
+        assert!(message(&p).contains("### Still to cover"));
+        assert_eq!(state(&p)["note_due"], true);
+        server.answer("recover", &update(everything()), 300).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, _, cx| reveal(v, 1, cx));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| reveal(v, 2, cx));
+    update_hint(&f, cx);
+    f.until(cx, |v| v.hints.iter().any(|h| !h.hidden));
+    act(&f, cx, |v, w, cx| v.click(A::SkipTurn, w, cx));
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert!(v.hints.iter().all(|h| h.hidden && h.record.is_none()));
+        assert!(v.topics.topics.is_empty());
+        v.meter["ms"] = json!(71_000);
+        v.session.hint_due = None;
+        v.session.urgent = false;
+        v.automate(Duration::ZERO, w, cx);
+        assert!(
+            !v.streams.contains_key("memory"),
+            "Skip must wait for new work"
+        );
+        v.click(A::AgentAudio("single".into()), w, cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+    update_hint(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        let visible = v.hints.iter().filter(|h| !h.hidden).collect::<Vec<_>>();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].record.is_some());
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
