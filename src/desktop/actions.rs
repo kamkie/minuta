@@ -325,7 +325,7 @@ impl UiAction {
     pub(super) fn set_topic_status(
         &self,
         topics: &mut store::MeetingTopics,
-    ) -> Option<(usize, store::Topic)> {
+    ) -> Option<store::Topic> {
         use store::TopicStatus::*;
         let (index, status) = match *self {
             A::Cover(i) => (i, Covered),
@@ -337,7 +337,7 @@ impl UiAction {
         let previous = item.clone();
         item.status = status;
         item.fields.insert("manual".into(), json!(true));
-        Some((index, previous))
+        Some(previous)
     }
 }
 
@@ -2150,9 +2150,9 @@ impl Desktop {
             A::Topic => self.add_topic(w, cx)?,
             A::Cover(_) | A::Later(_) | A::Reopen(_) => {
                 let mut topics = self.topics.clone();
-                if let Some((index, previous)) = action.set_topic_status(&mut topics) {
+                if let Some(previous) = action.set_topic_status(&mut topics) {
                     self.commit_topics(topics, cx)?;
-                    self.session.undo_topic = Some((index, previous, false));
+                    self.session.undo_topic = Some(TopicUndo::Status(vec![previous]));
                 }
             }
             A::Edit(index) if self.busy.is_none() => {

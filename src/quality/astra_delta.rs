@@ -224,6 +224,10 @@ pub struct ToolRequest {
 }
 
 impl ToolRequest {
+    pub fn final_hint(&self) -> bool {
+        self.source == ToolSource::Update && self.call.tool == "hint"
+    }
+
     /// The turn ended or the agent stopped waiting for this call.
     pub fn abandoned(&self) -> bool {
         self.reply.is_closed() || !self.grant.hold().open

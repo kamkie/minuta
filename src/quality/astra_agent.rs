@@ -1757,6 +1757,13 @@ impl Agent {
                 "The user asks to refresh the notes. Check the board and the note against the meeting so far and fix what is missing or wrong.",
             );
         }
+        if message.is_empty() && delta["state"]["note_due"] == true {
+            section(
+                &mut message,
+                "Working note review",
+                "Bring the note up to date with the captions since the last note review and any changes to personal notes or settings.",
+            );
+        }
         if message.is_empty() {
             section(
                 &mut message,

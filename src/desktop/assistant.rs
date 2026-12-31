@@ -1094,6 +1094,15 @@ impl Desktop {
                 }
                 self.session.observed_note = Some(manual);
             }
+            // The note's deadline is independent of the My notes debounce.
+            // Promote it once, coalescing with any speech or hint due now.
+            if let Some(delta) = &mut self.session.drafts.delta
+                && delta.review_at.is_some_and(|at| ms >= at)
+                && !self.streams.contains_key("memory")
+            {
+                delta.review_at = None;
+                self.session.note_due = Some(ms);
+            }
             let note_due = self.session.note_due.is_some_and(|at| ms >= at);
             if self.streams.contains_key("memory")
                 || self.session.failed.contains(&"memory")
@@ -1610,11 +1619,17 @@ impl Desktop {
                 let ms = self.ms();
                 let drafts = &mut self.session.drafts;
                 let delta = drafts.delta.as_mut().unwrap();
+                let deadline = drafts.updated_ms.map(|last| last.saturating_add(50_000));
+                delta.refreshing = refreshing;
                 delta.defer_note = !review_note
                     && !delta.engine.note.is_empty()
-                    && drafts
-                        .updated_ms
-                        .is_some_and(|last| ms.saturating_sub(last) < 50_000);
+                    && deadline.is_some_and(|at| ms < at);
+                if !delta.defer_note {
+                    delta.review_at = None;
+                } else if sent.first < sent.cursor.len() {
+                    // Hint-only requests leave an up-to-date note alone.
+                    delta.review_at = deadline;
+                }
                 batch["state"]["note_due"] = json!(!delta.defer_note);
             }
             extra.explicit_live_request = explicit_live_request;
@@ -2664,10 +2679,19 @@ impl Desktop {
                 self.session.hint_due = Some(now);
             }
         }
-        if !self.get("manual", cx).trim().is_empty() {
+        let agent_batch = self
+            .session
+            .drafts
+            .delta
+            .as_ref()
+            .filter(|_| self.agent().is_some());
+        if !self.get("manual", cx).trim().is_empty()
+            || agent_batch.is_some_and(|batch| !batch.defer_note)
+        {
             self.session.note_due.get_or_insert(now);
         }
-        self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes;
+        self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes
+            || agent_batch.is_some_and(|batch| batch.refreshing);
         self.schedule_missed_notes();
         self.session.retry_analysis_at =
             Some(Instant::now() + Duration::from_secs(u64::from(self.session.analysis_misses) * 5));

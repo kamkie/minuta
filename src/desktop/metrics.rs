@@ -532,6 +532,12 @@ impl Desktop {
         } else if self.paused {
             (t("Paused").into(), c.muted_foreground)
         } else if self.session.note_due.is_some()
+            || self
+                .session
+                .drafts
+                .delta
+                .as_ref()
+                .is_some_and(|delta| delta.review_at.is_some())
             || (self.last_analysis != self.transcript && self.has_meeting_speech())
         {
             let pending = tr("Update pending", "Oczekuję na aktualizację");

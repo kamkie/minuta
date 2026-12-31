@@ -17,6 +17,8 @@ pub(super) struct DeltaLive {
     pub engine: Engine,
     // A board-only batch must not advance the saved draft's speech cursor.
     pub defer_note: bool,
+    pub review_at: Option<u64>,
+    pub refreshing: bool,
     // Captions the current batch covers, including the agent's corrections.
     covered: Option<(Vec<String>, Vec<TranscriptTurn>)>,
     // Skip defers these captions to a future update without leaving a job
@@ -85,6 +87,21 @@ impl Desktop {
         let generation = self.generation;
         cx.spawn_in(w, async move |view, cx| {
             while let Some(request) = calls.recv().await {
+                // The server can finish in the same read as a steer response.
+                // Reconcile against the run chosen by its acknowledgment.
+                if request.final_hint()
+                    && let Ok(Some(mut steering)) = view.update(cx, |v, _| {
+                        v.session
+                            .drafts
+                            .agent
+                            .as_ref()?
+                            .steering
+                            .as_ref()
+                            .map(|s| s.subscribe())
+                    })
+                {
+                    let _ = steering.changed().await;
+                }
                 // Stop and reload replace the meeting from disk. Apply the call
                 // to the result, not to the state about to be discarded.
                 while view
@@ -229,9 +246,9 @@ impl Desktop {
                 && run.as_ref().is_some_and(|r| r.goal == self.get("goal", cx))
                 && delta.covered.as_ref().is_some_and(|(_, rows)| {
                     let mut live = self.turns.iter();
-                    rows.iter().all(|row| {
-                        live.any(|now| same_words(row, now) && row.visible() == now.visible())
-                    })
+                    // The parallel editor can fix spelling while a hint is in
+                    // flight. Match the same source and user edits as Sent.
+                    rows.iter().all(|row| live.any(|now| same_words(row, now)))
                 })
         };
         let recording = writable
@@ -288,8 +305,8 @@ impl Desktop {
                 self.hints = previous;
                 return self.unsaved(error, cx);
             }
-            if let Some((index, previous)) = out.undo_status {
-                self.session.undo_topic = Some((index, previous, false));
+            if !out.undo_status.is_empty() {
+                self.session.undo_topic = Some(TopicUndo::Status(out.undo_status));
             }
             if let Some(delta) = &mut self.session.drafts.delta {
                 delta.queued.extend(queued);
@@ -349,6 +366,9 @@ impl Desktop {
         if let Some(delta) = &mut self.session.drafts.delta {
             if !command && self.session.drafts.agent.is_some() && call.tool == "note_patch" {
                 delta.defer_note = out.reply["status"] != "ok";
+                if !delta.defer_note {
+                    delta.review_at = None;
+                }
             }
             delta.engine = engine;
         }
