@@ -305,21 +305,34 @@ impl Citations<'_> {
             if interval.is_none_or(|time| time.approximate) {
                 unresolved.push(json!({"turn_id":id,"quote":quote}));
             }
+            // Only literal text between this marker and the next can complete
+            // its token or repeat its contents. Earlier citations are final.
+            let after = tail.split_once("[[t").map_or(tail, |(s, _)| s);
+            if matches!(before, "" | "," | ";")
+                && !out.is_empty()
+                && !out.ends_with(char::is_whitespace)
+            {
+                out.push(' ');
+            }
             let statement = if details && interval.is_some() {
-                following_statement(&out, tail)
+                following_statement(&out, after)
             } else {
                 None
             };
             let inline = !quote.is_empty() && !statement.is_some_and(|s| repeats(s, quote));
             // If the quote continues into a unit, decimal or compound word,
             // put the time before the whole token, including any currency sign.
-            let suffix = tail.split(char::is_whitespace).next().unwrap_or_default();
-            let continued = suffix
-                .chars()
-                .any(|c| !".,;:?!)]}\"'”’…。，！？*_`".contains(c));
+            let continued = quote.chars().next_back().is_some_and(|last| {
+                (!after.starts_with(char::is_alphabetic)
+                    && agent_tools::joins_excerpt(last, after.chars()))
+                    || last.is_numeric() && after.starts_with(['%', '‰', '％'])
+            });
             let leading_time = inline && (statement.is_some() || continued);
             if leading_time && let Some(time) = interval {
-                let prefix = out.rsplit(char::is_whitespace).next().unwrap_or_default();
+                let prefix = before
+                    .rsplit(|c: char| c.is_whitespace() || ",;:!?。！？、，".contains(c))
+                    .next()
+                    .unwrap_or_default();
                 out.insert_str(out.len() - prefix.len(), &format!("{} · ", time.label()));
             }
             if inline {

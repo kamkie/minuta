@@ -3485,6 +3485,44 @@ fn timeline_citations_report_malformed_sources_in_note_receipts() {
 }
 
 #[test]
+fn timeline_citations_keep_adjacent_excerpts_with_their_own_times() {
+    let live = aligned(&[
+        "Ada agreed Yes five 百万円",
+        "Ben agreed Approved six 金曜日",
+        "Cleo agreed",
+    ]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for (body, expected) in [
+        (
+            "[[t1:Ada agreed]][[t2:Ben agreed]][[t3:Cleo agreed]]",
+            "Ada agreed (00:00–00:01) Ben agreed (00:01–00:02) Cleo agreed (00:02–00:03)",
+        ),
+        (
+            "Budget approved [[t1:Yes]][[t2:Approved]].",
+            "Budget approved Yes (00:00–00:01) Approved (00:01–00:02).",
+        ),
+        (
+            "[[t1:five]],[[t2:six]]",
+            "five (00:00–00:01), six (00:01–00:02)",
+        ),
+        (
+            "- 予算は[[t1:百万円]]で、期限は[[t2:金曜日]]です。",
+            "- 予算は百万円 (00:00–00:01)で、期限は金曜日 (00:01–00:02)です。",
+        ),
+        (
+            "[[t1:five]][[t2:six]]-day plan",
+            "five (00:00–00:01) 00:01–00:02 · six-day plan",
+        ),
+    ] {
+        assert_eq!(sources.details(body, &live.transcript), expected);
+        assert_eq!(
+            crate::desktop::render_details(body, &live.transcript, &live.rows),
+            expected
+        );
+    }
+}
+
+#[test]
 fn timeline_citations_only_deduplicate_whole_excerpts() {
     let live = aligned(&["5 minutes or 500 units in three days", "寿司三つ"]);
     let sources = crate::desktop::citations::Citations::new(&live.rows);
