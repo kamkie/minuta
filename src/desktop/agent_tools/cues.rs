@@ -142,7 +142,7 @@ fn show(m: &mut Meeting, item: Value) -> Op {
     let mut live = m.hints.clone();
     let earlier = std::mem::take(&mut run.timing.decisions);
     let (proposed, shown) = (run.timing.proposed, run.timing.shown);
-    run.publish_items(std::slice::from_ref(&item), &mut state, &mut live, m.ms);
+    run.publish_one(&item, &mut state, &mut live, m.ms);
     let decision = run.timing.decisions.pop();
     let count = run.timing.shown;
     run.timing.decisions = earlier;
@@ -195,6 +195,7 @@ fn show(m: &mut Meeting, item: Value) -> Op {
             h.hidden = true;
             queued = true;
         }
+        run.preview.retain(|id| *id != h.hint_id);
         // Later calls in the same turn can revise or answer this card.
         run.prior.retain(|(id, _)| *id != h.hint_id);
         run.prior.push((h.hint_id, h.clone()));
@@ -217,7 +218,7 @@ fn supported(row: &TranscriptTurn, quote: &str) -> bool {
         .contains(quote)
 }
 
-pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp) -> Op {
+pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, preview: bool) -> Op {
     match op {
         HintOp::Show {
             kind,
@@ -266,6 +267,15 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp) -> 
                 }
                 item["operation"] = json!("merge_topics");
                 item["targets"] = json!(targets);
+            }
+            if preview {
+                // A merge button acts on the board, which is still provisional.
+                if item["operation"].is_null()
+                    && let Some(run) = m.run.as_deref_mut()
+                {
+                    run.preview_items(&[item], m.topics, m.hints, m.ms);
+                }
+                return Ok(Value::Null);
             }
             show(m, item)
         }

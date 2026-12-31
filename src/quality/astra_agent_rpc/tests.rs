@@ -179,7 +179,7 @@ async fn initialize_and_start_persisted_thread_with_paginated_mcp_policy() {
             init["capabilities"],
             json!({
                 "experimentalApi":true,"requestAttestation":false,
-                "optOutNotificationMethods":["item/agentMessage/delta","item/reasoning/summaryTextDelta","item/reasoning/summaryPartAdded","item/reasoning/textDelta"]
+                "optOutNotificationMethods":["item/reasoning/summaryTextDelta","item/reasoning/summaryPartAdded","item/reasoning/textDelta"]
             })
         );
         assert_eq!(

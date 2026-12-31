@@ -706,18 +706,47 @@ impl Engine {
         Self::receipt(results, self.transcript.rev)
     }
 
+    /// Dry-run the board on a copy so refs, locks and evidence checks agree
+    /// with final application. Only new preview cards leave this copy.
+    pub fn preview(&mut self, m: &mut Meeting, prefix: &Value) {
+        self.observe(m);
+        self.refs = Default::default();
+        let base = &prefix["base"];
+        if base["board_rev"] != self.board.rev || base["hint_rev"] != self.hints.rev {
+            return;
+        }
+        if prefix["board_ops"]
+            .as_array()
+            .is_some_and(|ops| !ops.is_empty())
+        {
+            let args = json!({"base_rev":self.board.rev,"ops":prefix["board_ops"]});
+            self.board_apply(m, &args, &mut Outcome::default());
+        }
+        for mut op in prefix["hint_ops"].as_array().into_iter().flatten().cloned() {
+            if op["op"] == "show"
+                && self.refs.resolve(&mut op).is_ok()
+                && let Ok(op) = cues::HintOp::deserialize(op)
+            {
+                let _ = cues::apply(m, &self.hints, self.hints.rev, op, true);
+            }
+        }
+    }
+
     fn hint(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
         let results = self.batch(args, self.hints.rev, |engine, base, mut op: Value| {
             engine.refs.resolve(&mut op)?;
             let op = cues::HintOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
-            cues::apply(m, &engine.hints, base, op)
+            cues::apply(m, &engine.hints, base, op, false)
         });
         let results = match results {
             Ok(results) => results,
             Err(reply) => return reply,
         };
         out.board = accepted(&results) > 0;
+        if let Some(run) = &m.run {
+            run.discard(m.hints);
+        }
         self.observe(m);
         let mut reply = Self::receipt(results, self.hints.rev);
         reply["active_hint_ids"] = cues::active(m.topics, m.hints)

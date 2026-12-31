@@ -25,7 +25,7 @@ pub use astra_agent::{
 };
 pub use astra_agent_rpc::{AgentKind, Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
 pub use astra_codex::review_login;
-pub use astra_delta::{Bill, ToolRequest};
+pub use astra_delta::{Bill, ToolRequest, ToolSource};
 pub use listener::Listener;
 
 #[cfg(test)]

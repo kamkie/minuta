@@ -355,6 +355,9 @@ impl Desktop {
             self.session.hint_run = previous;
             return;
         };
+        if let Some(run) = &previous {
+            run.discard(&mut self.hints);
+        }
         guidance["live_hints"] = json!(true);
         let interim = guidance["interim"].as_str().unwrap_or_default().to_owned();
         let now = self.ms();
@@ -778,6 +781,11 @@ impl Desktop {
                     .agent()
                     .is_some_and(|agent| agent.skip(matches!(action, A::StopAnswer)))
                 {
+                    if action == A::SkipTurn
+                        && let Some(run) = &self.session.hint_run
+                    {
+                        run.discard(&mut self.hints);
+                    }
                     self.log("agent_skip");
                 }
             }

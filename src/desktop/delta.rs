@@ -4,7 +4,7 @@ use super::{
     agent_tools::{self, Engine, Meeting},
     *,
 };
-use crate::quality::{Listener, ToolCall};
+use crate::quality::{Listener, ToolCall, ToolSource};
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -15,6 +15,8 @@ pub(super) mod tests;
 #[derive(Default)]
 pub(super) struct DeltaLive {
     pub engine: Engine,
+    // A board-only batch must not advance the saved draft's speech cursor.
+    pub defer_note: bool,
     // Captions the current batch covers, including the agent's corrections.
     covered: Option<(Vec<String>, Vec<TranscriptTurn>)>,
     // Skip defers these captions to a future update without leaving a job
@@ -99,10 +101,10 @@ impl Desktop {
                 }
                 // The turn may have ended while this call was queued.
                 let _ = view.update_in(cx, |v, w, cx| {
-                    let command = request.private_command;
+                    let source = request.source;
                     request.apply(|call| {
                         if v.generation == generation {
-                            v.apply_delta_call(call, command, Some(w), cx)
+                            v.apply_delta_call(call, source, Some(w), cx)
                         } else {
                             closed()
                         }
@@ -162,17 +164,18 @@ impl Desktop {
 
     #[cfg(test)]
     pub(super) fn delta_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
-        self.apply_delta_call(call, false, None, cx)
+        self.apply_delta_call(call, ToolSource::Update, None, cx)
     }
 
     /// Apply one call completely or leave the meeting unchanged.
     fn apply_delta_call(
         &mut self,
         call: &ToolCall,
-        command: bool,
+        source: ToolSource,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Value {
+        let command = source == ToolSource::PrivateCommand;
         if command
             && (!self.recording
                 || self.paused
@@ -218,23 +221,62 @@ impl Desktop {
         } else {
             self.session.hint_run.clone()
         };
-        let mut out = engine.call(
-            &mut Meeting {
-                topics: &mut topics,
-                transcript: &self.transcript,
-                rows: &self.turns,
-                voice_choices: &self.meter["voiceChoices"],
-                notes: (command || self.session.update_highlights).then_some(manual.as_str()),
-                hints: &mut cards,
-                run: run.as_mut(),
-                hold,
-                writable,
-                recording: writable && self.recording,
-                private_command: command,
-                ms,
-            },
-            call,
-        );
+        let current = || {
+            self.session
+                .active
+                .get("memory")
+                .is_some_and(|tag| tag.snapshot_revision == self.session.revision)
+                && run.as_ref().is_some_and(|r| r.goal == self.get("goal", cx))
+                && delta.covered.as_ref().is_some_and(|(_, rows)| {
+                    let mut live = self.turns.iter();
+                    rows.iter().all(|row| {
+                        live.any(|now| same_words(row, now) && row.visible() == now.visible())
+                    })
+                })
+        };
+        let recording = writable
+            && self.recording
+            && !self.paused
+            && !self.session.finishing
+            && (command || self.agent().is_none() || call.tool != "hint" || current());
+        let mut meeting = Meeting {
+            topics: &mut topics,
+            transcript: &self.transcript,
+            rows: &self.turns,
+            voice_choices: &self.meter["voiceChoices"],
+            notes: (command || self.session.update_highlights).then_some(manual.as_str()),
+            hints: &mut cards,
+            run: run.as_mut(),
+            hold,
+            writable,
+            recording,
+            private_command: command,
+            ms,
+        };
+        if source == ToolSource::Preview {
+            if !meeting.recording
+                || !self
+                    .agent()
+                    .is_some_and(crate::quality::Agent::preview_active)
+                || hold
+                || meeting.run.as_ref().is_none_or(|r| r.preview_at.is_some())
+            {
+                return closed();
+            }
+            engine.preview(&mut meeting, &call.arguments);
+            for mut card in cards.into_iter().skip(self.hints.len()) {
+                // Until commit, a newly assigned topic ID has no meaning on
+                // the real board. A pin or dismissal must not save that ID.
+                if !hints::subject_open(&self.topics, &card) {
+                    card.topic.clear();
+                }
+                self.hints.push(card);
+            }
+            self.session.hint_run = run;
+            cx.notify();
+            return Value::Null;
+        }
+        let mut out = engine.call(&mut meeting, call);
         if out.board {
             let queued = cards
                 .iter()
@@ -305,6 +347,9 @@ impl Desktop {
             }
         }
         if let Some(delta) = &mut self.session.drafts.delta {
+            if !command && self.session.drafts.agent.is_some() && call.tool == "note_patch" {
+                delta.defer_note = out.reply["status"] != "ok";
+            }
             delta.engine = engine;
         }
         cx.notify();
@@ -344,7 +389,8 @@ impl Desktop {
             delta.skipped.remove(&id);
             self.session.drafts.covered.insert(id);
         }
-        if self.turns.len() < end
+        if delta.defer_note
+            || self.turns.len() < end
             || covered.len() < end
             || snapshot.lines().count() < end
             || !covered[..end]

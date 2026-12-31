@@ -530,7 +530,7 @@ fn batch(
 pub(super) struct RequestTag {
     meeting_generation: u64,
     pub(super) request_id: u64,
-    snapshot_revision: u64,
+    pub(super) snapshot_revision: u64,
 }
 
 struct Sent {
@@ -1579,6 +1579,11 @@ impl Desktop {
                 }
             }
         }
+        let review_note = mode == "final"
+            || self.session.finishing
+            || refreshing
+            || replay.is_some()
+            || self.session.note_due.is_some();
         if mode == "memory" {
             extra.skip_highlights = !self.session.update_highlights;
             extra.hint_preferences = Some(self.get("hint_prompt", cx));
@@ -1599,6 +1604,19 @@ impl Desktop {
         } else if live_session {
             extra.listener = self.session.drafts.listener.clone();
             extra.delta = self.delta_batch();
+            if self.agent().is_some()
+                && let Some(batch) = &mut extra.delta
+            {
+                let ms = self.ms();
+                let drafts = &mut self.session.drafts;
+                let delta = drafts.delta.as_mut().unwrap();
+                delta.defer_note = !review_note
+                    && !delta.engine.note.is_empty()
+                    && drafts
+                        .updated_ms
+                        .is_some_and(|last| ms.saturating_sub(last) < 50_000);
+                batch["state"]["note_due"] = json!(!delta.defer_note);
+            }
             extra.explicit_live_request = explicit_live_request;
             extra.note_style = self.get("final_prompt", cx);
             extra.meeting_context = self.get("context", cx);
@@ -2772,7 +2790,9 @@ impl Desktop {
         let mut outcome = None;
         let reviewed = run.as_ref().is_some_and(|r| r.reviewing);
         if let Some(run) = run.take_if(|_| self.session.drafts.delta.is_some()) {
-            // Tool calls already published these cards.
+            // Tool calls already published accepted cards. A skipped turn,
+            // rejected hint or changed final answer can leave previews behind.
+            run.discard(&mut live);
             let result = run.published();
             outcome = Some((run, result));
         }
