@@ -19,6 +19,8 @@ pub struct HintDecision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic_state: Option<&'static str>,
     pub expired_during_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_count: Option<usize>,
     #[serde(skip)]
     proposal: Value,
 }
@@ -69,6 +71,7 @@ impl HintDecision {
             related_candidate: None,
             topic_state: None,
             expired_during_update: false,
+            source_count: item["source_turn_ids"].as_array().map(Vec::len),
             proposal,
         }
     }

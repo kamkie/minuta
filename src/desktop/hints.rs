@@ -15,6 +15,7 @@ pub(super) struct HintRun {
     pub prior: Vec<(usize, Hint)>,
     pub preview: Vec<usize>,
     pub preview_at: Option<u64>,
+    pub source_changed: bool,
     pub preview_offset: usize,
     pub priority: String,
     pub invited: bool,
@@ -541,8 +542,11 @@ impl HintRun {
             }
             if !requested_card
                 && let Some(offset) = recent.iter().rev().position(|p| {
-                    let expired = super::opportunities::stage(p)
-                        == Some(super::opportunities::Stage::Unaddressed);
+                    let stage = super::opportunities::stage(p);
+                    if stage == Some(super::Stage::SourceChanged) {
+                        return false;
+                    }
+                    let expired = stage == Some(super::Stage::Unaddressed);
                     p["text"].as_str().is_some_and(|s| {
                         wording(s) == key
                             && if expired {
@@ -711,6 +715,7 @@ impl HintRun {
         for i in &self.preview {
             if let Some(h) = live.iter_mut().find(|v| v.hint_id == *i)
                 && !h.pinned
+                && !h.retiring
             {
                 h.hidden = true;
             }

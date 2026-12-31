@@ -47,6 +47,8 @@ pub(super) enum HintOp {
         kind: Cue,
         text: String,
         why: String,
+        #[serde(default)]
+        source_turn_ids: Vec<u64>,
         topic_id: Option<String>,
         subject: Option<String>,
         intent: String,
@@ -218,12 +220,41 @@ fn supported(row: &TranscriptTurn, quote: &str) -> bool {
         .contains(quote)
 }
 
+fn check_sources(m: &Meeting, sources: &[u64]) -> Result<(), Reject> {
+    for &id in sources {
+        let Some((row, _)) = m
+            .rows
+            .iter()
+            .zip(m.transcript.lines())
+            .find(|(row, _)| row.turn_id == id)
+            .filter(|(row, line)| {
+                !row.hidden() && !row.private_audio && !crate::live::muted_line(line)
+            })
+        else {
+            return Err(Reject::invalid("source_unavailable", ""));
+        };
+        if let Some(agent) = m.agent
+            && !agent
+                .hint_source_current(id, row.visible(), m.private_command)
+                .ok_or_else(|| Reject::invalid("source_unavailable", ""))?
+        {
+            return Err(Reject::new(
+                Status::Stale,
+                "source_changed",
+                "Check the corrected captions.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, preview: bool) -> Op {
     match op {
         HintOp::Show {
             kind,
             text,
             why,
+            mut source_turn_ids,
             topic_id,
             subject,
             intent,
@@ -249,6 +280,23 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
                 "why":checked(&why, 600, "why")?,"topic":topic,
                 "subject":subject.unwrap_or_default(),"intent":line(&intent, 180, "intent")?,
                 "requested":requested.unwrap_or(false),"request_turn_id":request_turn_id,"qa":qa});
+            source_turn_ids.extend(request_turn_id);
+            source_turn_ids.sort_unstable();
+            source_turn_ids.dedup();
+            item["source_turn_ids"] = json!(source_turn_ids);
+            if let Err(error) = check_sources(m, &source_turn_ids) {
+                if !preview && let Some(run) = m.run.as_deref_mut() {
+                    run.source_changed |= error.status == Status::Stale;
+                    let timing = &mut run.timing;
+                    timing.decisions.push(crate::diagnostics::HintDecision::new(
+                        timing.proposed,
+                        &item,
+                        error.code,
+                    ));
+                    timing.proposed += 1;
+                }
+                return Err(error);
+            }
             if let Some(level) = importance {
                 item["importance"] = json!(level);
             }

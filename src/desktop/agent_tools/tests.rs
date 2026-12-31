@@ -41,6 +41,7 @@ impl Live {
                 topics: &mut self.topics,
                 transcript: &self.transcript,
                 rows: &self.rows,
+                agent: None,
                 voice_choices: &self.voice_choices,
                 notes: Some(&self.manual),
                 hints: &mut self.hints,
@@ -642,6 +643,34 @@ fn delta_hints_are_shown_revised_and_resolved_by_stable_id() {
     live.hints.iter_mut().find(|h| !h.hidden).unwrap().pinned = true;
     let reply = hint(&mut live, json!([settle(&cost, 5, "120 euro")]));
     assert_eq!(reply["results"][0]["code"], "pinned");
+}
+
+#[test]
+fn unavailable_hint_sources_are_rejected_without_disclosing_the_caption() {
+    let mut live = Live::new(TALK);
+    live.rows[1].private_audio = true;
+    let rev = live.rev("hint_rev");
+    let show = |sources: Value| {
+        json!({"op":"show","kind":"suggest","text":"Check the date","why":"Pending",
+        "intent":"date","source_turn_ids":sources})
+    };
+    let reply = live.call(
+        spec::HINT,
+        json!({"base_rev":rev,"ops":[
+            show(json!([1, 2])), show(json!([4])), show(json!([99])), show(json!([]))
+        ]}),
+    );
+    assert_eq!(statuses(&reply), ["invalid", "invalid", "invalid", "ok"]);
+    for row in &reply["results"].as_array().unwrap()[..3] {
+        assert_eq!(row["code"], "source_unavailable");
+        assert!(row.get("message").is_none());
+    }
+    let decisions = json!(live.run.as_ref().unwrap().timing.decisions);
+    assert_eq!(decisions[0]["source_count"], 2);
+    assert_eq!(decisions[3]["source_count"], 0);
+    assert!(!decisions.to_string().contains("source_turn_ids"));
+    assert!(!decisions.to_string().contains("Check the date"));
+    assert_eq!(live.hints.len(), 1);
 }
 
 #[test]

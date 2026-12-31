@@ -2670,6 +2670,10 @@ impl Desktop {
             }
         }
         if let Some(h) = self.hints.get_mut(index) {
+            // A correction can leave a preview on screen for the reader
+            // past the end of its run. A user action still commits it.
+            preview |= h.retiring && h.record.is_none();
+            h.retiring = false;
             if pin {
                 h.pinned = !h.pinned;
                 if !h.pinned && !hints::subject_open(&self.topics, h) {

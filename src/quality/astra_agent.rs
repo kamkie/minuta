@@ -63,7 +63,7 @@ board_ops: topics, facts and questions. Reuse a topic when it covers the subject
     include_str!("note_patch.txt"),
     include_str!("evidence_times.txt"),
     r#"Follow guidance in the working folder when it defines a structure. Patch only affected sections. If the note is empty, build it from everything you know. Statements about the meeting come from its speech. Name the source of anything taken from a file or the web. Private Q&A, hints and personal notes stay out of the note.
-hint_ops: cue cards for the local user. Show one only when guidance.live_hints is true and it helps now, in that user's language. For an explicit request set requested true, with request_turn_id for a request made in a caption. Resolve a card by hint_id when new speech settles it."#
+hint_ops: cue cards for the local user. Show one only when guidance.live_hints is true and it helps now, in that user's language. List every caption the card depends on in source_turn_ids. Reconsider affected cards after corrections, including source_changed results. For an explicit request set requested true, with request_turn_id for a request made in a caption. Resolve a card by hint_id when new speech settles it."#
 );
 
 const CAPTIONS_GUIDE: &str = "\ntranscript_ops: fix captions that context shows to be misheard. Use correct for wrong words and resegment to move a split sentence across 2-4 adjacent captions by the same speaker without changing words. Sentence punctuation may move with the boundary. When a split sentence also has a misheard or duplicated fragment at the boundary, finish both in this array: correct first, then resegment with the corrected wording. For a misattributed remote turn use attribute with turn_id, reason and either speaker (known label or explicitly spoken name) or 2-4 verbatim parts with speaker and text. Set the unused field to null. To join a sentence split by a wrong speaker, put attribute before resegment in the same transcript_ops array.";
@@ -97,7 +97,13 @@ pub(super) enum Control {
 }
 
 /// Wording of captions as the model received it, by turn ID.
-type Versions = BTreeMap<u64, u64>;
+type Versions = BTreeMap<u64, CaptionVersion>;
+
+#[derive(Clone, Copy, PartialEq)]
+struct CaptionVersion {
+    full: u64,
+    wording: u64,
+}
 
 /// Why a live turn left its captions unanswered.
 pub enum LiveInterruption {
@@ -154,6 +160,11 @@ struct Watched {
     sources: Vec<PathBuf>,
     // Captions the thread contains.
     shown: Versions,
+    // A private command can see pending captions without advancing coverage.
+    command_sources: Versions,
+    // The editor can confirm a spelling change preserved the facts. Only
+    // this specific pair of wordings is interchangeable for a hint.
+    spelling: BTreeMap<u64, (u64, u64)>,
     // Captions answered in any thread of this recording, by whether that
     // session gets clips. It never hears those it answered from text alone.
     texts: BTreeSet<u64>,
@@ -631,12 +642,26 @@ fn spoken(turns: Option<&Value>) -> Vec<&Value> {
         .collect()
 }
 
-fn version(turn: &Value) -> u64 {
+fn wording(text: &str) -> u64 {
+    let mut hash = DefaultHasher::new();
+    text.hash(&mut hash);
+    hash.finish()
+}
+
+fn version(turn: &Value) -> CaptionVersion {
     let mut hash = DefaultHasher::new();
     turn["speaker"].as_str().hash(&mut hash);
     turn["text"].as_str().hash(&mut hash);
     turn["display_text"].as_str().hash(&mut hash);
-    hash.finish()
+    CaptionVersion {
+        full: hash.finish(),
+        wording: wording(
+            turn["display_text"]
+                .as_str()
+                .or(turn["text"].as_str())
+                .unwrap_or_default(),
+        ),
+    }
 }
 
 fn versions(turns: &[&Value]) -> Versions {
@@ -1138,6 +1163,41 @@ impl Agent {
     pub fn preview_active(&self) -> bool {
         let state = self.watch.lock();
         state.controls.is_some() && !state.cancelled && !state.answering && !state.steered
+    }
+
+    /// During streaming, asked includes accepted steers. Before applying the
+    /// final operations those versions move into shown. A replacement thread
+    /// also receives already covered captions as background.
+    pub fn hint_source_current(&self, id: u64, text: &str, command: bool) -> Option<bool> {
+        let state = self.watch.lock();
+        let expected = if command {
+            state.command_sources.get(&id).copied()
+        } else {
+            state
+                .asked
+                .iter()
+                .find(|t| t["turn_id"] == id)
+                .map(version)
+                .or_else(|| {
+                    state
+                        .shown
+                        .get(&id)
+                        .or_else(|| state.covered.get(&id))
+                        .copied()
+                })
+        };
+        let prior = expected?.wording;
+        let current = wording(text);
+        Some(prior == current || state.spelling.get(&id) == Some(&(prior, current)))
+    }
+
+    pub fn editor_change(&self, id: u64, old: &str, new: &str, spelling: bool) {
+        let mut state = self.watch.lock();
+        if spelling {
+            state.spelling.insert(id, (wording(old), wording(new)));
+        } else {
+            state.spelling.remove(&id);
+        }
     }
 
     pub fn take_interruption(&self) -> Option<LiveInterruption> {
@@ -2108,6 +2168,7 @@ impl Agent {
             if spoken_command && heard.is_none() {
                 return Err(silent());
             }
+            self.watch.lock().command_sources = versions(&all);
             self.apply(&mut state, &turn, &update, &delta["state"], true)
                 .await?;
             Ok(Commanded {
@@ -2117,6 +2178,7 @@ impl Agent {
             })
         }
         .await;
+        self.watch.lock().command_sources.clear();
         self.watch.doing(None);
         result
     }

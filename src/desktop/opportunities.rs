@@ -14,6 +14,7 @@ pub(super) enum Stage {
     Addressed,
     Dismissed,
     Revised,
+    SourceChanged,
 }
 
 pub(super) fn history(state: &store::MeetingTopics) -> &[Value] {

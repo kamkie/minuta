@@ -319,7 +319,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
                     "answer":"Ben, on Friday","answer_turn_id":3,"answer_quote":"Ben brings the rice","speaker_independent":null},
                 {"op":"update_topic","topic_id":"missing","title":"No","status":null,"summary":null}
             ],
-            "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"It is open",
+            "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"It is open","source_turn_ids":[1],
                 "intent":"delivery","topic_id":"new-1","subject":null,"requested":null,"request_turn_id":null,
                 "qa":null,"importance":null,"merge_targets":null}],
             "note_ops":[
@@ -453,7 +453,7 @@ fn agent_urgent_request_steers_the_running_turn(cx: &mut gpui_kit::TestAppContex
         // The turn already has its own captions.
         assert!(!message(&p).contains("40 trays"), "{}", message(&p));
         assert_eq!(state(&p)["guidance"]["requested"], true);
-        let hint = json!([{"op":"show","kind":"suggest","text":"Ask for the van's number","why":"Noon is close",
+        let hint = json!([{"op":"show","kind":"suggest","text":"Ask for the van's number","why":"Noon is close","source_turn_ids":[4],
             "intent":"van","topic_id":null,"subject":"Delivery","requested":true,"request_turn_id":null,
             "qa":null,"importance":null,"merge_targets":null}]);
         server.answer("t1", &update(json!({"hint_ops":hint})), 100).await;
@@ -1071,6 +1071,17 @@ fn agent_update_schema_is_strict_and_matches_the_engine() {
     }
     let schema = agent_tools::update();
     strict(&schema);
+    let ops = &schema["properties"]["hint_ops"]["items"]["anyOf"];
+    assert_eq!(
+        ops[0]["properties"]["source_turn_ids"]["items"]["type"],
+        "integer"
+    );
+    assert!(ops[1]["properties"].get("source_turn_ids").is_none());
+    let editor = json!(agent_tools::editor());
+    assert_eq!(
+        editor[0]["inputSchema"]["properties"]["ops"]["items"]["properties"]["spelling_only"]["type"],
+        "boolean"
+    );
     let order = schema["properties"]
         .as_object()
         .unwrap()
@@ -1236,7 +1247,7 @@ fn note(text: &str) -> Value {
 fn everything() -> Value {
     json!({
         "board_ops":[{"op":"create_topic","title":"Party food","summary":null,"ref":null}],
-        "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the time","why":"Open","intent":"time",
+        "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the time","why":"Open","intent":"time","source_turn_ids":[],
             "topic_id":null,"subject":"Delivery","requested":true,"request_turn_id":null,"qa":null,
             "importance":null,"merge_targets":null}],
         "note_ops":note("The salmon is ordered."),
@@ -1633,6 +1644,12 @@ fn agent_applies_nothing_from_a_reply_outside_the_schema(cx: &mut gpui_kit::Test
         changed(&|all| all["board_ops"][0]["owner"] = json!("Ada")),
         changed(&|all| all["board_ops"][0]["op"] = json!("delete_topic")),
         changed(&|all| all["transcript_ops"][0]["turn_id"] = json!("1")),
+        changed(&|all| {
+            all["hint_ops"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("source_turn_ids");
+        }),
     ];
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
     let mut server = attach(&f, &agent, context.path());
@@ -1775,7 +1792,22 @@ fn agent_skipped_captions_return_with_the_next_speech(cx: &mut gpui_kit::TestApp
 
 /// What the audio lane does to a caption, without its session.
 fn hear_salmon(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
+    correct_caption(v, cx, 1, "salmn", "salmon", true);
+}
+
+fn correct_caption(
+    v: &mut Desktop,
+    cx: &mut gpui_kit::Context<Desktop>,
+    id: u64,
+    heard: &str,
+    likely: &str,
+    spelling: bool,
+) {
     let rev = v.transcript_revision().unwrap();
+    let mut op = json!({"op":"correct","turn_id":id,"heard":heard,"likely":likely,"reason":"clip","confidence":0.99});
+    if spelling {
+        op["spelling_only"] = json!(true);
+    }
     let reply = v.editor_call(
         &crate::quality::ToolCall {
             thread_id: "lane".into(),
@@ -1783,9 +1815,7 @@ fn hear_salmon(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
             call_id: "c1".into(),
             namespace: None,
             tool: "transcript_patch".into(),
-            arguments: json!({"base_rev":rev,"ops":[
-                {"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon","reason":"clip","confidence":0.99}
-            ]}),
+            arguments: json!({"base_rev":rev,"ops":[op]}),
             supported_result_format: None,
         },
         cx,
@@ -2626,7 +2656,7 @@ fn agent_steering_keeps_the_order_of_the_captions_sent(cx: &mut gpui_kit::TestAp
 #[gpui_kit::test]
 fn agent_refused_refs_reach_no_hint(cx: &mut gpui_kit::TestAppContext) {
     let show = |topic: &str, targets: Value, intent: &str| {
-        json!({"op":"show","kind":"suggest","text":format!("Check {intent}"),"why":"Open","intent":intent,
+        json!({"op":"show","kind":"suggest","text":format!("Check {intent}"),"why":"Open","intent":intent,"source_turn_ids":[],
             "topic_id":topic,"subject":null,"requested":true,"request_turn_id":null,"qa":null,
             "importance":null,"merge_targets":targets})
     };
@@ -3113,6 +3143,7 @@ fn single_session_hears_corrects_and_updates_in_one_thread_with_or_without_histo
             ]);
             // One reply corrects the caption and updates everything else.
             let mut reply=everything();
+            reply["hint_ops"][0]["source_turn_ids"]=json!([1]);
             reply["note_ops"]=note_ops;
             server.stream_cards("first",&reply).await;
             wait.await.unwrap();
@@ -3151,6 +3182,7 @@ fn single_session_hears_corrects_and_updates_in_one_thread_with_or_without_histo
         act(&f, cx, |v, w, cx| {
             assert!(v.transcript.contains("salmon"), "{}", v.message);
             assert_eq!((v.topics.topics.len(), v.hints.len()), (1, 1));
+            assert!(!v.hints[0].hidden && v.hints[0].record.is_some());
             assert_eq!(agent.thread().is_some(), persist);
             v.set("question", "How many?", w, cx);
             v.click(A::Ask, w, cx);
@@ -6508,7 +6540,7 @@ fn live_agent_commands_edit_the_working_note_and_rerun_edited_words(
                 {"op":"upsert_section","layer":"note","section_id":"transport","heading":"Transport","markdown":"#### Delivery\nOn Friday.","after_section_id":"order"}
             ],
             "board_ops":[{"op":"create_topic","title":"Delivery","summary":null,"ref":null}],
-            "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"Time is open",
+            "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"Time is open","source_turn_ids":[1],
                 "intent":"delivery","topic_id":null,"subject":"Delivery","requested":true,"request_turn_id":null,
                 "qa":null,"importance":null,"merge_targets":null}],
             "answer":"Grouped by order and transport."
@@ -7233,9 +7265,10 @@ fn streamed_card_survives_parallel_correction_but_not_manual_edits(
         let script = f.rt.spawn(async move {
             server.persist().await;
             server.begin("t1").await;
-            server.stream_cards("t1", &everything()).await;
+            let fields = card("Can they deliver 40 trays?", json!([1]));
+            server.stream_cards("t1", &fields).await;
             wait.await.unwrap();
-            server.answer("t1", &update(everything()), 100).await;
+            server.answer("t1", &update(fields), 100).await;
             assert!(server.receive().await.is_none());
         });
         spin(&f);
@@ -7757,6 +7790,268 @@ fn skipped_preview_does_not_schedule_a_review_before_the_next_audio_batch(
         let visible = v.hints.iter().filter(|h| !h.hidden).collect::<Vec<_>>();
         assert_eq!(visible.len(), 1);
         assert!(visible[0].record.is_some());
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+fn card(text: &str, sources: Value) -> Value {
+    let mut fields = everything();
+    fields["transcript_ops"] = json!([]);
+    fields["note_ops"] = json!([]);
+    fields["hint_ops"][0]["text"] = json!(text);
+    fields["hint_ops"][0]["source_turn_ids"] = sources;
+    fields
+}
+
+fn visible(v: &Desktop) -> Vec<&str> {
+    v.hints
+        .iter()
+        .filter(|h| !h.hidden)
+        .map(|h| h.text.as_str())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_card_waits_for_the_next_turn_only_when_its_own_source_was_corrected(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    // sources, card streamed before the edit, card survives the edit
+    for (sources, streamed, kept) in [
+        (json!([1]), false, false), // the reply was already being written
+        (json!([1]), true, false),  // the preview was on screen before the edit
+        (json!([2]), false, true),  // an unrelated correction costs nothing
+        (json!([2]), true, true),
+        (json!([]), false, true), // no caption behind the card
+    ] {
+        let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Ephemeral);
+        let mut server = attach(&f, &agent, context.path());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let text = if kept {
+            "Confirm the rice delivery"
+        } else {
+            "Can they deliver 40 trays?"
+        };
+        let first = card(text, sources);
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let p = server.begin("t1").await;
+            assert!(message(&p).contains("40 trays"));
+            if streamed {
+                server.stream_cards("t1", &first).await;
+            }
+            started.send(()).unwrap();
+            wait.await.unwrap();
+            server.answer("t1", &update(first), 100).await;
+            if kept {
+                assert!(server.receive().await.is_none());
+                return;
+            }
+            // The correction starts the next turn without new speech.
+            let p = server.begin("t2").await;
+            assert!(message(&p).starts_with("### Corrected captions"));
+            assert!(message(&p).contains("14 trays"));
+            let result = &state(&p)["last_results"]["hint_ops"][0];
+            assert_eq!(result["code"], "source_changed", "{result}");
+            assert_eq!(state(&p)["guidance"]["live_hints"], true);
+            server
+                .answer(
+                    "t2",
+                    &update(card("Can they deliver 14 trays?", json!([1]))),
+                    200,
+                )
+                .await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        update_hint(&f, cx);
+        if streamed {
+            f.until(cx, |v| !visible(v).is_empty());
+        } else {
+            f.rt.block_on(ready).unwrap();
+        }
+        act(&f, cx, |v, _, cx| {
+            correct_caption(v, cx, 1, "40", "14", false);
+            assert_eq!(!visible(v).is_empty(), streamed && kept);
+        });
+        release.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            let want: &[&str] = if kept { &[text] } else { &[] };
+            assert_eq!(visible(v), want);
+            // Other work in the reply is unaffected.
+            assert_eq!(v.topics.topics.len(), 1);
+        });
+        if !kept {
+            act(&f, cx, |v, w, cx| {
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.contains_key("memory"));
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, _, _| {
+                assert_eq!(visible(v), ["Can they deliver 14 trays?"])
+            });
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn correction_retires_an_accepted_card_and_blocks_late_previews(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["plain", "reading", "pin"] {
+        let (Recording { f, context, dir }, agent) = record(cx, AgentAudio::Ephemeral);
+        let mut server = attach(&f, &agent, context.path());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let p = server.begin("date").await;
+            assert!(message(&p).contains("20 March"));
+            let mut first = card("Confirm the delivery date", json!([4]));
+            first["hint_ops"][0]["why"] = json!("Due on 20 March");
+            server.answer("date", &update(first.clone()), 100).await;
+            let p = server.begin("late").await;
+            assert!(!message(&p).contains("20 March"));
+            wait.await.unwrap();
+            let mut late = card("Can they deliver by 20 March?", json!([4, 5]));
+            late["board_ops"] = json!([]);
+            late["hint_ops"][0]["intent"] = json!("deadline");
+            let mut other = card("Ask who brings the rice", json!([2]))["hint_ops"][0].take();
+            other["intent"] = json!("rice");
+            late["hint_ops"].as_array_mut().unwrap().push(other);
+            server.stream_cards("late", &late).await;
+            done.await.unwrap();
+            server.answer("late", &update(late), 200).await;
+            if case != "pin" {
+                let p = server.begin("repair").await;
+                assert!(message(&p).contains("12 March"));
+                assert_eq!(
+                    state(&p)["last_results"]["hint_ops"][0]["code"],
+                    "source_changed"
+                );
+                first["hint_ops"][0]["why"] = json!("Due on 12 March");
+                first["board_ops"] = json!([]);
+                server.answer("repair", &update(first), 300).await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, _, cx| {
+            v.prefs.automatic = true;
+            say(v, "[00:14] Ada · Due on 20 March", 40_000, cx)
+        });
+        update_hint(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, cx| {
+            assert_eq!(visible(v), ["Confirm the delivery date"]);
+            if case == "pin" {
+                v.change_hint(0, true, cx).unwrap();
+            }
+            say(v, "[00:20] Ben · Who can deliver?", 41_000, cx);
+        });
+        act(&f, cx, |v, w, cx| {
+            v.request_with("memory", None, true, w, cx).unwrap()
+        });
+        f.until(cx, |_| agent.running());
+        act(&f, cx, |v, _, cx| {
+            v.hover = case == "reading";
+            correct_caption(v, cx, 4, "20", "12", false);
+            assert_eq!(visible(v).len(), usize::from(case != "plain"));
+            v.hover = false;
+            v.reveal_queued_hints(cx);
+            assert_eq!(visible(v).len(), usize::from(case == "pin"));
+        });
+        release.send(()).unwrap();
+        // The unrelated preview proves that the streamed prefix was processed.
+        if case == "pin" {
+            f.until(cx, |v| visible(v).contains(&"Ask who brings the rice"));
+            act(&f, cx, |v, _, _| assert_eq!(visible(v).len(), 2));
+        }
+        finish.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert!(!visible(v).contains(&"Can they deliver by 20 March?"));
+            assert!(visible(v).contains(&"Ask who brings the rice"));
+            assert_eq!(v.hints[0].hidden, case != "pin");
+        });
+        if case != "pin" {
+            assert_eq!(
+                store::topics(&dir).unwrap().memory["history"][0]["state"],
+                "source_changed"
+            );
+            act(&f, cx, |v, w, cx| {
+                assert_eq!(v.session.hint_due, Some(v.ms()));
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.contains_key("memory"));
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, _, _| {
+                assert!(
+                    v.hints
+                        .iter()
+                        .any(|h| !h.hidden && h.why == "Due on 12 March")
+                )
+            });
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn correction_waits_for_a_saved_edit_and_the_reader(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, context, dir }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("count").await;
+        let fields = card("Enough space for 40 trays?", json!([1]));
+        server.stream_cards("count", &fields).await;
+        wait.await.unwrap();
+        server.answer("count", &update(fields), 100).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_hint(&f, cx);
+    f.until(cx, |v| !visible(v).is_empty());
+    act(&f, cx, |v, _, cx| {
+        let blocker = dir.join("turns.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let call = crate::quality::ToolCall {
+            thread_id: "lane".into(),
+            turn_id: "edit".into(),
+            call_id: "change".into(),
+            namespace: None,
+            tool: "transcript_patch".into(),
+            arguments: json!({"base_rev":v.transcript_revision().unwrap(),"ops":[
+                {"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon","reason":"clip","confidence":0.99,"spelling_only":true},
+                {"op":"correct","turn_id":1,"heard":"40","likely":"14","reason":"clip","confidence":0.99}
+            ]}),
+            supported_result_format: None,
+        };
+        let failed = v.editor_call(&call, cx);
+        assert_eq!(failed["code"], "save_failed", "{failed}");
+        assert_eq!(v.transcript, TALK);
+        assert!(!v.hints[0].hidden && !v.hints[0].retiring);
+        std::fs::remove_dir(blocker).unwrap();
+        v.hover = true;
+        let receipt = v.editor_call(&call, cx);
+        assert_eq!(receipt["status"], "ok", "{receipt}");
+        assert_eq!(v.editor_call(&call, cx), receipt);
+        assert!(v.transcript.contains("14 trays of salmon"));
+        assert!(!v.hints[0].hidden && v.hints[0].retiring);
+    });
+    release.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        assert_eq!(visible(v), ["Enough space for 40 trays?"]);
+        assert!(v.hints[0].record.is_none());
+        v.hover = false;
+        v.reveal_queued_hints(cx);
+        assert!(visible(v).is_empty());
     });
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();

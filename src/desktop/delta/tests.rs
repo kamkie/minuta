@@ -1153,7 +1153,7 @@ fn delta_failed_hint_save_can_be_retried(cx: &mut gpui_kit::TestAppContext) {
             "hint",
             "hint",
             json!({"base_rev":0,"ops":[{"op":"show","kind":"suggest",
-                "text":"Confirm the delivery time","why":"It is open","subject":"Party","intent":"delivery"}]}),
+                "text":"Confirm the delivery time","why":"It is open","subject":"Party","intent":"delivery","source_turn_ids":[1]}]}),
         )
     };
     f.run(cx, |entity, _, cx| {
@@ -1174,12 +1174,37 @@ fn delta_failed_hint_save_can_be_retried(cx: &mut gpui_kit::TestAppContext) {
             let reply = v.delta_call(&call(), cx);
             assert_eq!(reply["results"][0]["hint_id"], "h-1", "{reply}");
             assert_eq!(v.hints.iter().filter(|h| !h.hidden).count(), 1);
+            assert_eq!(v.hints[0].source_turn_ids, [1]);
             let run = v.session.hint_run.as_ref().unwrap();
             assert_eq!((run.prior.len(), run.timing.shown), (1, 1));
         })
     });
     let saved = store::topics(&dir).unwrap();
     assert_eq!(saved.memory["history"].as_array().unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
+fn correction_retires_a_queued_card_before_it_can_be_revealed(cx: &mut gpui_kit::TestAppContext) {
+    let (f, _, _listener) = record(cx);
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            v.session.hint_run = Some(crate::desktop::hints::HintRun { invited: true, ..Default::default() });
+            let show = |intent: &str, id: u64| tool_call(intent, "hint", json!({"base_rev":0,"ops":[
+                {"op":"show","kind":"suggest","text":format!("Confirm {intent}"),"why":"Open","intent":intent,"source_turn_ids":[id]}
+            ]}));
+            assert_eq!(v.delta_call(&show("day", 2), cx)["status"], "ok");
+            v.hover = true;
+            assert_eq!(v.delta_call(&show("count", 1), cx)["results"][0]["queued"], true);
+            let edit = tool_call("change", "transcript_patch", json!({"base_rev":v.transcript_revision().unwrap(),"ops":[
+                {"op":"correct","turn_id":1,"heard":"40","likely":"14","reason":"clip","confidence":0.99}
+            ]}));
+            assert_eq!(v.editor_call(&edit, cx)["status"], "ok");
+            v.hover = false;
+            v.reveal_queued_hints(cx);
+            assert!(!v.hints[0].hidden && v.hints[1].hidden);
+            assert_eq!(v.topics.memory["history"][1]["state"], "source_changed");
+        })
+    });
 }
 
 #[gpui_kit::test]

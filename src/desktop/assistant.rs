@@ -15,6 +15,8 @@ pub(super) struct Hint {
     pub intent: String,
     pub experiment: String,
     pub merge_targets: Vec<String>,
+    pub source_turn_ids: Vec<u64>,
+    pub retiring: bool,
     pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
@@ -447,6 +449,13 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
         hint_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         record: None,
         covered_follow_up: item["covered_follow_up"] == true,
+        source_turn_ids: item["source_turn_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect(),
+        retiring: false,
         qa: None,
         subject: item["subject"]
             .as_str()
@@ -935,7 +944,7 @@ impl Desktop {
             }
             cx.notify();
         }
-        self.reveal_queued_hints();
+        self.reveal_queued_hints(cx);
         if !self.reading_hints() && !self.paused && self.recording {
             let mut expired = Vec::new();
             for h in &mut self.hints {
@@ -2935,6 +2944,9 @@ impl Desktop {
             // Tool calls already published accepted cards. A skipped turn,
             // rejected hint or changed final answer can leave previews behind.
             run.discard(&mut live);
+            if run.source_changed {
+                self.retry_corrected_hints(Some(&run));
+            }
             let result = run.published();
             outcome = Some((run, result));
         }

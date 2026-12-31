@@ -182,6 +182,7 @@ pub(super) struct Meeting<'a> {
     pub topics: &'a mut MeetingTopics,
     pub transcript: &'a str,
     pub rows: &'a [TranscriptTurn],
+    pub agent: Option<&'a crate::quality::Agent>,
     pub voice_choices: &'a Value,
     /// The user's own notes, or None with automatic live notes turned off.
     pub notes: Option<&'a str>,
@@ -208,6 +209,7 @@ pub(super) struct Outcome {
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
     pub transcript_changes: Vec<TranscriptTurn>,
+    pub spelling_only: BTreeMap<u64, bool>,
 }
 
 type CallId = (String, String, String);
@@ -702,7 +704,20 @@ impl Engine {
             args,
             self.transcript.rev,
             |engine, base, op: transcript::TranscriptOp| {
-                transcript::apply(m, &mut rows, op, &engine.transcript, base)
+                let spelling = match &op {
+                    transcript::TranscriptOp::Correct {
+                        turn_id,
+                        spelling_only,
+                        ..
+                    } => Some((*turn_id, *spelling_only)),
+                    _ => None,
+                };
+                let result = transcript::apply(m, &mut rows, op, &engine.transcript, base)?;
+                if let Some((id, spelling)) = spelling {
+                    // A second correction on this row can change its meaning.
+                    *out.spelling_only.entry(id).or_insert(true) &= spelling;
+                }
+                Ok(result)
             },
         );
         let results = match results {

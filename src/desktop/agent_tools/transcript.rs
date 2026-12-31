@@ -18,6 +18,8 @@ pub(super) enum TranscriptOp {
         confidence: f64,
         #[serde(default)]
         vocabulary: Option<bool>,
+        #[serde(default)]
+        spelling_only: bool,
     },
     Attribute {
         turn_id: u64,
@@ -889,6 +891,7 @@ pub(super) fn apply(
             reason,
             confidence,
             vocabulary,
+            ..
         } => (turn_id, heard, likely, reason, confidence, vocabulary),
     };
     ledger.fresh(&key(turn_id), base)?;

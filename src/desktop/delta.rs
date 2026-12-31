@@ -30,6 +30,8 @@ pub(super) struct DeltaLive {
     pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
+    // At least one card must retire when the reader leaves.
+    retire_after_reading: bool,
 }
 
 impl DeltaLive {
@@ -181,6 +183,7 @@ impl Desktop {
             topics: &mut self.topics,
             transcript: &self.transcript,
             rows: &self.turns,
+            agent: None,
             voice_choices: &self.meter["voiceChoices"],
             notes: None,
             hints: &mut self.hints,
@@ -333,6 +336,7 @@ impl Desktop {
             topics: &mut topics,
             transcript: &self.transcript,
             rows: &self.turns,
+            agent: self.agent(),
             voice_choices: &self.meter["voiceChoices"],
             notes: (command || self.session.update_highlights).then_some(manual.as_str()),
             hints: &mut cards,
@@ -395,8 +399,28 @@ impl Desktop {
                 .iter()
                 .map(|r| r.turn_id)
                 .collect::<std::collections::BTreeSet<_>>();
+            let before = self.turns.clone();
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
+            }
+            // Only retire after the edit has been saved. A single-session reply
+            // can already be using the correction it applies after hint_ops.
+            if engine.separate_editor {
+                let mut changed = std::collections::BTreeSet::new();
+                for (old, new) in before.iter().zip(self.turns.iter()) {
+                    if old.visible() == new.visible() {
+                        continue;
+                    }
+                    let spelling = old.resegment == new.resegment
+                        && out.spelling_only.get(&new.turn_id) == Some(&true);
+                    if let Some(agent) = self.agent() {
+                        agent.editor_change(new.turn_id, old.visible(), new.visible(), spelling);
+                    }
+                    if !spelling {
+                        changed.insert(new.turn_id);
+                    }
+                }
+                self.retire_corrected_hints(&changed, cx);
             }
             if !engine.separate_editor && self.agent().is_some() {
                 // The session records the wording that its thread chose.
@@ -558,10 +582,83 @@ impl Desktop {
         });
     }
 
-    pub(super) fn reveal_queued_hints(&mut self) {
+    /// The correction may be the last thing we hear. Reuse the normal
+    /// scheduler without waiting for the next batch of remote speech.
+    pub(super) fn retry_corrected_hints(&mut self, run: Option<&hints::HintRun>) {
+        if !self.recording || self.session.finishing || self.session.stopping {
+            return;
+        }
+        if let Some(run) = run
+            && run.requested
+            && run.timing.shown == 0
+            && !run.voice_handled
+            && !self.session.hint_requested
+        {
+            self.session.hint_requested = true;
+            self.session.voice_hint.clone_from(&run.voice_request);
+            self.session.priority.clone_from(&run.priority);
+        } else if self.prefs.automatic {
+            self.session.listening_due = 0;
+            self.session.hint_due = Some(self.ms());
+        }
+    }
+
+    fn retire_corrected_hints(
+        &mut self,
+        changed: &std::collections::BTreeSet<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let hold = self.hold_presentation();
+        let Some(delta) = &mut self.session.drafts.delta else {
+            return;
+        };
+        if changed.is_empty() && !delta.retire_after_reading {
+            return;
+        }
+        delta.retire_after_reading = false;
+        let mut save = false;
+        for h in &mut self.hints {
+            if h.pinned || h.hidden && !delta.queued.contains(&h.hint_id) {
+                continue;
+            }
+            if !h.retiring && !h.source_turn_ids.iter().any(|id| changed.contains(id)) {
+                continue;
+            }
+            h.retiring = hold && !h.hidden;
+            if h.retiring {
+                delta.retire_after_reading = true;
+                continue;
+            }
+            delta.queued.retain(|id| *id != h.hint_id);
+            h.hidden = true;
+            if let Some(run) = &mut self.session.hint_run {
+                run.prior.retain(|(id, _)| *id != h.hint_id);
+                run.preview.retain(|id| *id != h.hint_id);
+                run.preview_requests.remove(&h.hint_id);
+            }
+            if h.record
+                .and_then(|i| opportunities::history(&self.topics).get(i))
+                .and_then(opportunities::stage)
+                == Some(Stage::Live)
+            {
+                opportunities::change(&mut self.topics, h, Stage::SourceChanged);
+                save = true;
+            }
+            cx.notify();
+        }
+        if save {
+            self.retry_corrected_hints(None);
+            if let Err(error) = self.save_topics(cx) {
+                self.message = error;
+            }
+        }
+    }
+
+    pub(super) fn reveal_queued_hints(&mut self, cx: &mut Context<Self>) {
         if self.hold_presentation() {
             return;
         }
+        self.retire_corrected_hints(&Default::default(), cx);
         let Some(delta) = &mut self.session.drafts.delta else {
             return;
         };

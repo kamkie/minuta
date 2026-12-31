@@ -441,7 +441,7 @@ impl Trace {
         for h in &v.hints {
             if !h.hidden && self.hints.insert(h.hint_id) {
                 self.first_hint.get_or_insert(now);
-                self.write(now,json!({"event":"hint","hint_id":h.hint_id,"text":h.text,"why":h.why,"subject":h.subject,"kind":h.kind}));
+                self.write(now,json!({"event":"hint","hint_id":h.hint_id,"text":h.text,"why":h.why,"subject":h.subject,"kind":h.kind,"source_turn_ids":h.source_turn_ids}));
             }
         }
         if let Some(delta) = &v.session.drafts.delta {
