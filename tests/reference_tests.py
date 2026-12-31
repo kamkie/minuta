@@ -66,6 +66,21 @@ class Cohere(unittest.TestCase):
         self.assertEqual(cohere.decision(span(), labels, 830), ("en", "after_span"))
         self.assertEqual(cohere.decision(span(), labels, 829), (None, "stale"))
 
+    def test_incorrect_label_stress_is_separate_and_silence_stays_auto(self):
+        rows = [span(end_ms=300, text="Tak."), span(id="b", language="silence", text="")]
+        def decode(clip, target, lang):
+            if target["id"] == "b":
+                self.assertIsNone(lang)
+            return "Wrong" if lang == "en" else target["text"]
+
+        labels = {"a": dict(language="pl", strong=True), "b": dict(language="en", strong=True)}
+        variants = cohere.replay(rows, labels, ["pl", "en"], decode, True)
+        self.assertEqual(variants["wrong_language"][0]["outcome"], "hurt")
+        for mode, predictions in variants.items():
+            self.assertEqual(predictions[1]["text"], "")
+            if mode != "wrong_language":
+                self.assertEqual(predictions[0]["text"], "Tak.")
+
     def test_fifo_accounts_for_next_request_and_stop(self):
         rows = [span(), span(start_ms=800, end_ms=900)]
         base = [dict(wall_ms=50)] * 2

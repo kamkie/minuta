@@ -142,15 +142,20 @@ def serial_cost(spans, auto, rows):
     return result
 
 
-def replay(spans, decisions, supported, run):
+def replay(spans, decisions, supported, run, wrong_language_control=False):
     variants = {"auto": [], "context": [], "explicit": []}
+    if wrong_language_control:
+        variants["wrong_language"] = []
+        swapped = {s["id"]: dict(language={"pl": "en", "en": "pl"}.get(s["language"]), strong=True)
+                   for s in spans}
     for i, s in enumerate(spans):
         baseline = dict(id=s["id"], status="auto")
         text = measure(baseline, lambda: run(s, s, None))
         baseline["text"] = text
         for mode, rows in variants.items():
+            evidence = swapped if mode == "wrong_language" else decisions
             row = baseline if mode == "auto" else retry(
-                spans, i, text, mode, decisions, supported, run, baseline["wall_ms"])
+                spans, i, text, mode, evidence, supported, run, baseline["wall_ms"])
             row.update(compare(s, text, row["text"]), changed=row["text"] != text)
             rows.append(row)
         print(f"{i+1}/{len(spans)} {s['id']}", flush=True)
@@ -158,7 +163,9 @@ def replay(spans, decisions, supported, run):
 
 
 def main():
-    args = arguments(__doc__).parse_args()
+    parser = arguments(__doc__)
+    parser.add_argument("--wrong-language-control", action="store_true")
+    args = parser.parse_args()
     spans, decisions, metadata = prepare(args)
     root = args.runtime.resolve()
     native = root / "transcribe-native-windows-x86_64-cpu-vulkan"
@@ -175,10 +182,14 @@ def main():
                                         deadline="span end + measured AUTO wall_ms",
                                         transcribe_cpp=version("transcribe_cpp"),
                                         model_sha256=bilingual.file_hash(root / "cohere.gguf"))
-            variants = replay(spans, decisions, supported, lambda *args: decode(speech, *args))
+            variants = replay(spans, decisions, supported, lambda *args: decode(speech, *args),
+                              args.wrong_language_control)
     for mode, rows in variants.items():
+        settings = metadata["settings"].copy()
+        if mode == "wrong_language":
+            settings["labels"] = {"variant": "swapped_pl_en_negative_control"}
         bilingual.write_json(args.output / (mode + ".json"),
-                             dict(metadata, variant=mode, predictions=rows,
+                             dict(metadata, variant=mode, settings=settings, predictions=rows,
                                   serial_estimate=serial_cost(spans, variants["auto"], rows),
                                   paired={k: summary(v) for k, v in groups(spans, rows)},
                                   scores=bilingual.score(spans, rows)))
