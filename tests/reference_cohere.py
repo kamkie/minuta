@@ -40,6 +40,10 @@ def context(spans, i):
     return None
 
 
+class DecodeFailure(ValueError):
+    """A stable reason for rejecting a decoder result."""
+
+
 def decode(speech, clip, target, language=None):
     import numpy as np
     # Same integer downmix, one-second padding and timestamp request as cohere.py.
@@ -47,7 +51,10 @@ def decode(speech, clip, target, language=None):
     if len(audio) < 16000:
         audio = np.pad(audio, (0, 16000 - len(audio)))
     timed = clip is not target or len(audio) == 8 * 16000
-    result = speech.run(audio, timestamps="word" if timed else "none", language=language)
+    try:
+        result = speech.run(audio, timestamps="word" if timed else "none", language=language)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise DecodeFailure("model_error") from exc
     if clip is not target:
         return owned_caption(result, clip, target)
     caption = dict(text=result.text)
@@ -65,17 +72,17 @@ def owned_caption(result, clip, target):
     # Unreliable ownership at the splice cannot replace AUTO.
     if not result.words or bilingual.tokens(result.text) != bilingual.tokens(
             " ".join(w.text for w in result.words)):
-        raise ValueError("incomplete context timing")
+        raise DecodeFailure("incomplete_timing")
     selected = []
     last = clip["start_ms"]
     for word in result.words:
         a, b = clip["start_ms"] + word.t0_ms, clip["start_ms"] + word.t1_ms
-        if not last <= a < b <= clip["end_ms"]:
-            raise ValueError("invalid context timing")
+        if not word.text.strip() or not last <= a < b <= clip["end_ms"]:
+            raise DecodeFailure("invalid_timing")
         last = a
         if a < target["end_ms"] and b > target["start_ms"]:
             if a < target["start_ms"] or b > target["end_ms"]:
-                raise ValueError("word crosses splice")
+                raise DecodeFailure("crosses_splice")
             selected.append([word.text.strip(), a, b])
     return dict(text=" ".join(w[0] for w in selected), words=selected)
 
@@ -101,8 +108,8 @@ def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
         row["requested_language"] = lang
     try:
         caption = measure(row, lambda: run(clip, s, lang))
-    except (RuntimeError, ValueError, OSError) as exc:
-        return dict(row, status="failed", failure=type(exc).__name__)
+    except DecodeFailure as exc:
+        return dict(row, status="failed", failure=str(exc))
     if not bilingual.tokens(caption["text"]):
         return dict(row, status="empty")
     return dict(row, **caption, status="retried")
@@ -124,6 +131,7 @@ def compare(s, base, candidate):
 
 def summary(rows):
     return dict(rows=len(rows), status=Counter(r["status"] for r in rows),
+                failures=Counter(r["failure"] for r in rows if "failure" in r),
                 evidence=Counter(r["evidence"] for r in rows if "evidence" in r),
                 outcomes=Counter(r["outcome"] for r in rows),
                 retried_outcomes=Counter(r["outcome"] for r in rows if r["status"] == "retried"),

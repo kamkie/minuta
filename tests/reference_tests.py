@@ -45,8 +45,31 @@ class Cohere(unittest.TestCase):
         self.assertEqual(cohere.owned_caption(result, span(end_ms=1500), span()),
                          dict(text="Tak", words=[["Tak", 0, 400]]))
         result.words[1].t0_ms = 780
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(cohere.DecodeFailure, "crosses_splice"):
             cohere.owned_caption(result, span(end_ms=1500), span())
+        result.words[1].t0_ms = 1400
+        with self.assertRaisesRegex(cohere.DecodeFailure, "invalid_timing"):
+            cohere.owned_caption(result, span(end_ms=1500), span())
+        result.words.clear()
+        with self.assertRaisesRegex(cohere.DecodeFailure, "incomplete_timing"):
+            cohere.owned_caption(result, span(end_ms=1500), span())
+
+    def test_bad_audio_aborts_but_decoder_error_preserves_auto(self):
+        speech = MagicMock()
+        speech.run.side_effect = ValueError("decoder details")
+        def retry():
+            return cohere.retry([span()], 0, "original", "explicit", {"a": span(strong=True)},
+                                ["pl"], lambda *args: cohere.decode(speech, *args))
+
+        with patch.dict(sys.modules, {"numpy": MagicMock()}), patch.object(cohere.bilingual, "pcm16") as pcm:
+            row = retry()
+            self.assertEqual((row["text"], row["failure"]), ("original", "model_error"))
+            pcm.side_effect = ValueError("truncated span")
+            with self.assertRaisesRegex(ValueError, "truncated span"):
+                retry()
+            pcm.side_effect = FileNotFoundError()
+            with self.assertRaises(FileNotFoundError):
+                retry()
 
     def test_timed_auto_survives_replay_and_partial_scoring(self):
         s = span(split="tune", kind="synthetic", start_ms=900, end_ms=8900,
@@ -90,10 +113,7 @@ class Cohere(unittest.TestCase):
         for s in (span(end_ms=3000), span(language="mixed"), span(language="de"), span(tags=["overlap"])):
             self.assertEqual(retry(s, span(strong=True))["text"], "original")
 
-        def failed(*args):
-            raise RuntimeError()
-
-        for run in (failed, lambda *args: dict(text=""), lambda *args: dict(text="...")):
+        for run in (lambda *args: dict(text=""), lambda *args: dict(text="...")):
             self.assertEqual(retry(span(), span(strong=True), run)["text"], "original")
         prediction = dict(language="en", strong=True)
         self.assertEqual(retry(span(), prediction, lambda s, t, lang: dict(text=lang))["text"], "en")
