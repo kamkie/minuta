@@ -99,7 +99,7 @@ pub(super) fn prior_versions(
 }
 
 // Keep superseded answer citations attached to the question across later moves.
-pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize, withdrawn: bool) {
+pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
     let question = &topic.questions[n];
     if !question.question_id.is_empty()
         && let Some(answer) = &question.answer
@@ -109,16 +109,15 @@ pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize, withdrawn
             .and_then(Value::as_array_mut)
             .and_then(|rows| rows.iter_mut().find(|row| same(row, answer)))
     {
-        let mut marker = json!({"question_id":question.question_id});
-        if withdrawn {
-            marker["withdrawn"] = json!(true);
-        }
-        append(row, &json!({"revisions":[marker]}));
+        append(
+            row,
+            &json!({"revisions":[{"question_id":question.question_id}]}),
+        );
     }
 }
 
 pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
-    remember_answer(topic, n, true);
+    remember_answer(topic, n);
     let q = &topic.questions[n];
     let Some(answer) = &q.answer else { return };
     if !topic
@@ -221,9 +220,8 @@ pub(super) fn same_content(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
     old.state == q.state && old.known == q.known && old.gaps == q.gaps
 }
 
-// Reconciliation also opens a question when a caption is edited or muted.
-// Only an explicit withdrawal since this merge can retire an independent answer.
-pub(super) fn withdrawn(topic: &Topic, entry: &Value, id: &str) -> bool {
+// Earlier journals marked explicit withdrawals on the answer citation.
+pub(super) fn legacy_withdrawal(topic: &Topic, entry: &Value, id: &str) -> bool {
     let marked = |row: &Value| {
         row["revisions"].as_array().is_some_and(|versions| {
             versions

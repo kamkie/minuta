@@ -570,3 +570,120 @@ fn reanchoring_a_folded_fact_changes_only_the_shared_quote() {
         }
     }
 }
+
+fn reload_and_export(live: &mut Live) -> String {
+    use crate::store;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20261214120000999".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::recover_transcript(dir, &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    live.topics = store::topics(dir).unwrap();
+    store::export(dir).unwrap();
+    std::fs::read_to_string(dir.join("Minuta.md")).unwrap()
+}
+
+fn check_withdrawal(scenario: &str, explicit: bool) {
+    let mut live = aligned(&["When?", "In 941", "In 942"]);
+    let [a, b] = topics(&mut live);
+    let left = ask(&mut live, &a, "When?", "year", 1);
+    let right = ask(&mut live, &b, "When?", "year", 1);
+    apply(&mut live, answer(&left, 2, "In 941"));
+    apply(&mut live, answer(&right, 3, "In 942"));
+    let withdraw = json!({"op":"update_question","question_id":right,"state":"open"});
+    if scenario == "repeat" {
+        apply(&mut live, withdraw.clone());
+        apply(&mut live, answer(&right, 3, "In 942"));
+    }
+    merge_topics(&mut live, &a, &b);
+    if explicit {
+        apply(&mut live, withdraw);
+    }
+    if scenario == "mute" {
+        live.transcript = live
+            .transcript
+            .replace("Ada · In 942", "Ja (muted) · In 942");
+    } else if scenario == "edit" || !explicit {
+        live.rows[2] = TranscriptTurn::new(3, "Unknown");
+        live.transcript = live.transcript.replace("In 942", "Unknown");
+    }
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let notes = reload_and_export(&mut live);
+    assert_eq!(live.topic(&a).questions[0].pending(), explicit);
+    assert!(live.topic(&b).questions[0].pending());
+    assert_eq!(notes.contains("  - In 941"), !explicit, "{notes}");
+}
+
+#[test]
+fn withdrawal_survives_losing_the_answer_caption() {
+    for mode in ["edit", "mute"] {
+        check_withdrawal(mode, false);
+        check_withdrawal(mode, true);
+    }
+}
+
+#[test]
+fn withdrawal_survives_reusing_a_previously_withdrawn_quote() {
+    check_withdrawal("repeat", false);
+    check_withdrawal("repeat", true);
+}
+
+#[test]
+fn withdrawn_then_reconfirmed_answer_reaches_both_aliases() {
+    for i in [0usize, 1] {
+        for reask in [false, true] {
+            let mut live = aligned(&["When?", "941", "942", "When exactly?", "Again 942"]);
+            let [a, b] = topics(&mut live);
+            let ids = [&a, &b].map(|t| ask(&mut live, t, "When?", "year", 1));
+            apply(&mut live, answer(&ids[0], 2, "941"));
+            apply(&mut live, answer(&ids[1], 3, "942"));
+            merge_topics(&mut live, &a, &b);
+            if reask {
+                ask(&mut live, &b, "When exactly?", "year", 4);
+            } else {
+                apply(
+                    &mut live,
+                    json!({"op":"update_question","question_id":ids[i],"state":"open"}),
+                );
+            }
+            apply(&mut live, answer(&ids[1 - i], 5, "942"));
+            reload_and_export(&mut live);
+            merge::undo(&mut live.topics).unwrap();
+            let notes = reload_and_export(&mut live);
+            for topic in [&a, &b] {
+                let card = live.topic(topic);
+                assert_eq!(card.questions[0].known, "942");
+                assert_eq!(card.questions[0].answer.as_ref().unwrap()["turn_id"], 5);
+                assert_eq!(card.fields["evidence"]["turn_id"], 5);
+            }
+            assert!(!notes.contains("  - 941"), "{notes}");
+        }
+    }
+}
+
+#[test]
+fn reasking_a_question_with_an_adopted_answer_withdraws_it_on_undo() {
+    let mut live = aligned(&["When?", "941", "When exactly?"]);
+    let [a, b] = topics(&mut live);
+    let left = ask(&mut live, &a, "When?", "year", 1);
+    ask(&mut live, &b, "When?", "year", 1);
+    apply(&mut live, answer(&left, 2, "941"));
+    merge_topics(&mut live, &a, &b);
+    assert_eq!(live.topic(&b).questions[0].known, "941");
+    ask(&mut live, &b, "When exactly?", "year", 3);
+    merge::undo(&mut live.topics).unwrap();
+    assert!(!reload_and_export(&mut live).contains("  - 941"));
+    assert!(live.topic(&a).questions[0].answer.is_none());
+}

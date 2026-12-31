@@ -119,9 +119,21 @@ pub struct SpokenQuestion {
     pub gaps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<serde_json::Value>,
+    // The merge snapshot saves this counter with the question ID. Editing
+    // or muting evidence can remove a quote without withdrawing the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal_rev: Option<u64>,
 }
 
 impl SpokenQuestion {
+    pub fn withdraw(&mut self) {
+        self.withdrawal_rev = Some(self.withdrawal_rev.unwrap_or_default().saturating_add(1));
+        self.state = AnswerState::Open;
+        self.answer = None;
+        self.known.clear();
+        self.gaps.clear();
+    }
+
     pub fn pending(&self) -> bool {
         matches!(
             self.state,

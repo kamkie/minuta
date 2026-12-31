@@ -234,7 +234,15 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
             let answer = q.answer.as_ref().map(cited);
             (
                 question_item(&q.question_id),
-                fingerprint(&(&q.text, q.state, &q.known, &q.gaps, sources, answer)),
+                fingerprint(&(
+                    &q.text,
+                    q.state,
+                    &q.known,
+                    &q.gaps,
+                    sources,
+                    answer,
+                    q.withdrawal_rev,
+                )),
             )
         });
         [(topic_item(&id), meta), (summary_item(&id), summary)]
@@ -846,8 +854,10 @@ pub(super) fn apply(
                 }
                 merge::history::withdraw_answer(item, n);
                 let q = &mut item.questions[n];
+                if q.answer.is_some() {
+                    q.withdraw();
+                }
                 q.state = state;
-                q.answer = None;
                 q.known = known.unwrap_or_default();
                 q.gaps = missing.unwrap_or_default();
                 conversation::sync_questions(item);

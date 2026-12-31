@@ -437,8 +437,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         };
         // A new citation for the same answer only confirms the destination's
         // account. A changed answer applies through either alias.
-        let changed = !history::same_content(&before, current)
-            && (current.answer.is_some() || history::withdrawn(dest, &entry, &current.question_id));
+        let withdrawn = current.withdrawal_rev != before.withdrawal_rev
+            || current.withdrawal_rev.is_none()
+                && history::legacy_withdrawal(dest, &entry, &current.question_id);
+        let changed =
+            withdrawn || !history::same_content(&before, current) && current.answer.is_some();
         let mut original = source.questions[i].clone();
         let mut reasked = before.text != current.text;
         if reasked {
@@ -460,6 +463,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         }
         questions.insert(current.question_id.clone(), original.question_id.clone());
         if changed {
+            if withdrawn {
+                // This copy may itself be the destination of an older merge.
+                original.withdraw();
+            }
             original.state = current.state;
             original.known.clone_from(&current.known);
             original.answer.clone_from(&current.answer);
