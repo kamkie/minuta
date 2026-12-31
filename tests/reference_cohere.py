@@ -44,12 +44,20 @@ def decode(speech, clip, target, language=None):
         audio = np.pad(audio, (0, 16000 - len(audio)))
     timed = clip is not target or len(audio) == 8 * 16000
     result = speech.run(audio, timestamps="word" if timed else "none", language=language)
-    if clip is target:
-        return result.text
-    return owned_text(result, clip, target)
+    if clip is not target:
+        return owned_caption(result, clip, target)
+    caption = dict(text=result.text)
+    if timed and result.words:
+        offset = target["start_ms"]
+        caption["words"] = [[w.text, offset + w.t0_ms, offset + w.t1_ms] for w in result.words]
+        try:
+            bilingual.check_text(target, caption)
+        except ValueError:
+            caption["raw_words"] = caption.pop("words")
+    return caption
 
 
-def owned_text(result, clip, target):
+def owned_caption(result, clip, target):
     # Unreliable ownership at the splice cannot replace AUTO.
     if not result.words or bilingual.tokens(result.text) != bilingual.tokens(
             " ".join(w.text for w in result.words)):
@@ -64,8 +72,8 @@ def owned_text(result, clip, target):
         if a < target["end_ms"] and b > target["start_ms"]:
             if a < target["start_ms"] or b > target["end_ms"]:
                 raise ValueError("word crosses splice")
-            selected.append(word.text.strip())
-    return " ".join(selected)
+            selected.append([word.text.strip(), a, b])
+    return dict(text=" ".join(w[0] for w in selected), words=selected)
 
 
 def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
@@ -88,12 +96,12 @@ def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
             return dict(row, status="abstained")
         row["requested_language"] = lang
     try:
-        text = measure(row, lambda: run(clip, s, lang))
+        caption = measure(row, lambda: run(clip, s, lang))
     except (RuntimeError, ValueError, OSError) as exc:
         return dict(row, status="failed", failure=type(exc).__name__)
-    if not text.strip():
+    if not caption["text"].strip():
         return dict(row, status="empty")
-    return dict(row, text=text, status="retried")
+    return dict(row, **caption, status="retried")
 
 
 def compare(s, base, candidate):
@@ -150,13 +158,19 @@ def replay(spans, decisions, supported, run, wrong_language_control=False, offli
                    for s in spans}
     for i, s in enumerate(spans):
         baseline = dict(id=s["id"], status="auto")
-        text = measure(baseline, lambda: run(s, s, None))
-        baseline["text"] = text
+        caption = measure(baseline, lambda: run(s, s, None))
+        baseline.update(caption)
+        text = caption["text"]
         for mode, rows in variants.items():
             evidence = swapped if mode == "wrong_language" else decisions
             row = baseline if mode == "auto" else retry(
                 spans, i, text, mode, evidence, supported, run, None if offline_labels else baseline["wall_ms"])
             row.update(compare(s, text, row["text"]), changed=row["text"] != text)
+            if not row["changed"] and "words" in baseline:
+                row["words"] = baseline["words"]
+                row["timing_source"] = "auto"
+            elif "words" in row:
+                row["timing_source"] = mode
             rows.append(row)
         print(f"{i+1}/{len(spans)} {s['id']}", flush=True)
     return variants

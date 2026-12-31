@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reference_cohere as cohere
@@ -32,10 +33,42 @@ class Cohere(unittest.TestCase):
         result = SimpleNamespace(text="Tak tak", words=[
             SimpleNamespace(text="Tak", t0_ms=0, t1_ms=400),
             SimpleNamespace(text="tak", t0_ms=800, t1_ms=1300)])
-        self.assertEqual(cohere.owned_text(result, span(end_ms=1500), span()), "Tak")
+        self.assertEqual(cohere.owned_caption(result, span(end_ms=1500), span()),
+                         dict(text="Tak", words=[["Tak", 0, 400]]))
         result.words[1].t0_ms = 780
         with self.assertRaises(ValueError):
-            cohere.owned_text(result, span(end_ms=1500), span())
+            cohere.owned_caption(result, span(end_ms=1500), span())
+
+    def test_timed_auto_survives_replay_and_partial_scoring(self):
+        s = span(split="tune", kind="synthetic", start_ms=900, end_ms=8900,
+                 switch_from="en", words=[["Tak", 1000, 1400], ["tak", 4100, 4300]])
+        speech, np = MagicMock(), MagicMock()
+        audio = np.frombuffer.return_value.astype.return_value.__truediv__.return_value
+        audio.__len__.return_value = 8 * 16000
+        result = SimpleNamespace(text=s["text"], words=[
+            SimpleNamespace(text=w, t0_ms=a-900, t1_ms=b-900) for w, a, b in s["words"]])
+        speech.run.return_value = result
+        with patch.dict(sys.modules, {"numpy": np}), patch.object(cohere.bilingual, "pcm16"):
+            variants = cohere.replay([s], {}, [], lambda *args: cohere.decode(speech, *args))
+            speech.run.assert_called_once_with(audio, timestamps="word", language=None)
+            result.words[0].t0_ms = -1
+            invalid = cohere.decode(speech, s, s)
+            self.assertNotIn("words", invalid)
+            self.assertIn("raw_words", invalid)
+        for rows in variants.values():
+            self.assertEqual(rows[0]["words"], s["words"])
+            self.assertEqual(rows[0]["timing_source"], "auto")
+        for report in cohere.score_variants([s], variants).values():
+            window = report["common_support"]["tune/synthetic"]["all"]["first_3s"]
+            self.assertEqual((window["scored"], window["words"], window["errors"]), (1, 1, 0))
+
+    def test_changed_text_cannot_inherit_auto_times(self):
+        def decode(clip, target, lang):
+            return dict(text="New") if lang else dict(text="Old", words=[["Old", 0, 400]])
+
+        variants = cohere.replay([span()], {"a": dict(language="pl", strong=True)}, ["pl"], decode)
+        self.assertNotIn("words", variants["explicit"][0])
+        self.assertTrue(variants["explicit"][0]["changed"])
 
     def test_retry_uses_independent_decision_or_keeps_auto(self):
         def retry(s, p, run=self.fail):
@@ -51,10 +84,10 @@ class Cohere(unittest.TestCase):
         def failed(*args):
             raise RuntimeError()
 
-        for run in (failed, lambda *args: ""):
+        for run in (failed, lambda *args: dict(text="")):
             self.assertEqual(retry(span(), span(strong=True), run)["text"], "original")
         prediction = dict(language="en", strong=True)
-        self.assertEqual(retry(span(), prediction, lambda s, t, lang: lang)["text"], "en")
+        self.assertEqual(retry(span(), prediction, lambda s, t, lang: dict(text=lang))["text"], "en")
 
     def test_repeats_and_ties(self):
         for text, expected in [("tak tak", "helped"), ("tak", "unchanged"),
@@ -87,7 +120,7 @@ class Cohere(unittest.TestCase):
         def decode(clip, target, lang):
             if target["id"] == "b":
                 self.assertIsNone(lang)
-            return "Wrong" if lang == "en" else target["text"]
+            return dict(text="Wrong" if lang == "en" else target["text"])
 
         labels = {"a": dict(language="pl", strong=True), "b": dict(language="en", strong=True)}
         variants = cohere.replay(rows, labels, ["pl", "en"], decode, True)
