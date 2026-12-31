@@ -841,6 +841,48 @@ fn config() -> Settings {
 }
 
 #[test]
+fn adaptive_cloud_activity_tracks_computer_packets_and_expires() {
+    let settings = config();
+    assert!(!crate::cohere::local(&settings.model));
+    let mut c = Captions::default();
+    c.connected[1] = true;
+    c.agent_activity = Some(RemoteActivity::default());
+    let packet = |ms, source, sample| Packet {
+        source,
+        ms,
+        pcm: vec![sample; 1200],
+    };
+    c.agent_activity
+        .as_mut()
+        .unwrap()
+        .observe(&packet(0, 0, 500), settings.adaptive);
+    assert!(!c.agent_speaking(50));
+    c.agent_activity
+        .as_mut()
+        .unwrap()
+        .observe(&packet(0, 1, 500), settings.adaptive);
+    assert!(c.agent_speaking(50));
+    c.private = true;
+    assert!(!c.agent_speaking(50));
+    c.private = false;
+    c.health[1].failure = Some(("offline".into(), true));
+    assert!(!c.agent_speaking(50));
+    c.health[1].failure = None;
+    assert!(!c.agent_speaking(800));
+    c.agent_activity
+        .as_mut()
+        .unwrap()
+        .observe(&packet(50, 1, 0), settings.adaptive);
+    assert!(!c.agent_speaking(100));
+    c.agent_activity
+        .as_mut()
+        .unwrap()
+        .observe(&packet(100, 1, 500), settings.adaptive);
+    c.connected[1] = false;
+    assert!(!c.agent_speaking(150));
+}
+
+#[test]
 fn discovered_transcription_models_use_their_session_format() {
     let mut s = config();
     s.model = "gpt-live-transcribe-2026-12-01".into();

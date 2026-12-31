@@ -182,7 +182,88 @@ impl Billing {
     }
 }
 
+/// Precompute packet decisions once before the wall clock starts. The
+/// scheduler sees only packets whose final sample has already arrived.
+#[derive(Default)]
+pub(super) struct Activity {
+    cloud: bool,
+    packets: Vec<(u64, Option<u64>)>,
+}
+
+impl Activity {
+    fn load(dir: &Path, talk: &Source, mode: &str, adaptive: bool) -> Self {
+        let cloud = match mode {
+            "absent" => return Self::default(),
+            "cloud" if !adaptive => return Self::default(),
+            "cloud" => true,
+            "local" => false,
+            _ => panic!("MINUTA_REPLAY_ACTIVITY must be cloud, local or absent"),
+        };
+        let mut activity = Self {
+            cloud,
+            ..Self::default()
+        };
+        for (&offset, file) in &talk.recordings {
+            assert_eq!(Path::new(file).file_name(), Some(file.as_ref()));
+            let samples = crate::recording::replay(&dir.join(file)).skip(1).step_by(2);
+            activity.scan(samples, offset, talk.duration);
+        }
+        assert!(
+            !activity.packets.is_empty(),
+            "No recorded packets for measured activity"
+        );
+        activity
+    }
+
+    fn scan(&mut self, mut samples: impl Iterator<Item = i16>, offset: u64, limit: u64) {
+        let mut remote = live::RemoteActivity::default();
+        let mut local = crate::cohere::ReplayActivity::default();
+        let mut last = None;
+        let mut packet = crate::audio::Packet {
+            source: 1,
+            ms: offset,
+            pcm: vec![0; 1200],
+        };
+        while packet.ms + 50 <= limit {
+            let mut count = 0;
+            for (out, sample) in packet.pcm.iter_mut().zip(&mut samples) {
+                *out = sample;
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
+            packet.pcm[count..].fill(0);
+            let end = packet.ms + 50;
+            let speech = if self.cloud {
+                remote.observe(&packet, true);
+                remote.speaking(end)
+            } else {
+                local.observe(&packet)
+            };
+            if speech {
+                last = Some(end);
+            }
+            self.packets.push((end, last));
+            packet.ms = end;
+        }
+    }
+
+    pub(super) fn apply(&self, now: u64, meter: &mut Value) {
+        let n = self.packets.partition_point(|(end, _)| *end <= now);
+        let current = self.packets[..n].last().filter(|(end, _)| now - end < 750);
+        meter["agent_speaking"] =
+            json!(self.cloud && current.is_some_and(|(end, speech)| Some(*end) == *speech));
+        let local = current.filter(|_| !self.cloud);
+        meter["remote_processed"] = json!(local.map(|p| p.0));
+        meter["remote_speech_end"] = json!(local.and_then(|p| p.1));
+    }
+}
+
 pub(super) struct Trace {
+    pub(super) activity: Activity,
+    injections: usize,
+    refused: usize,
     billing: Billing,
     output: PathBuf,
     file: File,
@@ -227,10 +308,18 @@ impl Trace {
             quality::replay_clip_ids(dir).into_iter().collect()
         };
         let meeting = dir.strip_prefix(output).unwrap();
+        let adaptive = *audio == AgentAudio::Single
+            && std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref() == Ok("1");
+        let mode = std::env::var("MINUTA_REPLAY_ACTIVITY").unwrap_or_else(|_| "absent".into());
+        let activity = Activity::load(dir, talk, &mode, adaptive);
         let config = json!({"event":"config","meeting":meeting,"duration_ms":talk.duration,
             "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len(),
-            "adaptive":*audio==AgentAudio::Single && std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref()==Ok("1")});
+            "adaptive":adaptive,"activity":mode,"activity_packets":activity.packets.len(),
+            "speech_packets":activity.packets.iter().filter(|(end,last)|Some(*end)==*last).count()});
         let mut trace = Self {
+            activity,
+            injections: 0,
+            refused: 0,
             billing: Default::default(),
             file: File::create_new(output.join("events.jsonl")).unwrap(),
             output: output.to_owned(),
@@ -293,10 +382,12 @@ impl Trace {
                 }
             }
             Some("inject") if event["ack"] == true => {
+                self.injections += 1;
                 for id in ids(&event["audio"]) {
                     *self.sent.entry(id).or_default() += 1;
                 }
             }
+            Some("inject") => self.refused += 1,
             Some("accepted") => {
                 self.recovered.extend(ids(&event["recovered"]));
                 for id in ids(&event["audio"]) {
@@ -393,6 +484,8 @@ impl Trace {
         result["recovered_clips"] = json!(self.recovered);
         result["recovered_count"] = json!(self.recovered.len());
         result["note_receipts"] = json!(self.note_receipts);
+        result["injections_accepted"] = json!(self.injections);
+        result["injections_refused"] = json!(self.refused);
         result["missing_clips"] = json!(
             self.eligible
                 .iter()
@@ -425,6 +518,52 @@ impl Trace {
             live.abs_diff(duration) <= 1000,
             "recording clock was off by over a second"
         );
+    }
+}
+
+#[test]
+fn adaptive_activity_replays_remote_packets_only_at_their_arrival() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wav =
+        hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
+    for level in [0i16, 500, 0] {
+        for _ in 0..1200 {
+            wav.write_sample(600i16).unwrap();
+            wav.write_sample(level).unwrap();
+        }
+    }
+    wav.finalize().unwrap();
+    let talk = Source {
+        recordings: BTreeMap::from([(0, "audio.wav".into())]),
+        duration: 150,
+        text: vec![],
+        rows: vec![],
+        ends: vec![],
+    };
+    for (mode, adaptive) in [
+        ("local", true),
+        ("cloud", false),
+        ("cloud", true),
+        ("absent", true),
+    ] {
+        let activity = Activity::load(dir.path(), &talk, mode, adaptive);
+        let mut meter = json!({});
+        for now in [49, 50, 99, 100, 149, 150, 900] {
+            activity.apply(now, &mut meter);
+            let voiced = (100..150).contains(&now);
+            assert_eq!(
+                meter["agent_speaking"],
+                mode == "cloud" && adaptive && voiced
+            );
+            assert_eq!(
+                meter["remote_processed"].is_number(),
+                mode == "local" && (50..900).contains(&now)
+            );
+            assert_eq!(
+                meter["remote_speech_end"] == 100,
+                mode == "local" && (100..900).contains(&now)
+            );
+        }
     }
 }
 

@@ -713,6 +713,7 @@ impl Health {
 
 #[derive(Default)]
 pub struct Captions {
+    pub(crate) agent_activity: Option<RemoteActivity>,
     pub preload: Option<crate::voices::Preload>,
     pub stable: [usize; 2],
     pub defer_turn: Option<u64>,
@@ -2000,6 +2001,46 @@ pub(crate) struct Detector {
     levels: VecDeque<u16>,
     weak: bool,
 }
+
+/// Packet activity for an adaptive agent using cloud transcription. Keep
+/// only the detector history and timing. Transcription can be backlogged.
+#[derive(Default)]
+pub(crate) struct RemoteActivity {
+    detector: Detector,
+    last: Option<(u64, bool)>,
+}
+
+impl RemoteActivity {
+    pub(crate) fn observe(&mut self, packet: &Packet, adaptive: bool) {
+        if packet.source != 1 {
+            return;
+        }
+        if self.last.is_some_and(|(end, _)| end != packet.ms) {
+            *self = Self::default();
+        }
+        let speech = if adaptive {
+            self.detector
+                .speech(&packet.pcm, self.last.is_some_and(|(_, speech)| speech))
+        } else {
+            rms(&packet.pcm) > 115.
+        };
+        self.last = Some((packet.ms + packet.pcm.len() as u64 / 24, speech));
+    }
+
+    pub(crate) fn speaking(&self, ms: u64) -> bool {
+        self.last
+            .is_some_and(|(end, speech)| speech && ms.saturating_sub(end) < 750)
+    }
+}
+
+impl Captions {
+    pub(crate) fn agent_speaking(&self, ms: u64) -> bool {
+        !self.private
+            && self.connected[1]
+            && self.health[1].failure.is_none()
+            && self.agent_activity.as_ref().is_some_and(|a| a.speaking(ms))
+    }
+}
 impl Detector {
     pub(crate) fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
         let rms = rms(pcm);
@@ -2325,6 +2366,7 @@ pub async fn run(
     let Incoming { packets: rx, clock } = incoming;
     feed.lock().unwrap().mute.tracked = teams.voice && reader.is_some();
     let offline = crate::cohere::local(&settings.borrow().model);
+    let adaptive = settings.borrow().adaptive;
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
     let mut voices = None;
@@ -2485,6 +2527,10 @@ pub async fn run(
                     }
                     if offline {
                         activity.observe(&p);
+                    } else if p.source == 1
+                        && let Some(activity) = &mut feed.lock().unwrap().agent_activity
+                    {
+                        activity.observe(&p, adaptive);
                     }
                     if voices_enabled && p.source == 1 {
                         voices

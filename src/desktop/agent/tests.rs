@@ -3210,7 +3210,7 @@ fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
 fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for case in ["pause", "refused", "stop"] {
+    for case in ["pause", "refused", "stop", "cloud"] {
         let (Recording { f, dir, context }, agent) =
             record_with_options(cx, AgentAudio::Single, true, true);
         capture(&dir);
@@ -3288,8 +3288,12 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
             reveal(v, 2, cx);
             v.session.urgent = false;
             v.session.listening_due = 100_000;
-            v.meter["remote_processed"] = json!(40_000);
-            v.meter["remote_speech_end"] = json!(40_000);
+            if case == "cloud" {
+                v.meter["agent_speaking"] = json!(true);
+            } else {
+                v.meter["remote_processed"] = json!(40_000);
+                v.meter["remote_speech_end"] = json!(40_000);
+            }
             v.automate(Duration::ZERO, w, cx);
             assert!(v.streams.contains_key("memory"));
         });
@@ -3304,10 +3308,14 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
         assert_eq!(agent.covered().len(), 2);
         if case != "stop" {
             act(&f, cx, |v, w, cx| {
-                if case == "pause" {
+                if matches!(case, "pause" | "cloud") {
                     v.automate(Duration::ZERO, w, cx);
                     assert!(v.streams.is_empty());
-                    v.meter["remote_processed"] = json!(40_050);
+                    if case == "cloud" {
+                        v.meter["agent_speaking"] = json!(false);
+                    } else {
+                        v.meter["remote_processed"] = json!(40_050);
+                    }
                 }
                 v.automate(Duration::ZERO, w, cx);
                 assert!(v.streams.contains_key("memory"));

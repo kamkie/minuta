@@ -332,6 +332,14 @@ impl Desktop {
             thread: self.session.codex_thread.clone(),
             previous: previous.clone(),
         };
+        if config.adaptive_limit.is_some()
+            && let Some(session) = self.backend.recording.lock().unwrap().as_ref()
+            && session.meeting.id == id
+            && !session.meeting.private_meeting
+            && !crate::cohere::local(&session.settings.borrow().model)
+        {
+            session.feed.lock().unwrap().agent_activity = Some(Default::default());
+        }
         let summary = store::folder(&self.backend.root, &id)
             .and_then(|dir| store::saved_summary(&dir))
             .unwrap_or_default();
@@ -362,8 +370,9 @@ impl Desktop {
             || s.qa_due.is_some()
             || s.refresh_board
             || !self.streams.is_empty()
-            || self.meter["remote_processed"].as_u64().is_none()
-            || self.meter["remote_processed"] != self.meter["remote_speech_end"]
+            || self.meter["agent_speaking"] != true
+                && (self.meter["remote_processed"].as_u64().is_none()
+                    || self.meter["remote_processed"] != self.meter["remote_speech_end"])
         {
             return false;
         }

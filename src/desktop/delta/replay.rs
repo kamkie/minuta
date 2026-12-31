@@ -45,7 +45,7 @@ struct Source {
     text: Vec<String>,
     rows: Vec<TranscriptTurn>,
     ends: Vec<u64>,
-    remote: Vec<(u64, u64)>,
+    recordings: BTreeMap<u64, String>,
     duration: u64,
 }
 
@@ -76,7 +76,7 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
         text: vec![],
         rows: vec![],
         ends: vec![],
-        remote: vec![],
+        recordings: BTreeMap::new(),
         duration: meeting.duration.min(limit),
     };
     meeting.duration = result.duration;
@@ -104,12 +104,10 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
         turn["line"] = json!(line);
         turn["layer"] = json!(row);
         result.ends.push(turn["end"].as_u64().unwrap());
-        if turn["source"] == 1 {
-            result.remote.push((
-                turn["start"].as_u64().unwrap(),
-                *result.ends.last().unwrap(),
-            ));
-        }
+        result
+            .recordings
+            .entry(turn["offset"].as_u64().unwrap_or_default())
+            .or_insert_with(|| row.audio_file.clone());
         result.text.push(line);
         result.rows.push(row);
     }
@@ -324,15 +322,8 @@ pub(in crate::desktop) fn run(
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
                 v.meter["ms"] = json!(now);
-                if trace.is_some() {
-                    v.meter["remote_processed"] = json!(now);
-                    v.meter["remote_speech_end"] = json!(
-                        talk.remote
-                            .iter()
-                            .filter(|(start, _)| *start <= now)
-                            .map(|(_, end)| (*end).min(now))
-                            .max()
-                    );
+                if let Some(trace) = &trace {
+                    trace.activity.apply(now, &mut v.meter);
                 }
                 if heard > shown {
                     // Keep corrections already applied to earlier captions.

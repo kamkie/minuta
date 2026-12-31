@@ -81,11 +81,18 @@ This example stores a temporary thread's replay evidence under an existing priva
 ```powershell
 $env:MINUTA_AGENT_PERSIST = '0'
 $env:MINUTA_AGENT_WEB_SEARCH = 'disabled'
+$env:MINUTA_REPLAY_ACTIVITY = 'cloud'
 $env:MINUTA_REPLAY_DIR = Join-Path (Resolve-Path _scratch) ([guid]::NewGuid())
 cargo test --locked --release --bin minuta astra_agent_replay -- --ignored --nocapture
 ```
 
-Default Fast cadence batches passive speech for up to eight seconds in A and B. Model service tier is a separate setting. The harness reconstructs remote speech activity from source spans. Captions arrive in archive order one second after speech ends, clamped to Stop. This models recognition timing. It does not rerun recognition or speaker identification. Separate directories allow concurrent runs, though serial runs reduce quota contention.
+Default Fast cadence batches passive speech for up to eight seconds in A and B. Model service tier is a separate setting. Captions arrive in archive order one second after speech ends, clamped to Stop. This models recognition timing. It does not rerun recognition or speaker identification. Separate directories allow concurrent runs, though serial runs reduce quota contention.
+
+Use the same `MINUTA_REPLAY_ACTIVITY` for all three arms. Measured modes use the computer channel of the saved 24 kHz stereo WAV or FLAC and reveal detector decisions at 50 ms packet boundaries. Check `config.activity`, `config.activity_packets`, `config.speech_packets`, `injections_accepted` and `injections_refused` in the summary.
+
+- `cloud` mirrors GPT Live transcription with adaptive detection enabled. Only C observes computer speech locally, independently of transcription. A and B retain their normal cloud timing without an activity signal.
+- `local` supplies the Cohere detector's packet timing to all arms. Recognition latency and decoded sentence carry at eight-second boundaries are not simulated.
+- `absent` (default) supplies no activity data and exercises C's immediate fallback.
 
 In the app, set `MINUTA_AGENT_ADAPTIVE=1` for the process and start a recording with **1-session audio** to try C. It runs without a passive batching timer. Each accepted live reply can ask Minuta to collect ongoing remote narration. While speech continues and the thread is idle, Minuta sends up to two eligible clips via [thread/inject_items](https://developers.openai.com/codex/app-server/#inject-items-into-a-thread). The clips enter thread history. The next update reviews them together with their captions. A speech boundary, local contribution, question, explicit request, ready batch or Stop can trigger that update. Missing activity data or refused injection falls back to regular turns. During generation new arrivals accumulate locally. Urgent requests can steer the running turn. Injecting into a busy turn can produce an extra reply. The experiment keeps the same Astra model and applies the configured compaction threshold within the thread. Ordinary live replies put hints first and omit private-command and summary fields. Questions, commands and the final note keep their full schema.
 

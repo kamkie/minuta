@@ -579,6 +579,29 @@ impl Phrase {
     }
 }
 
+/// Follow the same phrase boundaries while replaying packet activity without
+/// loading the recognizer. An eight-second boundary has no decoded sentence
+/// cut to carry over in a replay.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReplayActivity {
+    detector: live::Detector,
+    phrase: Phrase,
+}
+
+#[cfg(test)]
+impl ReplayActivity {
+    pub(crate) fn observe(&mut self, packet: &Packet) -> bool {
+        let speech = self
+            .detector
+            .speech(&packet.pcm, self.phrase.start.is_some());
+        if self.phrase.push(packet, speech, true) {
+            self.phrase = Phrase::default();
+        }
+        speech
+    }
+}
+
 pub async fn stream(
     source: usize,
     rx: &mut mpsc::Receiver<Packet>,
