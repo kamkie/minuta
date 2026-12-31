@@ -75,12 +75,24 @@ fn proof(row: &Value) -> Value {
     copy
 }
 
+/// Earlier readings that predate consolidation belong only to the topic
+/// that recorded them. Save only those attached to a folded entry.
+pub(super) fn prior_versions(rows: &[Value], folded: &[String]) -> Vec<Value> {
+    rows.iter().filter_map(|row| {
+        let revisions = row["revisions"].as_array()?.iter()
+            .filter(|v|folded.iter().any(|id|v["entry_id"] == *id))
+            .collect::<Vec<_>>();
+        (!revisions.is_empty()).then(||json!({"turn_id":row["turn_id"],"index":row["index"],"quote":row["quote"],"revisions":revisions}))
+    }).collect()
+}
+
 /// A split or Undo already moved the current entries. Take their earlier
 /// readings by ID, even when those were backed by a different quotation.
 /// Legacy strings have no reliable owner and stay with the original topic.
 fn take(
     source: &mut Topic,
     ids: &BTreeMap<String, String>,
+    prior: &Value,
     current: impl Fn(&Value) -> bool,
     keep: impl Fn(&Value) -> bool,
 ) -> Vec<Value> {
@@ -97,15 +109,27 @@ fn take(
     }
     rows.retain_mut(|row| {
         let mut versions = Vec::new();
+        let before = prior
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| same(r, row))
+            .and_then(|r| r["revisions"].as_array());
         if let Some(list) = row.get_mut("revisions").and_then(Value::as_array_mut) {
             list.retain(|version| {
+                if before.is_some_and(|list| list.contains(version)) {
+                    return true;
+                }
                 let Some(id) = version["entry_id"].as_str().and_then(|id| ids.get(id)) else {
                     return true;
                 };
                 let mut copy = version.clone();
                 copy["entry_id"] = json!(id);
                 versions.push(copy);
-                false
+                source
+                    .related
+                    .iter()
+                    .any(|h| version["entry_id"] == h.entry_id)
             });
             if list.is_empty() {
                 row.as_object_mut().unwrap().remove("revisions");
@@ -156,7 +180,13 @@ pub(in crate::desktop) fn split(source: &mut Topic, target: &mut Topic) {
         .filter(|h| !h.entry_id.is_empty())
         .map(|h| (h.entry_id.clone(), h.entry_id.clone()))
         .collect();
-    let rows = take(source, &ids, |row| cited(target, row), |_| false);
+    let rows = take(
+        source,
+        &ids,
+        &Value::Null,
+        |row| cited(target, row),
+        |_| false,
+    );
     anchor(target, &rows);
     target.fields.insert("timeline".into(), Value::Array(rows));
 }
@@ -171,6 +201,7 @@ pub(super) fn discard(source: &mut Topic, gone: &[Highlight]) {
     take(
         source,
         &ids,
+        &Value::Null,
         |row| {
             gone.iter()
                 .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
@@ -213,7 +244,7 @@ pub(super) fn restore(
                 && returned.values().any(|id| *id == h.entry_id)
         })
     };
-    let moved = take(dest, returned, current, |row| {
+    let moved = take(dest, returned, &entry["prior"], current, |row| {
         entry["shared"]
             .as_array()
             .is_some_and(|list| list.iter().any(|v| same(v, row)))

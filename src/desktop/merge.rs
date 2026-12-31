@@ -139,6 +139,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let mut adopted = Vec::new();
     let mut evidence = Vec::new();
     let mut shared = Vec::new();
+    let mut folded = Vec::new();
     let mut renamed = BTreeMap::new();
     let mut counter = dest
         .fields
@@ -150,6 +151,12 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text
         }) {
             renamed.insert(h.entry_id.clone(), other.entry_id.clone());
+            if !other.entry_id.is_empty() {
+                // This copy belongs to the destination too. Undo must leave
+                // it there and return any later corrections to both topics.
+                facts.push(json!([i, other.entry_id, true]));
+                folded.push(other.entry_id.clone());
+            }
             continue;
         }
         let mut copy = h.clone();
@@ -194,6 +201,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         .or_insert(json!([]))
         .as_array_mut()
         .ok_or_else(unavailable)?;
+    let prior = history::prior_versions(timeline, &folded);
     for item in source
         .fields
         .get("timeline")
@@ -307,7 +315,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         board.memory["merges"] = json!([]);
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
-        "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,"shared":shared,
+        "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,"shared":shared,"prior":prior,
         "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
     board.memory["merge_offer"] = Value::Null;
@@ -340,14 +348,19 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
             gone.extend(key[0].as_u64().map(|n| n as usize));
         } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
-            let mut fact = dest.related.remove(i);
-            if let Some(map) = dest
-                .fields
-                .get_mut("task_origins")
-                .and_then(Value::as_object_mut)
-            {
-                map.remove(&fact.entry_id);
-            }
+            let mut fact = if key[2] == true {
+                dest.related[i].clone()
+            } else {
+                let fact = dest.related.remove(i);
+                if let Some(map) = dest
+                    .fields
+                    .get_mut("task_origins")
+                    .and_then(Value::as_object_mut)
+                {
+                    map.remove(&fact.entry_id);
+                }
+                fact
+            };
             if let Some(original) = key[0]
                 .as_u64()
                 .and_then(|n| source.related.get_mut(n as usize))

@@ -1206,6 +1206,37 @@ fn topic_history_merge_undo_restores_the_corrected_fact_and_its_sources(
 }
 
 #[test]
+fn topic_history_undo_copies_only_later_revisions_of_folded_facts() {
+    let mut live = aligned(&["Unconfirmed", "Beam 941", "Actually 943", "East gate"]);
+    let made = live.board(json!([{"op":"create_topic","title":"A","summary":"Beam 941"},{"op":"create_topic","title":"B"}]));
+    let [a, b] = [0, 1].map(|i| made["results"][i]["topic_id"].as_str().unwrap());
+    let left = live.fact(a, 2, "941", "Beam 941");
+    let right = live.fact(b, 1, "Unconfirmed", "No date");
+    let replace = |turn, year| {
+        json!({"op":"add_fact","topic_id":b,"kind":"observation",
+        "turn_id":turn,"text":format!("Beam {year}"),"quote":year,"replaces_entry_id":right})
+    };
+    let reply=live.board(json!([replace(2,"941"),{"op":"merge_topics","source_topic_ids":[a],"target_topic_id":b},replace(3,"943")]));
+    assert_eq!(statuses(&reply), ["ok", "ok", "ok"], "{reply}");
+    live.fact(b, 4, "East gate", "Gate faces east");
+    live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+    merge::undo(&mut live.topics).unwrap();
+    for (topic, id) in [(a, &left), (b, &right)] {
+        let item = live.topic(topic);
+        assert_eq!(&item.related[0].entry_id, id);
+        assert_eq!(item.related[0].text, "Beam 943");
+        assert!(!item.fields.contains_key("summary"));
+        let rows = item.fields["timeline"].as_array().unwrap();
+        assert_eq!(rows.len(), if topic == a { 2 } else { 4 });
+        assert_eq!(
+            rows.iter().find(|row| row["turn_id"] == 2).unwrap()["revisions"],
+            json!([{"entry_id":id,"text":"Beam 941"}])
+        );
+        assert!(rows.iter().any(|row| row["turn_id"] == 3));
+    }
+}
+
+#[test]
 fn topic_history_restatement_moves_the_first_quote_without_an_earlier_reading() {
     let mut live = aligned(&[
         "Beam 941",
