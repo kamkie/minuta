@@ -76,6 +76,27 @@ pub(super) fn totals(cost: &Value) -> (String, Option<String>) {
     (total, cache_hit(tasks(cost).iter()))
 }
 
+pub(super) fn partial_transcript(cost: &Value, audio: &crate::costs::AudioCharges) -> bool {
+    if audio.transcription.is_none() || cost["partial_audio"] == true {
+        return true;
+    }
+    // Report::resume counts unpriced segments alongside paid model calls.
+    let missing = count(&cost["missing"]);
+    missing > 0
+        && tasks(cost).iter().fold(missing, |left, task| {
+            left.saturating_sub(count(&task["missing"]))
+        }) > 0
+}
+
+fn missing_charges(report: &Value) -> u64 {
+    // Resume counts an unknown first rate only if its total is still null.
+    // A repair can give it a numeric total and set partial_audio. The other
+    // source of that flag is an unpriced paid Astra call, already counted.
+    let original = report["audio_usd"].is_null()
+        || report["partial_audio"] == true && count(&report["astra"]["missing"]) == 0;
+    count(&report["missing"]) + u64::from(original)
+}
+
 struct Spent {
     audio: f64,
     thinking: f64,
@@ -89,25 +110,18 @@ struct Spent {
 impl Spent {
     fn new(cost: &Value) -> Self {
         let audio = crate::costs::AudioCharges::from_costs(cost);
+        let partial_transcript = partial_transcript(cost, &audio);
+        let mut missing = missing_charges(cost);
         // llm_usd already includes all paid tasks. Only plan estimates are separate.
         let mut thinking = cost["llm_usd"].as_f64().unwrap_or_default();
         let mut partial_thinking = false;
-        // Report::resume counts unpriced audio segments alongside missing paid calls.
-        // A later repair can give such a segment a nonzero price.
-        let mut unpriced = count(&cost["missing"]);
-        let mut missing_audio = unpriced;
         for task in tasks(cost) {
             let plan = crate::costs::PlanEstimate::from_task(task);
             thinking += plan.usd;
-            // The report already counts missing paid calls, but not plan estimates.
-            unpriced += plan.missing;
-            let missing = count(&task["missing"]);
-            missing_audio = missing_audio.saturating_sub(missing);
-            partial_thinking |= plan.missing > 0 || missing > 0;
+            missing += plan.missing;
+            partial_thinking |= plan.missing > 0 || count(&task["missing"]) > 0;
         }
         let plan = crate::costs::PlanEstimate::from_task(&cost["astra_plan"]);
-        let partial_transcript =
-            audio.transcription.is_none() || cost["partial_audio"] == true || missing_audio > 0;
         Self {
             audio: audio.total + plan.usd,
             thinking,
@@ -115,7 +129,7 @@ impl Spent {
             partial_thinking,
             charges: audio,
             partial_transcript,
-            unpriced: unpriced + plan.missing,
+            unpriced: missing + plan.missing,
         }
     }
 }
@@ -282,8 +296,8 @@ fn aggregate(rows: &[&Value]) -> (Value, u64, usize) {
         repair_ms += c["repair_ms"].as_u64().unwrap_or_default();
         repair_usd += charges.repair;
         usage += c["llm_usd"].as_f64().unwrap_or_default();
-        missing += c["missing"].as_u64().unwrap_or_default() + u64::from(c["audio_usd"].is_null());
-        partial |= c["partial_audio"] == true || c["audio_usd"].is_null();
+        missing += missing_charges(c);
+        partial |= partial_transcript(c, &charges);
         tasks.extend(c["tasks"].as_array().into_iter().flatten());
     }
     (
@@ -745,9 +759,23 @@ mod tests {
                     w.find("transcription-charge").label(),
                     Some(expected.as_str())
                 );
-                let notice = format!("Items without a price · {missing}");
-                assert_eq!(w.find("unpriced-items").label(), Some(notice.as_str()));
+                if missing == 0 {
+                    assert!(w.try_find("unpriced-items").is_none());
+                } else {
+                    let notice = format!("Items without a price · {missing}");
+                    assert_eq!(w.find("unpriced-items").label(), Some(notice.as_str()));
+                }
             };
+            let mut unknown = Report::new("unknown");
+            unknown.audio([60_000, 0]);
+            check(&unknown, "—", "rate unavailable", 1);
+            unknown.repair(60_000);
+            check(&unknown, "≥ 0.0045 USD", "rate unavailable", 1);
+            unknown.resume("gpt-transcribe");
+            unknown.audio([60_000, 0]);
+            check(&unknown, "≥ 0.0090 USD", "≥ 0.00450 USD", 1);
+            unknown.resume("unknown");
+            check(&unknown, "≥ 0.0090 USD", "≥ 0.00450 USD", 2);
             for (model, audio, transcript) in [
                 ("gpt-transcribe", "≥ 0.0045 USD", "≥ 0.00450 USD"),
                 ("whisper", "—", "unpriced"),
@@ -765,7 +793,15 @@ mod tests {
                 reasoning: 0,
                 usd: None,
             };
+            let dir = tempfile::tempdir().unwrap();
+            let mut legacy = Report::load_for_update(dir.path()).unwrap();
+            legacy.record("followup", "model", unpriced.clone(), true);
+            check(&legacy, "—", "rate unavailable", 2);
+            let mut paid = Report::new("whisper");
+            paid.astra(unpriced.clone(), false);
+            check(&paid, "—", "rate unavailable", 1);
             let mut report = Report::new("whisper");
+            check(&report, "0.0000 USD", "0.00000 USD", 0);
             report.record("memory", "model", unpriced.clone(), true);
             check(&report, "0.0000 USD", "0.00000 USD", 1);
             report.record("memory", "model", unpriced.clone(), false);
@@ -1292,6 +1328,46 @@ mod tests {
             assert_eq!(rows[1], (repair, "0.00120 USD".into()));
             assert!(super::audio_lines(&data).is_empty());
         }
+    }
+
+    #[test]
+    fn history_and_period_share_transcript_and_live_rate_completeness() {
+        use super::super::meeting::values;
+        use crate::{costs::Report, pricing::Charge};
+
+        let mut resumed = Report::new("unknown");
+        resumed.resume("gpt-transcribe");
+        resumed.audio([60_000, 0]);
+        let first = json!({"duration":60_000,"costs":resumed});
+        let rows = values(&first["costs"], 60_000);
+        assert!(rows.contains(&("Transcript segment", "0.0045 USD".into())));
+        assert!(rows.contains(&("Partial live rate", "0.270 USD/h".into())));
+
+        let mut priced = Report::new("gpt-transcribe");
+        priced.audio([60_000, 0]);
+        let unknown = Charge {
+            input: 10,
+            cached: 0,
+            output: 2,
+            reasoning: 0,
+            usd: None,
+        };
+        priced.record("followup", "model", unknown.clone(), false);
+        priced.record("memory", "model", unknown, true);
+        let second = json!({"duration":60_000,"costs":priced});
+        let rows = values(&second["costs"], 60_000);
+        assert!(rows.contains(&("Transcript", "0.0045 USD".into())));
+        assert!(rows.contains(&("Live rate", "0.270 USD/h".into())));
+        assert!(rows.contains(&("Partial estimated live rate", "0.270 USD/h".into())));
+        assert!(rows.contains(&("Partial total", "0.0045 USD".into())));
+
+        let (period, ms, _) = super::aggregate(&[&first, &second]);
+        assert_eq!(period["missing"], 2);
+        assert_eq!(period["partial_audio"], true);
+        let rows = values(&period, ms);
+        assert!(rows.contains(&("Transcript segment", "0.0090 USD".into())));
+        assert!(rows.contains(&("Partial live rate", "0.270 USD/h".into())));
+        assert!(rows.contains(&("Partial total", "0.0090 USD".into())));
     }
 
     #[test]

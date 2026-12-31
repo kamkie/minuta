@@ -203,11 +203,10 @@ fn amount(value: f64) -> String {
 }
 pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
     let audio = crate::costs::AudioCharges::from_costs(cost);
+    let partial_transcript = super::billing::partial_transcript(cost, &audio);
     let speech = audio.transcription;
     let llm = cost["llm_usd"].as_f64().unwrap_or_default();
-    let partial = speech.is_none()
-        || cost["partial_audio"] == true
-        || cost["missing"].as_u64().unwrap_or_default() > 0;
+    let partial = partial_transcript || cost["missing"].as_u64().unwrap_or_default() > 0;
     let total = audio.total + llm;
     let costs = crate::costs::ModelCosts::from_tasks(
         llm,
@@ -223,18 +222,19 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         }),
     );
     let live = speech.unwrap_or_default() + costs.live.usd;
-    let partial_live = speech.is_none()
-        || cost["partial_audio"] == true
-        || costs.live.missing > 0
-        || costs.other.present;
+    let partial_live = partial_transcript || costs.live.missing > 0 || costs.other.present;
     let mut rows = Vec::new();
     rows.push((
-        t(if cost["partial_audio"] == true {
+        t(if partial_transcript {
             "Transcript segment"
         } else {
             "Transcript"
         }),
-        speech.map_or_else(|| t("rate unavailable").into(), amount),
+        match speech {
+            Some(0.) if partial_transcript => t("unpriced").into(),
+            Some(usd) => amount(usd),
+            None => t("rate unavailable").into(),
+        },
     ));
     if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
         rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
