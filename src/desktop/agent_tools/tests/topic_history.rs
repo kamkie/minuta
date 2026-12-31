@@ -383,3 +383,29 @@ fn folded_answers_only_share_explicit_withdrawals() {
         }
     }
 }
+
+#[test]
+fn rephrased_folded_questions_keep_matching_board_entries() {
+    for answered in [false, true] {
+        let mut live = aligned(&["When?", "When exactly?", "943"]);
+        let [a, b] = topics(&mut live);
+        let ids = [&a, &b].map(|topic| ask(&mut live, topic, "When?", "year", 1));
+        merge_topics(&mut live, &a, &b);
+        ask(&mut live, &b, "When exactly?", "year", 2);
+        if answered {
+            apply(&mut live, answer(&ids[0], 3, "943"));
+        }
+        merge::undo(&mut live.topics).unwrap();
+        for (topic, id) in [a, b].iter().zip(ids) {
+            let item = live.topic(topic);
+            let q = &item.questions[0];
+            assert_eq!(q.question_id, id);
+            assert_eq!(q.pending(), !answered);
+            assert_eq!(item.related.len(), 1);
+            assert_eq!(q.text, item.related[0].text);
+            assert_eq!(q.text, "When exactly?");
+            assert_eq!(q.sources.len(), 2);
+            assert_eq!(q.sources[1]["turn_id"], item.related[0].turn_id);
+        }
+    }
+}

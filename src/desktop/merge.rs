@@ -437,17 +437,34 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         };
         // A new citation for the same answer only confirms the destination's
         // account. A changed answer applies through either alias.
-        if history::same_content(&before, current)
-            || current.answer.is_none() && !history::withdrawn(dest, &entry, &current.question_id)
-        {
+        let changed = !history::same_content(&before, current)
+            && (current.answer.is_some() || history::withdrawn(dest, &entry, &current.question_id));
+        let mut original = source.questions[i].clone();
+        let mut reasked = before.text != current.text;
+        if reasked {
+            original.text.clone_from(&current.text);
+        }
+        for proof in &current.sources {
+            if !before
+                .sources
+                .iter()
+                .chain(&original.sources)
+                .any(|s| history::same(s, proof))
+            {
+                original.sources.push(proof.clone());
+                reasked = true;
+            }
+        }
+        if !changed && !reasked {
             continue;
         }
-        let mut original = source.questions[i].clone();
         questions.insert(current.question_id.clone(), original.question_id.clone());
-        original.state = current.state;
-        original.known.clone_from(&current.known);
-        original.answer.clone_from(&current.answer);
-        original.gaps.clone_from(&current.gaps);
+        if changed {
+            original.state = current.state;
+            original.known.clone_from(&current.known);
+            original.answer.clone_from(&current.answer);
+            original.gaps.clone_from(&current.gaps);
+        }
         history::return_question(&mut source, i, original);
     }
     // An unnumbered question lent the source's ID gets its own one later.
