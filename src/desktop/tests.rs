@@ -2710,7 +2710,7 @@ fn timeline_citations_show_revisions_without_an_ambiguous_jump(cx: &mut TestAppC
         assert_eq!(w.find_all("quote-0-1").len(), 1);
         assert_eq!(
             w.find("topic-0/revisions-0").label(),
-            Some("Review pending · Review complete")
+            Some("Earlier version · Review pending\nEarlier version · Review complete")
         );
         for id in [3, 4] {
             assert!(

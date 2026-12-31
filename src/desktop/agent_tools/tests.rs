@@ -1936,6 +1936,134 @@ fn boundary(ids: &[u64], words: &[&str]) -> Value {
     json!({"op":"resegment","turn_ids":ids,"rows":rows})
 }
 
+#[gpui_kit::test]
+fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_kit::TestAppContext) {
+    use crate::desktop::{
+        A, Tab,
+        tests::{Fixture, ID},
+    };
+    use crate::store;
+    use gpui_kit::test::TestWindowExt;
+    let mut live = aligned(&[
+        "We found a beam",
+        "at Hill Fort",
+        "dating to 941.",
+        "Correction, 943.",
+        "I withdraw that correction. It was 941.",
+        "The gate faces east.",
+    ]);
+    let made = live.board(json!([{"op":"create_topic","title":"Excavation"}]));
+    let topic = made["results"][0]["topic_id"].as_str().unwrap();
+    let id = live.fact(topic, 1, "a beam", "Site unknown");
+    for (turn, quote, text) in [
+        (2, "Hill Fort", "Hill Fort, date unknown"),
+        (3, "941", "Hill Fort, 941"),
+        (4, "943", "Hill Fort, 943"),
+        (5, "It was 941", "Hill Fort, 941 confirmed"),
+    ] {
+        let reply = live.board(
+            json!([{"op":"add_fact","topic_id":topic,"kind":"observation",
+            "turn_id":turn,"text":text,"quote":quote,"replaces_entry_id":id}]),
+        );
+        assert_eq!(reply["results"][0]["entry_id"], id, "{reply}");
+        assert_eq!(live.topic(topic).related.len(), 1);
+        assert_eq!(live.topic(topic).related[0].turn_id, turn);
+    }
+    live.fact(topic, 6, "gate faces east", "East gate");
+    let base = live.rev("transcript_rev");
+    let join = boundary(&[1, 2, 3], &["We found a beam at Hill Fort dating to 941."]);
+    let withdrawal = boundary(
+        &[4, 5],
+        &["Correction, 943. I withdraw that correction. It was 941."],
+    );
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":base,"ops":[join,withdrawal]}),
+    );
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1240., 1120.);
+    let dir = cx.update(|cx| f.entity().read(cx).backend.root.join(ID));
+    store::recover_transcript(&dir, &live.transcript).unwrap();
+    store::save_turns(&dir, &live.rows).unwrap();
+    store::save_topics(&dir, &live.topics).unwrap();
+    let saved = store::topics(&dir).unwrap();
+    let item = &saved.topics[0];
+    assert_eq!(item.related.len(), 2);
+    assert_eq!(
+        item.fields["timeline"][3]["revisions"],
+        json!(["Hill Fort, 943"])
+    );
+    assert_eq!(item.fields["timeline"][3]["quote"], "943");
+    for recording in [true, false] {
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.sidebar = false;
+                v.recording = recording;
+                if recording {
+                    v.begin_session();
+                    v.prefs.analysis = true;
+                    v.ui.no_hints = true;
+                    v.update_captions(live.transcript.clone(), live.rows.clone(), cx);
+                    v.topics = live.topics.clone();
+                } else {
+                    v.click(A::Open(ID.into()), w, cx);
+                }
+                cx.notify();
+            });
+        });
+        f.until(cx, |v| v.pending == 0);
+        f.run(cx, |entity, w, cx| {
+            if !recording {
+                entity.update(cx, |v, cx| v.click(A::Tab(Tab::Topics), w, cx));
+                w.render_frame(cx);
+            }
+            let activate = |target: &str, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                for _ in 0..100 {
+                    if w.find(target.to_owned()).focused() == Some(true) {
+                        break;
+                    }
+                    w.focus_next(cx);
+                    w.render_frame(cx);
+                }
+                assert_eq!(w.find(target.to_owned()).focused(), Some(true), "{target}");
+                w.press("enter", cx);
+                w.render_frame(cx);
+            };
+            activate("TopicHistory(0)", w, cx);
+            for (key, text) in [
+                ("earlier-1-0", "Earlier version · Site unknown"),
+                (
+                    "earlier-1-1",
+                    "Earlier version · 00:01 · Hill Fort, date unknown",
+                ),
+                ("earlier-1-2", "Earlier version · 00:02 · Hill Fort, 941"),
+                ("earlier-4-0", "Earlier version · Hill Fort, 943"),
+                ("current-4", "Hill Fort, 941 confirmed"),
+                ("current-6", "East gate"),
+            ] {
+                assert_eq!(w.find(format!("topic-0/{key}")).label(), Some(text));
+            }
+            assert!(w.find_all("topic-0/current-1").is_empty());
+            activate(&format!(r#"TopicQuote("{topic}", 1)"#), w, cx);
+            assert_eq!(
+                w.find("topic-0/earlier-1-1").label(),
+                Some("Earlier version · 00:01 · Hill Fort, date unknown\n“Hill Fort”")
+            );
+            assert_eq!(w.find_all("quote-0-1").len(), 1);
+            entity.update(cx, |v, cx| {
+                v.click(A::Later(0), w, cx);
+                assert!(matches!(v.topics.topics[0].status, TopicStatus::Deferred));
+                v.click(A::UndoTopic, w, cx);
+                let restored = &v.topics.topics[0];
+                assert!(matches!(restored.status, TopicStatus::Open));
+                assert_eq!(restored.fields["timeline"], item.fields["timeline"]);
+                assert_eq!(restored.related[0].turn_id, 5);
+            });
+        });
+    }
+}
+
 #[test]
 fn delta_resegment_conserves_unicode_and_physical_evidence() {
     for (before, after) in [
