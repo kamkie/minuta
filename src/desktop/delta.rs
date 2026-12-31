@@ -192,7 +192,14 @@ impl Desktop {
             ms: 0,
         };
         let state = if agent {
-            delta.engine.briefing(&mut meeting)
+            let mut state = delta.engine.briefing(&mut meeting);
+            if self
+                .agent()
+                .is_some_and(crate::quality::Agent::recovery_pending)
+            {
+                state["note"] = delta.engine.note.state(true);
+            }
+            state
         } else {
             delta.engine.header(&mut meeting)
         };
@@ -451,8 +458,12 @@ impl Desktop {
                 LiveInterruption::Skipped => {
                     delta.review_at = None;
                     delta.retry_available = false;
+                    delta.skipped.extend(ids);
                 }
-                LiveInterruption::NoReply => {
+                LiveInterruption::NoReply { pending } => {
+                    if !pending {
+                        delta.skipped.extend(ids);
+                    }
                     // A timed-out board turn keeps the existing deadline.
                     // A timed-out review uses the same budget as a refusal.
                     if !delta.defer_note
@@ -464,7 +475,6 @@ impl Desktop {
                     }
                 }
             }
-            delta.skipped.extend(ids);
             return;
         }
         // A successful review can also return an empty note_ops array.

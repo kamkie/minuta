@@ -800,6 +800,8 @@ impl Desktop {
             return false;
         }
         self.session.stop_retried = true;
+        // The text cursor may already be at the end of a partial audio drain.
+        self.session.refresh_board = true;
         self.last_analysis.clear();
         true
     }

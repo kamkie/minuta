@@ -1177,6 +1177,9 @@ impl Desktop {
         self.session.saved_manual = Some(manual.clone());
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
+        if let Some(agent) = self.agent() {
+            agent.suspend_recovery(true);
+        }
         self.session.stop_failed = false;
         self.session.stop_retried = false;
         self.limit_editor();
@@ -2080,6 +2083,9 @@ impl Desktop {
             A::Pause if self.recording && self.busy.is_none() => {
                 self.end_talk(true, cx);
                 self.paused = !self.paused;
+                if let Some(agent) = self.agent() {
+                    agent.suspend_recovery(self.paused);
+                }
                 self.meter["currentVoice"] = Value::Null;
                 self.session.pause_revision += 1;
                 crate::pause(&self.backend, self.paused);

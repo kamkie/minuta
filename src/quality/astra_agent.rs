@@ -18,7 +18,7 @@ use super::{
     astra_delta::{
         Bill, Bridge, Connection, Delta, Gate, Session, Shared, ToolRequest, ToolSource, fault,
     },
-    listener::{audio_input, prepare_clips, retry_final, transport},
+    listener::{audio_input, prepare_batch, prepare_clips, retry_final, transport},
 };
 use crate::{
     App, diagnostics, notes,
@@ -40,6 +40,7 @@ use tokio::{
 
 // Research may take a while, but captions keep arriving.
 const LIVE_LIMIT: Duration = Duration::from_secs(45);
+const RECOVERY_CLIPS: usize = 8;
 const ORIENT_LIMIT: Duration = Duration::from_secs(30);
 const FINAL_LIMIT: Duration = Duration::from_secs(90);
 // Stop saves the recording before the meeting accepts further changes.
@@ -98,11 +99,39 @@ type Versions = BTreeMap<u64, u64>;
 /// Why a live turn left its captions unanswered.
 pub enum LiveInterruption {
     Skipped,
-    NoReply,
+    NoReply { pending: bool },
+}
+
+/// One reconnect per run of unanswered live deadlines. A successful RPC
+/// handshake says nothing about whether the model can answer.
+#[derive(Default)]
+struct Recovery {
+    timeouts: u32,
+    reconnect: bool,
+    retry: bool,
+    not_before: Option<Instant>,
+}
+
+impl Recovery {
+    fn timeout(&mut self, now: Instant) {
+        self.timeouts = self.timeouts.saturating_add(1);
+        self.reconnect = self.timeouts == 2;
+        // After the reconnect try twice during silence. Further probes need
+        // new work and stay spaced out even during continuous speech.
+        self.retry = (2..=4).contains(&self.timeouts);
+        self.not_before = match self.timeouts {
+            1 | 2 => None,
+            3 => Some(now + Duration::from_secs(30)),
+            4 => Some(now + Duration::from_secs(60)),
+            _ => Some(now + Duration::from_secs(120)),
+        };
+    }
 }
 
 #[derive(Default)]
 struct Watched {
+    recovery: Recovery,
+    suspended: bool,
     collect: bool,
     staged: BTreeSet<u64>,
     requested: AgentOptions,
@@ -134,8 +163,11 @@ struct Watched {
     audio_map: Vec<Value>,
     review_clips: Vec<u64>,
     note_due: bool,
-    #[cfg(test)]
     note_status: Option<String>,
+    // Board acceptance after a stall does not prove a note was applied or
+    // that the final audio drain finished.
+    recovery_note: bool,
+    recovery_audio: bool,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -460,6 +492,9 @@ pub struct Config {
 
 #[derive(Default)]
 struct State {
+    // Keep accepted coverage across a recovery, including a failed launch.
+    rebuilding: bool,
+    bounded: bool,
     injection_refused: bool,
     effective: AgentOptions,
     session: Option<Session>,
@@ -472,8 +507,8 @@ struct State {
     // without attached audio. Its clips stay out of every thread of this
     // recording, whatever mode the user picks later.
     excluded: BTreeSet<u64>,
-    // Speech that an accepted update answered in any thread. The rest still
-    // needs its clips, however old it is.
+    // Audio reviewed by an accepted update, or speech already handled
+    // outside single-session audio. Text coverage alone can't retire a clip.
     answered: BTreeSet<u64>,
     thread: Option<String>,
     // Only the known thread will do. A new one would lose the meeting.
@@ -489,11 +524,14 @@ struct State {
     invalid: bool,
     // Codex started the last turn, so the thread holds its input.
     started: bool,
+    timed_out: bool,
     sequence: u64,
     terminal: Option<String>,
     // A scripted session counts reconnections instead of launching Codex.
     #[cfg(test)]
     reconnections: Option<usize>,
+    #[cfg(test)]
+    replacement: Option<tokio::io::DuplexStream>,
 }
 
 /// A private command, as text or together with the clip of the user's voice.
@@ -756,19 +794,46 @@ fn guidance(all: &Value) -> Value {
 }
 
 impl State {
+    /// Only accepted audio survives as known work. Retained references to
+    /// unreviewed speech no longer prove the clip is in the model's context.
+    fn forget_pending(&mut self) {
+        self.heard.retain(|id| !self.unreviewed.contains(id));
+        self.bounded = true;
+    }
+
+    fn check_compaction(&mut self) -> bool {
+        if self.connection().is_some_and(Connection::take_compaction) {
+            self.forget_pending();
+            return true;
+        }
+        false
+    }
+
     /// Ask about retained input on the same thread, even if its caption was
     /// covered earlier. Hidden and muted captions are absent from spoken().
-    fn review_clips(&self, all: &[&Value], last: Option<u64>, message: &mut String) -> Vec<u64> {
+    fn review_clips(
+        &self,
+        all: &[&Value],
+        last: Option<u64>,
+        message: &mut String,
+    ) -> (Vec<u64>, bool) {
         if self.effective.audio != AgentAudio::Single || self.unreviewed.is_empty() {
-            return vec![];
+            return Default::default();
         }
-        let ids = all
+        let mut ids = all
             .iter()
             .filter(|t| last.is_none() || t["index"].as_u64() <= last)
             .filter(|t| t["display_text"].is_null() || t["memory_edit"] == true)
             .filter_map(|t| t["turn_id"].as_u64())
-            .filter(|id| self.unreviewed.contains(id) && !self.excluded.contains(id))
+            .filter(|id| {
+                self.unreviewed.contains(id)
+                    && self.heard.contains(id)
+                    && !self.excluded.contains(id)
+            })
+            .take(RECOVERY_CLIPS + 1)
             .collect::<Vec<_>>();
+        let more = ids.len() > RECOVERY_CLIPS;
+        ids.truncate(RECOVERY_CLIPS);
         if !ids.is_empty() {
             section(
                 message,
@@ -776,7 +841,7 @@ impl State {
                 "Check the captions in review_clips against their previously supplied audio by turn_id and correct any errors.",
             );
         }
-        ids
+        (ids, more)
     }
 
     async fn close(&mut self) {
@@ -969,6 +1034,9 @@ impl Agent {
 
     pub fn configure(&self, options: AgentOptions) {
         let mut watch = self.watch.lock();
+        if watch.requested != options {
+            watch.recovery = Recovery::default();
+        }
         watch.requested = options;
         watch.listening |= options.audio == AgentAudio::Single;
     }
@@ -1038,6 +1106,30 @@ impl Agent {
 
     pub fn take_interruption(&self) -> Option<LiveInterruption> {
         self.watch.lock().interruption.take()
+    }
+
+    pub fn suspend_recovery(&self, suspended: bool) {
+        self.watch.lock().suspended = suspended;
+    }
+
+    pub fn delayed(&self) -> bool {
+        self.watch.lock().recovery.timeouts >= 2
+    }
+
+    pub fn recovery_pending(&self) -> bool {
+        let watch = self.watch.lock();
+        watch.recovery_note || watch.recovery_audio
+    }
+
+    /// Only passive live updates observe the cooldown. Ask, commands, Stop
+    /// and an explicit refresh use their usual paths.
+    pub fn automatic_update(&self, now: Instant) -> (bool, bool) {
+        let watch = self.watch.lock();
+        let recovery = &watch.recovery;
+        (
+            recovery.not_before.is_some_and(|at| now < at),
+            recovery.retry,
+        )
     }
 
     /// Captions that accepted updates answered. An urgent request can add some
@@ -1326,6 +1418,17 @@ impl Agent {
         #[cfg(test)]
         if let Some(count) = &mut state.reconnections {
             *count += 1;
+            if let Some(stream) = state.replacement.take() {
+                let gate = Arc::new(Gate::default());
+                let (reader, writer) = tokio::io::split(stream);
+                let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
+                let cwd = self.config.context_dir.as_deref().unwrap_or(dir);
+                self.start(state, rpc, events, gate, cwd)
+                    .await
+                    .map_err(|e| state.failed(e, false))?;
+                self.link(app, id);
+                return Ok(());
+            }
             return Err(transport(astra_codex::disconnected()));
         }
         self.watch.doing(Some(Activity::Connecting));
@@ -1409,6 +1512,12 @@ impl Agent {
                 return Err(error);
             }
         };
+        // A transport failure can replace a thread again halfway through
+        // recovery. Keep completed work and bound every subsequent drain.
+        if state.sequence > 0 && requested.audio == AgentAudio::Single {
+            state.rebuilding |= new && (self.config.kind == AgentKind::Ephemeral || state.bounded);
+            state.forget_pending();
+        }
         if new {
             // A name is a convenience. The thread works without one.
             if self.config.kind == AgentKind::Persisted {
@@ -1417,15 +1526,19 @@ impl Agent {
             state.earlier = false;
             state.oriented = false;
             state.seeded = false;
-            state.heard.clear();
-            state.unreviewed.clear();
+            if !state.rebuilding {
+                state.heard.clear();
+                state.unreviewed.clear();
+            }
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
             watched.collect = false;
             watched.staged.clear();
             watched.shown.clear();
-            watched.covered.clear();
+            if !state.rebuilding {
+                watched.covered.clear();
+            }
         }
         if self.config.kind == AgentKind::Persisted {
             state.thread = Some(thread.id.clone());
@@ -1481,6 +1594,7 @@ impl Agent {
             return Err(refused("Unsupported input for this audio mode."));
         }
         state.started = false;
+        state.timed_out = false;
         let connection = state
             .connection()
             .ok_or_else(|| transport(astra_codex::disconnected()))?;
@@ -1519,9 +1633,11 @@ impl Agent {
                 // Interrupts the turn and records what it used.
                 let ended = connection.settle().await;
                 started = begun(connection);
-                if ended && error == astra_codex::deadline() {
-                    let unknown = || crate::pricing::price(MODEL, &Value::Null);
-                    let charge = (!connection.metered).then(unknown);
+                let timed_out = error == astra_codex::deadline();
+                let charge =
+                    (!connection.metered).then(|| crate::pricing::price(MODEL, &Value::Null));
+                state.timed_out = timed_out;
+                if ended && timed_out {
                     Ok((Ended::Stopped, charge))
                 } else {
                     Err(state.failed(error, ended))
@@ -1595,7 +1711,6 @@ impl Agent {
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
             own.extend(versions(&spoken(receipt.get("captions"))));
-            #[cfg(test)]
             if field == "note_ops" {
                 self.watch.lock().note_status =
                     Some(receipt["status"].as_str().unwrap_or("error").to_owned());
@@ -1911,7 +2026,19 @@ impl Agent {
         let extra = &request.extra;
         let mut state = self.acquire(extra.explicit_live_request).await;
         self.shared.settle();
+        let reconnect = {
+            let mut watch = self.watch.lock();
+            watch.recovery.retry = false;
+            std::mem::take(&mut watch.recovery.reconnect)
+        };
+        if reconnect {
+            // Release the writer before resuming the saved ID. Temporary
+            // sessions have no saved ID, so connect starts a fresh thread.
+            state.rebuilding = true;
+            state.close().await;
+        }
         self.connect(&mut state, app, dir, id).await?;
+        state.check_compaction();
         state.remember(request);
         let empty = Value::Null;
         let delta = extra.delta.as_ref().unwrap_or(&empty);
@@ -1936,19 +2063,35 @@ impl Agent {
                 })
                 .map(|t| (*t).clone()),
         );
-        let (wav, mut map) = if state.effective.audio == AgentAudio::Single {
-            let known = state.heard.union(&state.excluded).copied().collect();
-            prepare_clips(app, dir, id, &audible, &known, pending).await?
-        } else {
-            Default::default()
-        };
+        let mut message = String::new();
+        if state.rebuilding {
+            section(
+                &mut message,
+                "Live update recovery",
+                "Continue from the current board and working note. Earlier captions below are background only. Keep completed actions and update only what has changed.",
+            );
+            let watched = self.watch.lock();
+            let mut recent = all
+                .iter()
+                .copied()
+                .filter(|t| {
+                    t["index"].as_u64() <= last
+                        && t["turn_id"]
+                            .as_u64()
+                            .is_some_and(|id| watched.covered.get(&id) == Some(&version(t)))
+                })
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>();
+            recent.reverse();
+            section_of(&mut message, "Recent background", "", &recent);
+        }
         let batch = extra
             .turns
             .iter()
             .filter(|t| t["index"].as_u64() >= Some(extra.first_new as u64))
             .filter(|t| t["hidden"] != true && t["muted"] != true)
             .collect::<Vec<_>>();
-        let mut message = String::new();
         if std::mem::take(&mut state.invalid) {
             section(&mut message, "Previous reply", UNUSABLE_REPLY);
         }
@@ -1984,7 +2127,18 @@ impl Agent {
                 ),
             );
         }
-        let review = state.review_clips(&all, last, &mut message);
+        let (review, more_review) = state.review_clips(&all, last, &mut message);
+        let (wav, mut map, more) = if state.effective.audio == AgentAudio::Single {
+            let known = state.heard.union(&state.excluded).copied().collect();
+            let limit = if state.bounded || self.watch.lock().suspended {
+                RECOVERY_CLIPS.saturating_sub(review.len())
+            } else {
+                usize::MAX
+            };
+            prepare_batch(app, dir, id, &audible, &known, pending, limit).await?
+        } else {
+            Default::default()
+        };
         if message.is_empty() && !map.is_empty() {
             section(
                 &mut message,
@@ -2031,9 +2185,6 @@ impl Agent {
                     clip["text"] = turn.get("display_text").unwrap_or(&turn["text"]).clone();
                 }
             }
-            state
-                .heard
-                .extend(map.iter().filter_map(|clip| clip["turn_id"].as_u64()));
             signals["audio_map"] = json!(map);
             input.push(audio_input(wav));
         }
@@ -2082,44 +2233,99 @@ impl Agent {
                 },
             )
             .await;
+        let rebuilding = state.rebuilding;
         if state.started {
+            state.rebuilding = false;
+        }
+        let compacted = state.check_compaction();
+        let lost_review = compacted && !self.watch.lock().review_clips.is_empty();
+        let (accepted, charge) = match result {
+            Ok((ended, charge)) => {
+                state.seeded = true;
+                let accepted = self
+                    .accept(
+                        &mut state,
+                        ended,
+                        &delta["state"],
+                        "memory",
+                        charge.as_ref(),
+                    )
+                    .await;
+                (accepted, charge)
+            }
+            Err(notes::Failure::Transient(_)) if self.watch.lock().cancelled => (Ok(false), None),
+            Err(error) => (Err(error), None),
+        };
+        // A refused start proves no delivery. An interrupted turn may still
+        // retain its input, unless compaction invalidated those references.
+        if state.started && !matches!(accepted, Ok(true)) {
             state.unreviewed.extend(&clips);
-        } else {
-            // The clips never reached the thread. The retry sends them again.
-            for id in &clips {
-                state.heard.remove(id);
+            if !compacted {
+                state.heard.extend(&clips);
             }
         }
-        state.sequence += 1;
-        diagnostics::log_event(
-            app,
-            id,
-            json!({"kind":"astra_agent","request_id":state.sequence,"turns":cited.len(),"clips":clips.len(),"ok":result.is_ok()}),
-        );
-        let result = {
-            let mut watched = self.watch.lock();
-            if watched.cancelled && matches!(result, Err(notes::Failure::Transient(_))) {
-                // A connection lost while the user stops the turn is no reason
-                // to repeat it. The next batch brings its captions again.
-                watched.activity = None;
-                watched.interruption = Some(LiveInterruption::Skipped);
-                return Ok(done(None));
+        if !matches!(accepted, Ok(true)) && state.effective.audio == AgentAudio::Single {
+            state.bounded = true;
+        }
+        let (outcome, streak) = {
+            let mut watch = self.watch.lock();
+            watch.activity = None;
+            let outcome = if matches!(accepted, Ok(true)) {
+                state.bounded = (more || more_review || lost_review)
+                    && watch.requested.audio == AgentAudio::Single;
+                watch.recovery = Recovery {
+                    retry: state.bounded,
+                    ..Default::default()
+                };
+                "accepted"
+            } else if watch.cancelled {
+                watch.recovery = Recovery::default();
+                "skipped"
+            } else if state.timed_out {
+                if state.started
+                    && !watch.suspended
+                    && state.effective.audio == AgentAudio::Single
+                    && watch.requested == state.effective
+                    && (!cited.is_empty() || !clips.is_empty() || !watch.review_clips.is_empty())
+                {
+                    watch.recovery.timeout(Instant::now());
+                }
+                "timeout"
+            } else if accepted.is_err() {
+                "error"
+            } else {
+                "unanswered"
+            };
+            // Stop's final reconciliation is text-only. It needs a preceding
+            // audio pass if a compacted or skipped backlog cannot fit there.
+            let needs_drain = !matches!(accepted, Ok(true))
+                && (lost_review
+                    || compacted && !clips.is_empty()
+                    || more
+                    || more_review
+                    || state.unreviewed.len() > RECOVERY_CLIPS
+                    || watch.recovery.timeouts >= 2);
+            if watch.recovery.retry || !watch.suspended && needs_drain {
+                pending.store(true, std::sync::atomic::Ordering::Release);
             }
-            result
+            if matches!(accepted, Ok(true)) {
+                watch.recovery_audio = state.bounded;
+            } else if watch.recovery.timeouts >= 2 || needs_drain {
+                watch.recovery_audio = true;
+                watch.recovery_note |= watch.recovery.timeouts >= 2;
+            }
+            (outcome, watch.recovery.timeouts)
         };
-        let (ended, charge) = result.inspect_err(|_| self.watch.doing(None))?;
-        // The message is part of the thread, whatever became of the turn.
-        state.seeded = true;
-        let accepted = self
-            .accept(
-                &mut state,
-                ended,
-                &delta["state"],
-                "memory",
-                charge.as_ref(),
-            )
-            .await;
-        self.watch.doing(None);
+        state.sequence += 1;
+        let event = json!({
+            "kind":"astra_agent","request_id":state.sequence,"turns":cited.len(),"clips":clips.len(),
+            "ok":matches!(accepted, Ok(true)),"outcome":outcome,"timeout_streak":streak,
+            "rebuilding":rebuilding,"compacted":compacted
+        });
+        #[cfg(test)]
+        self.shared
+            .record(json!({"event":"live_outcome","task":"memory","details":event}));
+        diagnostics::log_event(app, id, event);
         if !accepted? {
             let mut watched = self.watch.lock();
             // An explicit request still needs its answer.
@@ -2131,7 +2337,9 @@ impl Agent {
             watched.interruption = Some(if watched.cancelled {
                 LiveInterruption::Skipped
             } else {
-                LiveInterruption::NoReply
+                LiveInterruption::NoReply {
+                    pending: streak > 0,
+                }
             });
         }
         Ok(done(charge))
@@ -2153,10 +2361,7 @@ impl Agent {
         watched.steered = false;
         watched.preview = preview;
         watched.note_due = note_due;
-        #[cfg(test)]
-        {
-            watched.note_status = None;
-        }
+        watched.note_status = None;
         watched.cancelled = false;
         watched.asked = cited.iter().map(|t| (*t).clone()).collect();
         watched.settings.clone_from(settings);
@@ -2227,37 +2432,39 @@ impl Agent {
             }
         };
         let own = applied.inspect_err(|_| self.bill(mode, charge))?;
-        // A text-only steer can answer a caption before its clip is sent.
-        // Keep it eligible beyond the recent text window in adaptive mode.
-        state.answered.extend(
-            asked
-                .keys()
-                .filter(|id| !adaptive || state.heard.contains(*id)),
-        );
+        // A steer or a bounded batch can answer text long before the clip.
+        // Only an accepted audio review settles that obligation.
         if state.effective.audio != AgentAudio::Single {
+            state.answered.extend(asked.keys());
             state.excluded.extend(asked.keys());
         }
         let mut watched = self.watch.lock();
         watched.collect = collect && !state.injection_refused;
+        watched.review_clips.retain(|id| state.heard.contains(id));
         let audio = watched
             .audio_map
             .iter()
             .filter_map(|t| t["turn_id"].as_u64())
             .chain(watched.review_clips.iter().copied())
             .collect::<BTreeSet<_>>();
-        state.unreviewed.retain(|id| !audio.contains(id));
-        state.answered.extend(&audio);
         #[cfg(test)]
-        let recovered = watched
-            .review_clips
-            .iter()
+        let recovered = audio
+            .intersection(&state.unreviewed)
             .filter(|id| !watched.staged.contains(id))
+            .copied()
             .collect::<Vec<_>>();
+        state.unreviewed.retain(|id| !audio.contains(id));
+        state.heard.extend(&audio);
+        state.answered.extend(&audio);
+        if watched.note_status.as_deref() == Some("ok") {
+            watched.recovery_note = false;
+        }
         #[cfg(test)]
         self.shared.record(
             json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
             "audio":audio,"recovered":recovered,
-            "note_due":watched.note_due,"note_status":watched.note_status,"collect":watched.collect}),
+            "note_due":watched.note_due,"note_status":watched.note_status,
+            "recovery_note_pending":watched.recovery_note,"collect":watched.collect}),
         );
         // Capacity belongs to one collection cycle. The thread retains
         // delivery independently even if an injected row was since muted.
@@ -2362,6 +2569,9 @@ impl Agent {
             "### Recording stopped\nPatch the board and the meeting note so both match the final corrected transcript. Leave correct sections alone. Return the whole note if Minuta's note is empty. Show no more hints.\n",
         );
         message.push_str(&Self::missing_layers(delta));
+        if self.watch.lock().recovery_note {
+            message.push_str("Live updates stalled. Review the outstanding transcript and bring the working note up to date with note_ops, including the later topics and timestamped evidence.\n");
+        }
         if std::mem::take(&mut state.invalid) {
             section(&mut message, "Previous reply", UNUSABLE_REPLY);
         }
@@ -2379,7 +2589,8 @@ impl Agent {
         cited.extend(&edited);
         cited.extend(&fresh);
         let mut signals = json!({"guidance":{"live_hints":false},"note_due":true});
-        let review = state.review_clips(&all, None, &mut message);
+        state.check_compaction();
+        let (review, _) = state.review_clips(&all, None, &mut message);
         if !review.is_empty() {
             signals["review_clips"] = json!(review);
         }
@@ -2400,6 +2611,7 @@ impl Agent {
                 },
             )
             .await?;
+        state.check_compaction();
         if !self
             .accept(state, ended, &delta["state"], "final", charge.as_ref())
             .await?
@@ -2415,6 +2627,18 @@ impl Agent {
             });
         }
         self.bill("final", charge.as_ref());
+        if self.watch.lock().recovery_audio && state.effective.audio == AgentAudio::Single {
+            // Look for one still-readable clip using the same recording,
+            // privacy and edit checks as the live drain. The final is text only.
+            let known = state.answered.union(&state.excluded).copied().collect();
+            let pending = std::sync::atomic::AtomicBool::new(false);
+            if let Some(document) = delta["document"].as_array()
+                && let Ok((_, _, more)) =
+                    prepare_batch(app, dir, id, document, &known, &pending, 0).await
+            {
+                self.watch.lock().recovery_audio = more;
+            }
+        }
         Ok(())
     }
 
@@ -2485,6 +2709,11 @@ impl Agent {
         self.watch.doing(None);
         released.and(closing)?;
         Ok(self.watch.lock().link.clone())
+    }
+
+    #[cfg(test)]
+    pub async fn replace_on_reconnect(&self, stream: tokio::io::DuplexStream) {
+        self.state.lock().await.replacement = Some(stream);
     }
 
     #[cfg(test)]
@@ -2567,4 +2796,19 @@ fn meeting_files(dir: &Path, generated: Option<&str>) -> String {
     .filter_map(|(path, label)| Some((path.filter(|p| p.is_file())?, label)))
     .map(|(path, label)| format!("- `{}`{label}\n", path.display()))
     .collect::<String>()
+}
+
+#[test]
+fn stalled_audio_limits_automatic_probes_during_a_prolonged_outage() {
+    let mut recovery = Recovery::default();
+    let now = Instant::now();
+    for (i, delay) in [0, 0, 30, 60, 120, 120, 120].into_iter().enumerate() {
+        recovery.timeout(now);
+        assert_eq!(recovery.reconnect, i == 1);
+        assert_eq!(recovery.retry, (1..=3).contains(&i));
+        assert_eq!(
+            recovery.not_before,
+            (delay > 0).then(|| now + Duration::from_secs(delay))
+        );
+    }
 }

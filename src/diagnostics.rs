@@ -357,6 +357,8 @@ fn metadata(event: &Value) -> Option<Value> {
         "request_id",
         "generation",
         "turns",
+        "clips",
+        "timeout_streak",
         "topics",
         "reviews",
         "proposed",
@@ -412,12 +414,18 @@ fn metadata(event: &Value) -> Option<Value> {
         "resumed",
         "reused",
         "reset",
+        "rebuilding",
+        "compacted",
     ] {
         if let Some(b) = event[field].as_bool() {
             out[field] = json!(b);
         }
     }
     for (field, values) in [
+        (
+            "outcome",
+            &["accepted", "timeout", "skipped", "unanswered", "error"][..],
+        ),
         (
             "phase",
             &["discussion", "listening", "tangent", "waiting", "return"][..],
@@ -578,7 +586,10 @@ mod tests {
     fn agent_and_start_phases_reach_the_log_without_spoken_content() {
         let dir = tempfile::tempdir().unwrap();
         let events = [
-            json!({"kind":"astra_agent","request_id":4,"turns":3,"ok":true}),
+            json!({"kind":"astra_agent","request_id":4,"turns":3,"clips":2,"ok":true,
+                "outcome":"accepted","timeout_streak":0,"rebuilding":true,"compacted":false}),
+            json!({"kind":"astra_agent","request_id":3,"turns":2,"clips":1,"ok":false,
+                "outcome":"timeout","timeout_streak":2,"rebuilding":false,"compacted":true}),
             json!({"kind":"agent_audio","turns":2,"ok":false}),
             json!({"kind":"agent_steer","request_id":7,"ms":1200}),
             json!({"kind":"recording_start","resumed":false,"prepare_ms":12,"devices_ms":40,"check_ms":3,

@@ -833,6 +833,9 @@ impl Desktop {
         if self.session.failed.contains(&"memory") {
             return tr("Failed", "Błąd").into();
         }
+        if self.agent().is_some_and(crate::quality::Agent::delayed) {
+            return tr("Live updates delayed", "Opóźnione aktualizacje na żywo").into();
+        }
         if self.session.retry_analysis_at.is_some() {
             return tr("Retrying", "Ponawiam").into();
         }
@@ -935,6 +938,9 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
+            if let Some(agent) = self.agent() {
+                agent.suspend_recovery(true);
+            }
             // The last corrections belong into the final update.
             if self.analysis_enabled() && self.drive_editor(w, cx) {
                 return;
@@ -1102,6 +1108,16 @@ impl Desktop {
                 && !self.streams.contains_key("memory")
             {
                 delta.review_at = None;
+                self.session.note_due = Some(ms);
+            }
+            let (backoff, retry) = self
+                .agent()
+                .map(|agent| agent.automatic_update(Instant::now()))
+                .unwrap_or_default();
+            if backoff && !self.session.hint_requested && !self.session.refresh_board {
+                return;
+            }
+            if retry && !self.streams.contains_key("memory") {
                 self.session.note_due = Some(ms);
             }
             let note_due = self.session.note_due.is_some_and(|at| ms >= at);

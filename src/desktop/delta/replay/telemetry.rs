@@ -277,7 +277,7 @@ impl NoteReviews {
             self.early += usize::from(!due);
             return due && status == "ok";
         }
-        due
+        due && event["recovery_note_pending"] != true
     }
 }
 
@@ -592,6 +592,7 @@ fn adaptive_activity_replays_remote_packets_only_at_their_arrival() {
 #[test]
 fn early_note_patch_does_not_finish_a_review() {
     let mut reviews = NoteReviews::default();
+    assert!(!reviews.complete(&json!({"note_due":true,"recovery_note_pending":true})));
     for due in [false, true] {
         for status in [None, Some("ok"), Some("partial"), Some("rejected")] {
             let complete = reviews.complete(&json!({"note_due":due,"note_status":status}));
