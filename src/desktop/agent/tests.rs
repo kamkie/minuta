@@ -3802,15 +3802,54 @@ fn snapshot_timeout_while_the_view_is_busy_is_transient(cx: &mut gpui_kit::TestA
 fn resumed_replacement_gets_background_once_after_snapshot_timeout(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    resume_unseeded_thread(cx, false);
+    resume_replacement(cx, FirstTurn::SnapshotTimeout);
 }
 
 #[gpui_kit::test]
 fn resumed_replacement_gets_background_once_after_lost_start(cx: &mut gpui_kit::TestAppContext) {
-    resume_unseeded_thread(cx, true);
+    resume_replacement(cx, FirstTurn::LostStart);
 }
 
-fn resume_unseeded_thread(cx: &mut gpui_kit::TestAppContext, lose_start: bool) {
+#[gpui_kit::test]
+fn resumed_replacement_skips_background_after_ask_timeout(cx: &mut gpui_kit::TestAppContext) {
+    resume_replacement(cx, FirstTurn::AskTimeout);
+}
+
+#[gpui_kit::test]
+fn resumed_replacement_skips_background_after_rejected_voice(cx: &mut gpui_kit::TestAppContext) {
+    resume_replacement(cx, FirstTurn::RejectedVoice);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FirstTurn {
+    SnapshotTimeout,
+    LostStart,
+    AskTimeout,
+    RejectedVoice,
+}
+
+// The shared Peer helpers target the original thread A.
+async fn finish_replacement(server: &mut Peer, turn: &str, reply: Option<String>) {
+    let status = if let Some(text) = reply {
+        let item = json!({"type":"agentMessage","phase":"final_answer","text":text});
+        server
+            .send(json!({"method":"item/completed","params":{
+                "threadId":"b","turnId":turn,"item":item
+            }}))
+            .await;
+        "completed"
+    } else {
+        "interrupted"
+    };
+    server
+        .send(json!({"method":"turn/completed","params":{
+            "threadId":"b","turn":{"id":turn,"status":status,"error":null}
+        }}))
+        .await;
+}
+
+fn resume_replacement(cx: &mut gpui_kit::TestAppContext, attempt: FirstTurn) {
+    use crate::desktop::talk::{Destination, Spoken};
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
     let mut old = attach(&f, &agent, context.path());
     let first = f.rt.spawn(async move {
@@ -3862,7 +3901,7 @@ fn resume_unseeded_thread(cx: &mut gpui_kit::TestAppContext, lose_start: bool) {
     f.until(cx, idle);
     f.rt.block_on(first).unwrap();
     let mut replacement = f.rt.block_on(created).unwrap();
-    let mut previous = if lose_start {
+    let mut previous = if attempt == FirstTurn::LostStart {
         let lost = f.rt.spawn(async move {
             let req = replacement.receive().await.unwrap();
             assert_eq!(req["method"], "turn/start");
@@ -3876,12 +3915,69 @@ fn resume_unseeded_thread(cx: &mut gpui_kit::TestAppContext, lose_start: bool) {
             assert!(v.session.retry_analysis_at.is_some(), "{}", v.message)
         });
         None
-    } else {
+    } else if attempt == FirstTurn::SnapshotTimeout {
         expire_snapshot(&f, cx, &agent, &dir);
         Some(replacement)
+    } else {
+        let script = f.rt.spawn(async move {
+            let p = replacement
+                .respond("turn/start", json!({"turn":{"id":"initial"}}))
+                .await;
+            assert_eq!(p["threadId"], "b");
+            assert!(message(&p).contains("Meeting background"));
+            assert!(message(&p).contains("40 trays of salmn"));
+            let reply = if attempt == FirstTurn::AskTimeout {
+                assert!(message(&p).contains("How many trays?"));
+                tokio::time::pause();
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_secs(46)).await;
+                tokio::time::resume();
+                let interrupt = replacement.respond("turn/interrupt", json!({})).await;
+                assert_eq!(interrupt["turnId"], "initial");
+                None
+            } else {
+                assert_eq!(p["input"][1]["type"], "audio");
+                // With no recognized command text the operation is rejected.
+                Some(update(
+                    json!({"command_ops":[{"op":"add_task","text":"Imagined"}]}),
+                ))
+            };
+            finish_replacement(&mut replacement, "initial", reply).await;
+            replacement
+        });
+        act(&f, cx, |v, w, cx| {
+            if attempt == FirstTurn::AskTimeout {
+                v.set("question", "How many trays?", w, cx);
+                v.click(A::Ask, w, cx);
+            } else {
+                v.click(A::AgentAudio("single".into()), w, cx);
+                let spoken = Spoken::new("Add a task".into(), Some(vec![0; 24_000]));
+                v.dispatch_spoken(
+                    4_000,
+                    Destination::Command,
+                    spoken,
+                    v.voice_target(cx),
+                    w,
+                    cx,
+                )
+                .unwrap();
+            }
+        });
+        f.until(cx, idle);
+        if attempt == FirstTurn::RejectedVoice {
+            act(&f, cx, |v, w, cx| {
+                let (_, feedback) = v.session.command_feedback.as_ref().unwrap();
+                assert!(feedback.starts_with("Nothing heard"), "{feedback}");
+                assert_eq!(v.action_count(), 0);
+                v.click(A::AgentAudio("off".into()), w, cx);
+            });
+            f.until(cx, idle);
+        }
+        Some(f.rt.block_on(script).unwrap())
     };
+    let pending = matches!(attempt, FirstTurn::SnapshotTimeout | FirstTurn::LostStart);
     for (search, line, background) in [
-        ("cached", LATER, true),
+        ("cached", LATER, pending),
         ("live", "[00:20] Ada · Good", false),
     ] {
         let mut resumed = reconnect(search, cx);
@@ -3900,16 +3996,7 @@ fn resume_unseeded_thread(cx: &mut gpui_kit::TestAppContext, lose_start: bool) {
                 .respond("turn/start", json!({"turn":{"id":"next"}}))
                 .await;
             assert_eq!(p["threadId"], "b");
-            resumed
-                .send(
-                    json!({"method":"item/completed","params":{"threadId":"b","turnId":"next",
-                "item":{"type":"agentMessage","phase":"final_answer","text":update(json!({}))}}}),
-                )
-                .await;
-            resumed
-                .send(json!({"method":"turn/completed","params":{"threadId":"b",
-                "turn":{"id":"next","status":"completed","error":null}}}))
-                .await;
+            finish_replacement(&mut resumed, "next", Some(update(json!({})))).await;
             (resumed, p)
         });
         f.until(cx, idle);
@@ -3934,6 +4021,52 @@ fn resume_unseeded_thread(cx: &mut gpui_kit::TestAppContext, lose_start: bool) {
     assert_eq!(agent.covered().len(), 5);
     end(&f, cx, agent);
     assert!(f.rt.block_on(previous.unwrap().receive()).is_none());
+}
+
+#[gpui_kit::test]
+fn final_retry_skips_background_after_an_acknowledged_start(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) =
+        record_with_persistence(cx, AgentAudio::Off, false);
+    let mut old = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
+    let script = f.rt.spawn(async move {
+        old.temporary_or_resume(false).await;
+        old.begin("live").await;
+        old.answer("live", &update(json!({"note_ops":note("40 trays.")})), 100)
+            .await;
+        assert!(old.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        let p = next.begin("final").await;
+        assert!(message(&p).starts_with("### Recording stopped"));
+        assert!(message(&p).contains("40 trays of salmn"));
+        next.answer("final", "{}", 100).await;
+        let p = next.begin("retry").await;
+        assert!(message(&p).starts_with("### Recording stopped"));
+        assert!(
+            !message(&p).contains("Meeting background"),
+            "{}",
+            message(&p)
+        );
+        next.answer("retry", &update(json!({"note_ops":complete_note()})), 200)
+            .await;
+        assert!(next.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    f.rt.block_on(agent.replace_on_reconnect(client));
+    act(&f, cx, |v, w, cx| {
+        v.click(A::AgentSearch("live".into()), w, cx)
+    });
+    f.until(cx, idle);
+    stop(&f, cx);
+    f.rt.block_on(script).unwrap();
+    let summary = store::document(&dir).unwrap().summary;
+    let (overview, details) = store::note_parts(&summary);
+    let (tldr, note) = store::note_layers(overview);
+    assert!(tldr.contains("40 trays.") && note.contains("Salmon ordered."));
+    assert!(details.contains("00:01 · Ada"));
 }
 
 #[gpui_kit::test]
