@@ -29,6 +29,15 @@ class Cohere(unittest.TestCase):
                        dict(activity=[[800, 1150, "B"]]), dict(word_speakers=["A", "B"])):
             self.assertIsNone(cohere.context([left, right | change], 0), change)
 
+    def test_other_channel_does_not_hide_touching_context(self):
+        rows = [span(), span(id="mic", channel="mic", start_ms=500, end_ms=700),
+                span(id="b", start_ms=800, end_ms=1500)]
+        self.assertEqual(cohere.context(rows, 0)["end_ms"], 1500)
+        self.assertEqual(cohere.context(rows, 2)["start_ms"], 0)
+        self.assertIsNone(cohere.context(rows, 1))
+        rows[2]["speaker"] = "B"
+        self.assertIsNone(cohere.context(rows, 0))
+
     def test_timing_owns_only_complete_target_words(self):
         result = SimpleNamespace(text="Tak tak", words=[
             SimpleNamespace(text="Tak", t0_ms=0, t1_ms=400),

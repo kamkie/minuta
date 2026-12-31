@@ -22,7 +22,11 @@ def safe(s):
 def context(spans, i):
     """Use one adjacent, annotated part of the same utterance, preferring past audio."""
     s = spans[i]
-    for j in (i - 1, i + 1):
+    for step in (-1, 1):
+        j = i + step
+        while (0 <= j < len(spans) and spans[j]["meeting"] == s["meeting"]
+               and spans[j]["channel"] != s["channel"]):
+            j += step
         if not 0 <= j < len(spans):
             continue
         other = spans[j]
