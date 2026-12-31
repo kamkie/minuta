@@ -43,6 +43,7 @@ impl Desktop {
             || !self.streams.is_empty()
             || self.session.finishing
             || self.session.drafts.refining
+            || self.session.handing_off
     }
     pub(super) fn phase(&self) -> Option<&'static str> {
         if self.session.stopping {
@@ -55,6 +56,10 @@ impl Desktop {
             return Some(busy);
         }
         Some(match self.streams.keys().next().copied() {
+            Some("memory") if self.agent().is_some() => tr(
+                "Astra Agent · Updating note…",
+                "Astra Agent · Aktualizuję notatkę…",
+            ),
             Some("memory") if self.session.drafts.listener.is_some() => tr(
                 "Astra Live · Updating note…",
                 "Astra Live · Aktualizuję notatkę…",
@@ -66,6 +71,10 @@ impl Desktop {
                 "Przygotowuję pełną notatkę ze spotkania…",
             ),
             _ if self.session.finishing => tr("Finishing the save…", "Kończę zapisywanie…"),
+            _ if self.session.handing_off => tr(
+                "Note saved. Preparing the Codex thread…",
+                "Notatka zapisana. Przygotowuję wątek Codex…",
+            ),
             _ if self.session.drafts.refining => tr(
                 "Refining transcript speaker labels…",
                 "Doprecyzowuję oznaczenia mówców w transkrypcji…",

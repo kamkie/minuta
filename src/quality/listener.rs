@@ -1,7 +1,16 @@
-//! One ephemeral Codex thread owns the live board, audio corrections and note.
-//! The recording stays on disk. Send only eligible, committed speech clips.
+//! The Astra session behind a live recording, in one of three variants:
+//! - full snapshots: one ephemeral Codex thread returns the board, caption
+//!   corrections and the note as JSON. This module implements it.
+//! - tools (`Delta`, astra_delta.rs): an ephemeral thread patches the meeting
+//!   through Minuta's tools.
+//! - agent (`Agent`, astra_agent.rs): a persisted text-only thread answers with
+//!   structured updates and stays in Codex. An optional ephemeral `Delta` hears
+//!   the clips for it.
+//!
+//! The recording stays on disk. Only eligible, committed speech clips are sent.
+use super::astra_agent::{Agent, Config};
 use super::astra_codex::Fault;
-use super::astra_delta::{Bill, Delta, ToolRequest};
+use super::astra_delta::{Bill, Delta, Shared, ToolRequest};
 use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, store};
 use crate::{App, diagnostics, notes};
 use serde_json::{Value, json};
@@ -12,9 +21,15 @@ use tokio::sync::Mutex;
 pub struct Listener(
     Arc<Mutex<State>>,
     Arc<std::sync::atomic::AtomicBool>,
-    // Opt-in tool protocol. Absent, the session returns full snapshots.
-    Option<Delta>,
+    // Sessions that patch the meeting. Absent, each reply is a full snapshot.
+    Option<Lane>,
 );
+
+#[derive(Clone)]
+enum Lane {
+    Delta(Delta),
+    Agent(Agent),
+}
 
 #[derive(Default)]
 struct State {
@@ -251,7 +266,28 @@ impl Listener {
     ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ToolRequest>) {
         let (delta, calls) = Delta::new(tools, summary, bill);
         (
-            Self(Default::default(), Default::default(), Some(delta)),
+            Self(
+                Default::default(),
+                Default::default(),
+                Some(Lane::Delta(delta)),
+            ),
+            calls,
+        )
+    }
+
+    /// A persisted Codex thread that answers with structured updates.
+    pub fn agent(
+        config: Config,
+        summary: Vec<u8>,
+        bill: Bill,
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ToolRequest>) {
+        let (agent, calls) = Agent::new(config, summary, bill);
+        (
+            Self(
+                Default::default(),
+                Default::default(),
+                Some(Lane::Agent(agent)),
+            ),
             calls,
         )
     }
@@ -260,26 +296,50 @@ impl Listener {
         self.2.is_some()
     }
 
-    /// The tool session, which keeps unsaved usage and detects note conflicts.
-    pub fn session(&self) -> Option<&Delta> {
-        self.2.as_ref()
+    pub fn as_agent(&self) -> Option<&Agent> {
+        match &self.2 {
+            Some(Lane::Agent(agent)) => Some(agent),
+            _ => None,
+        }
+    }
+
+    /// The patching session, which keeps unsaved usage and detects note
+    /// conflicts.
+    pub fn session(&self) -> Option<&Shared> {
+        self.2.as_ref().map(|lane| match lane {
+            Lane::Delta(delta) => &*delta.shared,
+            Lane::Agent(agent) => &*agent.shared,
+        })
     }
 
     /// A problem to show once, such as usage that could not be saved.
     pub fn notice(&self) -> Option<String> {
-        self.2.as_ref().and_then(Delta::notice)
+        self.session().and_then(Shared::notice)
     }
 
     /// Keep the locally rendered note available to the final save.
     pub fn publish_note(&self, title: &str, text: String) {
-        if let Some(delta) = &self.2 {
-            delta.publish_note(title, text);
+        if let Some(session) = self.session() {
+            session.publish_note(title, text);
         }
     }
 
     #[cfg(test)]
+    fn tools(&self) -> &Delta {
+        match &self.2 {
+            Some(Lane::Delta(delta)) => delta,
+            _ => panic!("not a tool session"),
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn reconcile_tools(&self, material: &str) -> Result<String, notes::Failure> {
+        self.tools().reconcile(material, false).await
+    }
+
+    #[cfg(test)]
     pub async fn open(&self) -> Result<(), notes::Failure> {
-        self.2.as_ref().unwrap().open().await
+        self.tools().open().await
     }
 
     #[cfg(test)]
@@ -288,7 +348,7 @@ impl Listener {
         reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
         writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<(), notes::Failure> {
-        self.2.as_ref().unwrap().attach(reader, writer).await
+        self.tools().attach(reader, writer).await
     }
 
     async fn acquire(&self, explicit: bool) -> tokio::sync::MutexGuard<'_, State> {
@@ -312,8 +372,12 @@ impl Listener {
         material: String,
         explicit: bool,
     ) -> Result<String, notes::Failure> {
-        if let Some(delta) = &self.2 {
-            return delta.reconcile(&material, explicit).await;
+        match &self.2 {
+            Some(Lane::Delta(delta)) => return delta.reconcile(&material, explicit).await,
+            Some(Lane::Agent(agent)) => {
+                return agent.reconcile(app, dir, id, &material, explicit).await;
+            }
+            None => {}
         }
         let mut state = self.acquire(explicit).await;
         let schema = json!({"type":"object","properties":{"note":{"type":"string"},"title":{"type":"string"}},"required":["note","title"],"additionalProperties":false});
@@ -365,8 +429,12 @@ impl Listener {
         id: &str,
         request: &crate::Request,
     ) -> Result<notes::Reply, notes::Failure> {
-        if let Some(delta) = &self.2 {
-            return delta.update(app, dir, id, request, &self.1).await;
+        match &self.2 {
+            Some(Lane::Delta(delta)) => {
+                return delta.update(app, dir, id, request, &self.1).await;
+            }
+            Some(Lane::Agent(agent)) => return agent.update(app, dir, id, request).await,
+            None => {}
         }
         let extra = &request.extra;
         let mut state = self.acquire(extra.explicit_live_request).await;
@@ -417,6 +485,7 @@ impl Listener {
             .heard
             .extend(map.iter().filter_map(|r| r["turn_id"].as_u64()));
         Ok(notes::Reply {
+            billed: false,
             plan: true,
             charge,
             text: Ok(board_delta(text)),

@@ -529,7 +529,7 @@ fn batch(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) struct RequestTag {
     meeting_generation: u64,
-    request_id: u64,
+    pub(super) request_id: u64,
     snapshot_revision: u64,
 }
 
@@ -934,6 +934,10 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
+            // The last corrections belong into the final update.
+            if self.analysis_enabled() && self.drive_editor(w, cx) {
+                return;
+            }
             let audio_due = self
                 .session
                 .drafts
@@ -1000,8 +1004,10 @@ impl Desktop {
                 return;
             } else {
                 self.session.finishing = false;
-                self.session.drafts.listener = None;
+                let listener = self.session.drafts.listener.take();
+                let agent = listener.and_then(|l| l.as_agent().cloned());
                 self.session.drafts.delta = None;
+                self.session.drafts.agent = None;
                 self.select_saved_notes(cx);
                 if self.summary.is_empty()
                     && !self.topics.topics.is_empty()
@@ -1033,12 +1039,19 @@ impl Desktop {
                 self.set("title", title.clone(), w, cx);
                 self.set("title_edit", title, w, cx);
                 self.session.rename = true;
+                if let Some(agent) = agent {
+                    self.hand_off(agent, w, cx);
+                }
                 cx.notify();
                 return;
             }
         } else if self.recording && !self.paused && self.analysis_enabled() {
             let ms = self.ms();
             self.maybe_draft(w, cx);
+            self.drive_editor(w, cx);
+            if self.streams.contains_key("memory") {
+                self.preempt_agent(w, cx);
+            }
             if self.auto_audio_repair()
                 && !self.session.stopping
                 && !self.session.audio_checks.is_empty()
@@ -1099,7 +1112,8 @@ impl Desktop {
                     && (changed && !settling || note_due);
             // Coalesce passive narration. Local speech and direct questions clear
             // this deadline at commit. A new caption never pushes it further out.
-            if (suggest || analyze) && self.batch_listening(ms, note_due) {
+            if (suggest || analyze) && (self.batch_listening(ms, note_due) || self.editor_busy(ms))
+            {
                 return;
             }
             if suggest || analyze {
@@ -1716,7 +1730,12 @@ impl Desktop {
             "recent_status":self.session.recent_status.filter(|(at,_)| self.ms().saturating_sub(*at)<30_000).map(|(_,text)|text)
         })
     }
-    fn guidance(&mut self, priority: String, requested: bool, cx: &App) -> Option<Value> {
+    pub(super) fn guidance(
+        &mut self,
+        priority: String,
+        requested: bool,
+        cx: &App,
+    ) -> Option<Value> {
         let qa = self
             .session
             .qa_due

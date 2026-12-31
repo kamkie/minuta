@@ -1113,6 +1113,8 @@ pub struct Reply {
     pub plan: bool,
     pub text: Result<String, String>,
     pub charge: crate::pricing::Charge,
+    /// Nothing is left to record. No request was made, or its usage is saved.
+    pub billed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1319,6 +1321,7 @@ pub async fn ask(
                 check_plan(account, key, &result).await?;
             }
             return Ok(Reply {
+                billed: false,
                 plan,
                 charge: crate::pricing::price(model, &result),
                 text: response_text(service, &result, mode),
@@ -1494,6 +1497,7 @@ pub async fn ask(
         turn.complete(&body, &result);
     }
     Ok(Reply {
+        billed: false,
         plan,
         charge,
         text: response_text(service, &result, mode),

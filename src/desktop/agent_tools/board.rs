@@ -65,6 +65,75 @@ pub(super) enum BoardOp {
     },
 }
 
+/// Names that the board operations of one call give to their new items. Later
+/// calls of the same turn may use them too.
+#[derive(Clone, Default)]
+pub(super) struct Refs {
+    known: std::collections::BTreeMap<String, String>,
+    // Names whose item was refused, or could mean two things.
+    unclear: std::collections::BTreeSet<String>,
+}
+
+impl Refs {
+    /// Replace names announced by earlier operations with the assigned IDs.
+    pub fn resolve(&self, op: &mut Value) -> Result<(), Reject> {
+        let swap = |value: &mut Value| {
+            let Some(name) = value.as_str() else {
+                return Ok(());
+            };
+            if self.unclear.contains(name) {
+                return Err(Reject::invalid(
+                    "unclear_ref",
+                    "The ref of this item was refused. Repeat both with a new ref.",
+                ));
+            }
+            if let Some(id) = self.known.get(name) {
+                *value = json!(id);
+            }
+            Ok(())
+        };
+        let fields = op.as_object_mut().into_iter().flatten();
+        for (key, value) in fields {
+            if key.ends_with("_id") {
+                swap(value)?;
+            } else if key.ends_with("_ids") || key == "merge_targets" {
+                value
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(swap)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a name that already means something else. It stays unusable
+    /// until its item exists.
+    pub fn reserve(&mut self, name: &str, board: &MeetingTopics) -> Result<(), Reject> {
+        let taken = topic(board, name).is_ok()
+            || question(board, name).is_some()
+            || board
+                .topics
+                .iter()
+                .flat_map(|t| &t.related)
+                .any(|h| h.entry_id == name);
+        let first = self.unclear.insert(name.to_owned());
+        if !taken && first && !self.known.contains_key(name) {
+            return Ok(());
+        }
+        Err(if taken {
+            Reject::invalid("reserved_ref", "This ref is the ID of an existing item.")
+        } else {
+            Reject::invalid("duplicate_ref", "Give each new item its own ref.")
+        })
+    }
+
+    pub fn name(&mut self, name: &str, id: &str) {
+        self.known.insert(name.to_owned(), id.to_owned());
+        self.unclear.remove(name);
+    }
+}
+
 pub(super) fn fact_count(topic: &Topic) -> usize {
     topic
         .related

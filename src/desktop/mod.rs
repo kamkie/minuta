@@ -1,5 +1,6 @@
 //! Native Minuta window. Backend work stays on Tokio, all view mutations stay on GPUI.
 mod actions;
+mod agent;
 mod agent_tools;
 mod assistant;
 mod astra_review;
@@ -102,6 +103,10 @@ struct Preferences {
     use_qa: bool,
     auto_repair: bool,
     astra_live_delta: bool,
+    // Astra Agent. Older builds ignore these and read its mode as After Stop.
+    agent_context_dir: Option<PathBuf>,
+    agent_web_search: crate::quality::WebSearch,
+    agent_audio: agent::AgentAudio,
     astra_after_stop: BTreeMap<String, bool>,
     astra_codex: std::collections::BTreeSet<String>,
     astra_rolling: std::collections::BTreeSet<String>,
@@ -142,6 +147,9 @@ impl Default for Preferences {
             use_qa: true,
             auto_repair: true,
             astra_live_delta: false,
+            agent_context_dir: None,
+            agent_web_search: Default::default(),
+            agent_audio: Default::default(),
             astra_after_stop: BTreeMap::new(),
             astra_codex: Default::default(),
             astra_rolling: Default::default(),
@@ -641,6 +649,7 @@ impl Desktop {
             cx.observe(&v.areas[name], |_, _, cx| cx.notify()).detach();
         }
         v.refresh(window, cx);
+        v.refresh_sources(window, cx);
         if !cfg!(test) {
             v.click(A::Check, window, cx);
         }

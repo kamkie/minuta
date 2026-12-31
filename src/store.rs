@@ -7,7 +7,15 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
-#[derive(Serialize, Deserialize)]
+/// A Codex thread that outlives the recording. Minuta never deletes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexThread {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub title: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 pub struct Meeting {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_meeting: bool,
@@ -18,6 +26,32 @@ pub struct Meeting {
     pub context: String,
     pub duration: u64,
     pub manual: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_thread_cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_thread_title: Option<String>,
+}
+
+impl Meeting {
+    pub fn codex_thread(&self) -> Option<CodexThread> {
+        // The ID becomes part of a link that Windows opens.
+        let id = self.codex_thread_id.as_ref().filter(|id| {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })?;
+        Some(CodexThread {
+            id: id.clone(),
+            cwd: self.codex_thread_cwd.clone().unwrap_or_default(),
+            title: self.codex_thread_title.clone().unwrap_or_default(),
+        })
+    }
+
+    pub fn set_codex_thread(&mut self, thread: &CodexThread) {
+        self.codex_thread_id = Some(thread.id.clone());
+        self.codex_thread_cwd = Some(thread.cwd.clone());
+        self.codex_thread_title = Some(thread.title.clone());
+    }
 }
 
 pub fn folder(root: &Path, id: &str) -> Result<PathBuf> {
@@ -1452,6 +1486,7 @@ mod tests {
             language: "pl".into(),
             context: String::new(),
             manual: String::new(),
+            ..Default::default()
         };
         let header = "# Session\r\n\r\n01.01.2026 00:00 · 1 min 0 s\r\n\r\n## Szacowany koszt API\r\n\r\n- 0.02 USD\r\n\r\n";
         let original = format!("{header}## TL;DR\r\n\r\nEdited outside Minuta.\r\n");
@@ -1665,6 +1700,7 @@ mod tests {
                 context: String::new(),
                 duration: 25000,
                 manual: "Private draft".into(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1708,6 +1744,7 @@ mod tests {
                 context: "Kontekst projektu".into(),
                 duration: 23000,
                 manual: "Moja notatka".into(),
+                ..Default::default()
             },
         )
         .unwrap();

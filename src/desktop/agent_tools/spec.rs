@@ -203,10 +203,90 @@ pub(in crate::desktop) fn functions() -> Vec<ToolSpec> {
     catalog().into_iter().map(ToolSpec::Function).collect()
 }
 
-/// The catalog for a persisted thread, next to that thread's other tools.
+/// The only tool of the isolated audio lane.
+pub(in crate::desktop) fn editor() -> Vec<ToolSpec> {
+    catalog()
+        .into_iter()
+        .filter(|f| f.name == TRANSCRIPT)
+        .map(ToolSpec::Function)
+        .collect()
+}
+
+/// One operation of the structured update. Strict output needs every property
+/// to be required, so an optional field accepts null.
+fn operation(properties: &Value, op: &str, required: &[&str], optional: &[&str]) -> Value {
+    let mut fields = json!({"op":{"type":"string","enum":[op]}});
+    let mut names = vec!["op"];
+    for name in required {
+        fields[*name] = properties[*name].clone();
+        names.push(name);
+    }
+    for name in optional {
+        let field = if *name == "ref" {
+            text("Your short name for the new item, such as new-1.")
+        } else {
+            properties[*name].clone()
+        };
+        fields[*name] = json!({"anyOf":[field,{"type":"null"}]});
+        names.push(name);
+    }
+    json!({"type":"object","properties":fields,"required":names,"additionalProperties":false})
+}
+
+/// The final message of one live turn on a persisted thread. The operations are
+/// the ones of the tools above, applied by the same engine. Captions can be
+/// corrected here only when no other agent does it.
+pub(in crate::desktop) fn update(captions: bool) -> Value {
+    let list = |tool: &Value, build: &dyn Fn(&Value) -> Vec<Value>| {
+        let properties = &tool["properties"]["ops"]["items"]["properties"];
+        json!({"type":"array","maxItems":super::MAX_OPS,"items":{"anyOf":build(properties)}})
+    };
+    let mut fields = json!({
+        "summary_line":text("One plain sentence for the reader of this thread."),
+        "board_ops":list(&board(), &|p| vec![
+            operation(p, "create_topic", &["title"], &["summary","ref"]),
+            operation(p, "update_topic", &["topic_id"], &["title","status","summary"]),
+            operation(p, "split_topic", &["source_topic_id","new_title","move_entry_ids"], &["new_summary","ref"]),
+            operation(p, "merge_topics", &["source_topic_ids","target_topic_id"], &["combined_title"]),
+            operation(p, "add_fact", &["topic_id","kind","text","turn_id","quote"], &["replaces_entry_id","owner","deadline"]),
+            operation(p, "open_question", &["topic_id","text","intent","turn_ids"], &["known","gaps","ref"]),
+            operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent"]),
+        ]),
+        "note_ops":list(&note(), &|p| vec![
+            operation(p, "set_title", &["title"], &[]),
+            operation(p, "set_tldr", &["markdown"], &[]),
+            operation(p, "upsert_section", &["section_id","heading","markdown"], &["after_section_id"]),
+            operation(p, "remove_section", &["section_id"], &[]),
+        ]),
+        "hint_ops":list(&hint(), &|p| vec![
+            operation(p, "show", &["kind","text","why","intent"], &["topic_id","subject","requested","request_turn_id","qa","importance","merge_targets"]),
+            operation(p, "resolve", &["hint_id","turn_id","quote","resolution"], &[]),
+        ])
+    });
+    if captions {
+        fields["transcript_ops"] = list(&transcript(), &|p| {
+            vec![
+                operation(
+                    p,
+                    "correct",
+                    &["turn_id", "heard", "likely", "reason", "confidence"],
+                    &["vocabulary"],
+                ),
+                operation(p, "resegment", &["turn_ids", "rows"], &[]),
+            ]
+        });
+    }
+    let names = fields
+        .as_object()
+        .map(|f| f.keys().cloned().collect::<Vec<_>>());
+    json!({"type":"object","properties":fields,"required":names,"additionalProperties":false})
+}
+
+/// The catalog with a namespace, for a thread that also has other tools. The
+/// persisted meeting thread carries none, so it also works without Minuta.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "Persisted threads have no production caller yet")
+    expect(dead_code, reason = "Persisted threads register no Minuta tools")
 )]
 pub(in crate::desktop) fn tools() -> Vec<ToolSpec> {
     vec![ToolSpec::Namespace {

@@ -126,6 +126,7 @@ fn task_label(mode: &str) -> &str {
     t(match mode {
         "memory" => "Live analysis · Topics and Hints",
         "hint" => "Hints",
+        "corrections" => "Live audio corrections",
         "summary" => "Live notes",
         "proofread" => "Transcript proofreading",
         "reinterpret_live" | "reinterpret" => "Selected turn review",

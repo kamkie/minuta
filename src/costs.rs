@@ -254,7 +254,9 @@ impl ModelCosts {
         let mut accounted = 0.;
         for (mode, usd, missing, calls, plan_calls, plan) in tasks {
             let group = match mode {
-                "memory" | "hint" | "ask" | "summary" | "reinterpret_live" => &mut costs.live,
+                "memory" | "corrections" | "hint" | "ask" | "summary" | "reinterpret_live" => {
+                    &mut costs.live
+                }
                 "reinterpret" => &mut costs.other,
                 "final" | "digest" | "proofread" => &mut costs.final_note,
                 "followup" => &mut costs.followup,

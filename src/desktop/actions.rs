@@ -47,6 +47,13 @@ pub(super) enum UiAction {
     DismissReview,
     AstraAfterStop(String),
     AstraNotes(String),
+    AgentFolder,
+    AgentFolderClear,
+    AgentSearch(String),
+    AgentAudio(String),
+    SkipTurn,
+    OpenThread,
+    CopyThread,
     Add(usize),
     Toggle(Flag),
     Teams,
@@ -885,6 +892,7 @@ impl Desktop {
                     }
                     v.clear(w, cx);
                     v.session.private_meeting = m.private_meeting;
+                    v.session.codex_thread = m.codex_thread();
                     v.id = Some(id);
                     v.meter = json!({"ms":m.duration,"costs":saved.document.costs});
                     v.set("title", m.title, w, cx);
@@ -935,6 +943,7 @@ impl Desktop {
         self.session = MeetingSession {
             mode: old.mode,
             private_meeting: old.private_meeting,
+            codex_thread: old.codex_thread,
             voice_entries: old.voice_entries,
             files: old.files,
             failed_questions: old.failed_questions,
@@ -970,6 +979,10 @@ impl Desktop {
                 self.select_panel(Page::Models, w, cx);
             }
             return Err(reason);
+        }
+        let agent = self.agent_mode(cx);
+        if agent {
+            self.check_agent()?;
         }
         self.persist(cx)?;
         self.backend.echo.store(
@@ -1031,7 +1044,10 @@ impl Desktop {
                     v.ui.picker.clear();
                     v.begin_session();
                     v.session.rolling_audio = rolling;
-                    if listen {
+                    if agent {
+                        v.start_agent(w, cx);
+                        v.open_agent(w, cx);
+                    } else if listen {
                         if v.delta_live() {
                             v.start_delta(w, cx);
                         } else {
@@ -1074,6 +1090,7 @@ impl Desktop {
         self.session.saved_manual = Some(manual.clone());
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
+        self.limit_editor();
         self.end_talk(true, cx);
         for h in &mut self.hints {
             if !h.hidden && !h.pinned {
@@ -1994,6 +2011,13 @@ impl Desktop {
                     .insert("astra_notes".into(), arg);
                 self.persist(cx)?;
             }
+            A::AgentFolder
+            | A::AgentFolderClear
+            | A::AgentSearch(_)
+            | A::AgentAudio(_)
+            | A::SkipTurn
+            | A::OpenThread
+            | A::CopyThread => self.agent_command(action, idle, w, cx)?,
             A::AstraAfterStop(arg) if idle && self.mode() == Mode::Custom => {
                 self.ui.menu.clear();
                 let account = self.prefs.account.clone();

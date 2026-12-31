@@ -812,6 +812,7 @@ async fn resume_rejects_active_writer_and_releases_unverified_threads() {
     let options = options(&cwd);
     let client = async {
         assert_eq!(rpc.resume("a", &options).await, Err(Fault::ActiveWriter));
+        assert_eq!(rpc.resume("a", &options).await, Err(Fault::Missing));
         assert_eq!(
             rpc.resume("a", &options).await,
             Err(Fault::Verification {
@@ -824,6 +825,9 @@ async fn resume_rejects_active_writer_and_releases_unverified_threads() {
         peer.config(&cwd).await;
         let req = peer.request("thread/resume").await;
         peer.send(json!({"id":req["id"],"error":{"code":-32600,"message":"thread already has an active writer"}})).await;
+        peer.config(&cwd).await;
+        let req = peer.request("thread/resume").await;
+        peer.send(json!({"id":req["id"],"error":{"code":-32600,"message":"no rollout found for thread id a"}})).await;
         peer.config(&cwd).await;
         let mut bad = started(&cwd);
         bad["sandbox"]["networkAccess"] = json!(true);

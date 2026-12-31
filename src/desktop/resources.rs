@@ -414,6 +414,39 @@ pub(super) fn t(key: &str) -> &str {
         "Astra edits individual captions, topics, hints and note sections. When off, each update rewrites the whole note." => {
             "Astra poprawia pojedyncze napisy, tematy, podpowiedzi i sekcje notatki. Po wyłączeniu każda aktualizacja pisze całą notatkę od nowa."
         }
+        "Context folder" => "Folder kontekstu",
+        "The meeting's own folder" => "Folder tego spotkania",
+        "Choose folder" => "Wybierz folder",
+        "Clear" => "Wyczyść",
+        "No AGENTS.md in this folder" => "Brak AGENTS.md w tym folderze",
+        "Instructions" => "Instrukcje",
+        "Web search" => "Wyszukiwanie w sieci",
+        "Astra sends search queries based on the meeting to the web." => {
+            "Astra wysyła do sieci zapytania oparte na treści spotkania."
+        }
+        "Live audio corrections" => "Korekty z nagrania na żywo",
+        "From audio, in a separate session" => "Z nagrania, w osobnej sesji",
+        "Text only" => "Tylko tekst",
+        "One thread follows the captions and corrects them from context. No audio is sent." => {
+            "Jeden wątek śledzi napisy i poprawia je na podstawie kontekstu. Dźwięk nie jest wysyłany."
+        }
+        "A temporary Codex session receives speech clips and corrects captions. The saved thread stays text-only." => {
+            "Tymczasowa sesja Codex dostaje fragmenty mowy i poprawia napisy. Zapisany wątek zawiera tylko tekst."
+        }
+        "The thread stays in Codex history on this PC (~/.codex) and in Codex Desktop. Deleting the meeting in Minuta leaves it there." => {
+            "Wątek zostaje w historii Codex na tym komputerze (~/.codex) i w Codex Desktop. Usunięcie spotkania w Minucie go nie usuwa."
+        }
+        "Astra cannot edit files during the meeting. On Windows this mode doesn't limit reading to the chosen folder and doesn't block network access by commands." => {
+            "Podczas spotkania Astra nie może zmieniać plików. W systemie Windows ten tryb nie ogranicza odczytu do wybranego folderu ani nie blokuje poleceniom dostępu do sieci."
+        }
+        "Uses the ChatGPT plan signed in to Codex. Unavailable in private meetings." => {
+            "Korzysta z planu ChatGPT zalogowanego w Codex. Niedostępne w spotkaniach prywatnych."
+        }
+        "Codex thread" => "Wątek Codex",
+        "Copy thread ID" => "Kopiuj ID wątku",
+        "Codex thread ID copied" => "Skopiowano ID wątku Codex",
+        "Open in Codex" => "Otwórz w Codex",
+        "Skip this update" => "Pomiń tę aktualizację",
         "Check and repair the transcript" => "Sprawdzaj i poprawiaj transkrypcję",
         "Selected audio goes to gpt-transcribe during and after recording. Automatic analysis also proofreads the transcript. Additional usage applies." => {
             "Wybrane fragmenty audio trafiają do gpt-transcribe w trakcie nagrania i po nim. Automatyczna analiza obejmuje też korektę tekstu. Powoduje to dodatkowe zużycie."

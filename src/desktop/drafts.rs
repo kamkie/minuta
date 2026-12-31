@@ -14,6 +14,7 @@ pub(super) struct Drafts {
     pub listener: Option<crate::quality::Listener>,
     /// Tool-driven Astra Live. None uses full snapshots.
     pub delta: Option<delta::DeltaLive>,
+    pub agent: Option<agent::AgentLive>,
     pub title: Option<String>,
     next: u64,
     failures: u32,
@@ -74,6 +75,7 @@ impl Desktop {
             Some("audio") => "audio",
             Some("live") => "live",
             Some("session") => "session",
+            Some("agent") => "agent",
             _ => "after",
         }
     }

@@ -1367,7 +1367,14 @@ impl Desktop {
             .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
     fn astra_progress(&self) -> String {
-        let state = if let Some(reply) = self.streams.get("memory") {
+        let name = if self.agent().is_some() {
+            "Astra Agent"
+        } else {
+            "Astra Live"
+        };
+        let state = if let Some(activity) = self.agent_activity() {
+            activity
+        } else if let Some(reply) = self.streams.get("memory") {
             let elapsed = reply.started.elapsed().as_secs();
             let updating = tr("Updating note", "Aktualizuję notatkę");
             format!("{updating} · {elapsed} s")
@@ -1392,9 +1399,9 @@ impl Desktop {
         if let Some(ms) = self.session.drafts.updated_ms {
             let at = clock(ms);
             let updated = tr("Last update", "Ostatnia aktualizacja");
-            format!("Astra Live · {state} · {updated} {at}")
+            format!("{name} · {state} · {updated} {at}")
         } else {
-            format!("Astra Live · {state}")
+            format!("{name} · {state}")
         }
     }
 
@@ -1481,15 +1488,29 @@ impl Desktop {
         }
         if show_astra {
             let label = self.astra_progress();
-            head = head.child(
-                self.small(label.clone())
-                    .id("astra-live-progress")
-                    .test_support()
-                    .aria_label(label)
-                    .h(px(22.))
-                    .truncate()
-                    .text_color(c.primary),
-            );
+            let progress = self
+                .small(label.clone())
+                .id("astra-live-progress")
+                .test_support()
+                .aria_label(label)
+                .h(px(22.))
+                .truncate()
+                .text_color(c.primary);
+            head = if self.agent().is_some_and(crate::quality::Agent::running) {
+                head.child(
+                    row()
+                        .gap_1p5()
+                        .h(px(22.))
+                        .child(progress.flex_1().min_w_0())
+                        .child(
+                            self.control(A::SkipTurn, t("Skip this update"), false, true, cx)
+                                .h(px(22.))
+                                .child(t("Skip")),
+                        ),
+                )
+            } else {
+                head.child(progress)
+            };
             header_height += 22.;
         }
         let mut panes = div()
@@ -1696,6 +1717,7 @@ impl Desktop {
                             .child(t("Resume")),
                     ),
             )
+            .children(self.thread_controls(cx))
             .child(self.bill(width, cx).0);
         use gpui_kit::component::tab::{Tab as PageTab, TabBar};
         let pages = [
