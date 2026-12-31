@@ -3761,6 +3761,40 @@ fn backlog(dir: &Path) -> (Vec<String>, Vec<TranscriptTurn>) {
 }
 
 #[gpui_kit::test]
+fn snapshot_timeout_while_the_view_is_busy_is_transient(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    f.rt.block_on(server.persist());
+    spin(&f);
+    // Let Tokio reach the deadline without polling the view.
+    act(&f, cx, |v, _, _| {
+        let err = f.rt.block_on(async {
+            tokio::time::pause();
+            let result = agent
+                .command(
+                    &v.backend,
+                    &dir,
+                    ID,
+                    crate::quality::Command {
+                        words: "Review lunch.".into(),
+                        clip: None,
+                    },
+                )
+                .await;
+            tokio::time::resume();
+            result.err().unwrap()
+        });
+        assert!(
+            matches!(err, crate::notes::Failure::Transient(_)),
+            "{}",
+            err.message()
+        );
+    });
+    end(&f, cx, agent);
+    assert!(f.rt.block_on(server.receive()).is_none());
+}
+
+#[gpui_kit::test]
 fn replacement_context_reaches_the_first_question_command_or_update(
     cx: &mut gpui_kit::TestAppContext,
 ) {

@@ -1808,7 +1808,7 @@ impl Agent {
             .map_err(|_| closed())?;
         let delta = timeout(APPLY_LIMIT, recv)
             .await
-            .map_err(|_| closed())?
+            .map_err(|_| transport(astra_codex::deadline()))?
             .map_err(|_| closed())?;
         if !delta["state"].is_object() {
             return Err(closed());
