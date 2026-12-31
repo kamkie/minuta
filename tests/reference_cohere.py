@@ -1,0 +1,188 @@
+"""Replay AUTO, contiguous AUTO context and an independent language retry."""
+
+from collections import Counter, defaultdict
+from importlib.metadata import version
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bilingual
+from reference_replay import arguments, decision, groups, measure, prepare
+
+
+def safe(s):
+    blocked = {"overlap", "mixed", "manual", "conflict", "interruption"}
+    return (s["language"] not in bilingual.UNCLEAR and not blocked.intersection(s.get("tags", []))
+            and not s.get("manual_speaker")
+            and all(name == s["speaker"] for _, _, name in s.get("activity", []))
+            and all(name == s["speaker"] for name in s.get("word_speakers", [])))
+
+
+def context(spans, i):
+    """Use one adjacent, annotated part of the same utterance, preferring past audio."""
+    s = spans[i]
+    for j in (i - 1, i + 1):
+        if not 0 <= j < len(spans):
+            continue
+        other = spans[j]
+        if not safe(other) or any(s[k] != other[k] for k in (
+                "meeting", "channel", "speaker", "language", "wav", "track", "origin_ms")):
+            continue
+        left, right = (other, s) if j < i else (s, other)
+        if (left["end_ms"] == right["start_ms"] and "switch_from" not in right
+                and right["end_ms"] - left["start_ms"] <= 8000):
+            return dict(s, start_ms=left["start_ms"], end_ms=right["end_ms"])
+    return None
+
+
+def decode(speech, clip, target, language=None):
+    import numpy as np
+    # Same integer downmix, one-second padding and timestamp request as cohere.py.
+    audio = np.frombuffer(bilingual.pcm16(clip), dtype="<i2").astype(np.float32) / 32768
+    if len(audio) < 16000:
+        audio = np.pad(audio, (0, 16000 - len(audio)))
+    timed = clip is not target or len(audio) == 8 * 16000
+    result = speech.run(audio, timestamps="word" if timed else "none", language=language)
+    if clip is target:
+        return result.text
+    return owned_text(result, clip, target)
+
+
+def owned_text(result, clip, target):
+    # Unreliable ownership at the splice cannot replace AUTO.
+    if not result.words or bilingual.tokens(result.text) != bilingual.tokens(
+            " ".join(w.text for w in result.words)):
+        raise ValueError("incomplete context timing")
+    selected = []
+    last = clip["start_ms"]
+    for word in result.words:
+        a, b = clip["start_ms"] + word.t0_ms, clip["start_ms"] + word.t1_ms
+        if not last <= a < b <= clip["end_ms"]:
+            raise ValueError("invalid context timing")
+        last = a
+        if a < target["end_ms"] and b > target["start_ms"]:
+            if a < target["start_ms"] or b > target["end_ms"]:
+                raise ValueError("word crosses splice")
+            selected.append(word.text.strip())
+    return " ".join(selected)
+
+
+def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
+    s = spans[i]
+    row = dict(id=s["id"], text=auto, wall_ms=0, cpu_ms=0, lookahead_ms=0)
+    if s["end_ms"] - s["start_ms"] >= 3000:
+        return dict(row, status="long_control")
+    if not safe(s):
+        return dict(row, status="protected")
+    lang, clip = None, s
+    if mode == "context":
+        clip = context(spans, i)
+        if not clip:
+            return dict(row, status="no_context")
+        row.update(lookahead_ms=clip["end_ms"] - s["end_ms"], clip=[clip["start_ms"], clip["end_ms"]])
+    else:
+        row["deadline_ms"] = s["end_ms"] + auto_ms
+        lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
+        if not lang or lang not in supported:
+            return dict(row, status="abstained")
+        row["requested_language"] = lang
+    try:
+        text = measure(row, lambda: run(clip, s, lang))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return dict(row, status="failed", failure=type(exc).__name__)
+    if not text.strip():
+        return dict(row, status="empty")
+    return dict(row, text=text, status="retried")
+
+
+def compare(s, base, candidate):
+    old, new = bilingual.tokens(base), bilingual.tokens(candidate)
+    ref = bilingual.transcript(s, s["start_ms"], s["end_ms"])
+    if ref is None:
+        return {"outcome": "unscored"}
+    a, b = bilingual.errors(ref, old), bilingual.errors(ref, new)
+    outcome = ("helped" if b < a else "hurt" if b > a else
+               "unchanged" if base == candidate else "changed_tie")
+    return dict(outcome=outcome, auto_errors=a, errors=b,
+                omitted=bool(ref and not new), auto_omitted=bool(ref and not old),
+                missing_tokens=sum((Counter(ref) - Counter(new)).values()),
+                extra_tokens=sum((Counter(new) - Counter(ref)).values()))
+
+
+def summary(rows):
+    return dict(rows=len(rows), status=Counter(r["status"] for r in rows),
+                evidence=Counter(r["evidence"] for r in rows if "evidence" in r),
+                outcomes=Counter(r["outcome"] for r in rows),
+                retried_outcomes=Counter(r["outcome"] for r in rows if r["status"] == "retried"),
+                review_ids=[r["id"] for r in rows if r["changed"]],
+                **{k: round(sum(r.get(k, 0) for r in rows), 3) for k in
+                   ("auto_errors", "errors", "auto_omitted", "omitted", "missing_tokens",
+                    "extra_tokens", "wall_ms", "cpu_ms", "lookahead_ms")})
+
+
+def serial_cost(spans, auto, rows):
+    """Model a single FIFO decoder. Final requests win ties with retries."""
+    events = defaultdict(list)
+    for s, base, extra in zip(spans, auto, rows, strict=True):
+        requests = events[s["meeting"]]
+        requests.append((s["end_ms"], 0, base["wall_ms"]))
+        if extra is not base and extra["wall_ms"]:
+            requests.append((s["end_ms"] + extra["lookahead_ms"], 1, extra["wall_ms"]))
+    result = {}
+    for meeting, requests in events.items():
+        baseline = finish = 0
+        waits = []
+        for at, retrying, duration in sorted(requests, key=lambda x: x[:2]):
+            finish = max(finish, at) + duration
+            if not retrying:
+                baseline = max(baseline, at) + duration
+                waits.append(round(finish - baseline, 3))
+        result[meeting] = dict(added_final_wait_ms=waits, added_drain_ms=round(finish - baseline, 3))
+    return result
+
+
+def replay(spans, decisions, supported, run):
+    variants = {"auto": [], "context": [], "explicit": []}
+    for i, s in enumerate(spans):
+        baseline = dict(id=s["id"], status="auto")
+        text = measure(baseline, lambda: run(s, s, None))
+        baseline["text"] = text
+        for mode, rows in variants.items():
+            row = baseline if mode == "auto" else retry(
+                spans, i, text, mode, decisions, supported, run, baseline["wall_ms"])
+            row.update(compare(s, text, row["text"]), changed=row["text"] != text)
+            rows.append(row)
+        print(f"{i+1}/{len(spans)} {s['id']}", flush=True)
+    return variants
+
+
+def main():
+    args = arguments(__doc__).parse_args()
+    spans, decisions, metadata = prepare(args)
+    root = args.runtime.resolve()
+    native = root / "transcribe-native-windows-x86_64-cpu-vulkan"
+    os.environ["TRANSCRIBE_LIBRARY"] = str(native / "transcribe.dll")
+    with os.add_dll_directory(str(native)):
+        import numpy as np
+        import transcribe_cpp as tc
+        tc.set_log_callback(lambda *_: None)
+        backend = "vulkan" if any(d.kind == "vulkan" for d in tc.backends()) else "cpu"
+        with tc.Model(root / "cohere.gguf", backend=backend) as model, model.session(n_threads=4) as speech:
+            speech.run(np.zeros(16000, dtype=np.float32), timestamps="none")
+            supported = model.capabilities.languages
+            metadata["settings"].update(backend=backend, threads=4, languages=supported,
+                                        deadline="span end + measured AUTO wall_ms",
+                                        transcribe_cpp=version("transcribe_cpp"),
+                                        model_sha256=bilingual.file_hash(root / "cohere.gguf"))
+            variants = replay(spans, decisions, supported, lambda *args: decode(speech, *args))
+    for mode, rows in variants.items():
+        bilingual.write_json(args.output / (mode + ".json"),
+                             dict(metadata, variant=mode, predictions=rows,
+                                  serial_estimate=serial_cost(spans, variants["auto"], rows),
+                                  paired={k: summary(v) for k, v in groups(spans, rows)},
+                                  scores=bilingual.score(spans, rows)))
+
+
+if __name__ == "__main__":
+    main()
