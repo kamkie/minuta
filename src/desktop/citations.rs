@@ -72,6 +72,18 @@ impl<'a> Citations<'a> {
                 }
                 return self.positions.get(&target).copied();
             }
+            // If this turn first gained the words in its current caption,
+            // a citation of this turn can only refer to that occurrence.
+            if source.visible().contains(quote)
+                && !source.raw_text.contains(quote)
+                && !source.display_text.contains(quote)
+                && !source
+                    .prior_evidence
+                    .iter()
+                    .any(|text| text.contains(quote))
+            {
+                return Some(i);
+            }
             if group
                 .iter()
                 .filter(|r| r.display_text.contains(quote))
@@ -81,8 +93,8 @@ impl<'a> Citations<'a> {
                 return None;
             }
         }
-        // A later correction or Undo may have changed the word stream.
-        // Even a match on the cited row must be unique among contributors.
+        // After a correction or Undo, a quote from an earlier reading
+        // needs a unique visible match among its contributors.
         let mut target = None;
         let quote = quote.to_lowercase();
         for ids in current.into_iter().chain(prior) {
