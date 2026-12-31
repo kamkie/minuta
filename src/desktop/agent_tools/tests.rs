@@ -3404,6 +3404,12 @@ fn timeline_citations_keep_ranges_and_hyphenated_words_intact() {
     let sources = crate::desktop::citations::Citations::new(&live.rows);
     for (input, expected) in [
         ("- [[t1:5]]–10 minutes", "- 00:00–00:01 · 5–10 minutes"),
+        ("$[[t1:5]]–10 million", "00:00–00:01 · $5–10 million"),
+        ("three-[[t1:years]]-old", "00:00–00:01 · three-years-old"),
+        ("[[t1:5]].5 minutes", "00:00–00:01 · 5.5 minutes"),
+        ("[[t1:5]]% share", "00:00–00:01 · 5% share"),
+        ("It took [[t1:5]]!", "It took 5 (00:00–00:01)!"),
+        ("Pay €[[t1:5]], please.", "Pay €5 (00:00–00:01), please."),
         (
             "- [[t1:three]]-year plan",
             "- 00:00–00:01 · three-year plan",

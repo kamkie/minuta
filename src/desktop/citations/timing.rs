@@ -271,14 +271,38 @@ impl Citations<'_> {
             }
             let slot = details && interval.is_some() && timestamp_slot(&out, tail, quote);
             let inline = !quote.is_empty() && !slot;
-            // Keep a range or hyphenated word intact when the quote begins it.
+            // If the quote continues into a unit, decimal or compound word,
+            // put the time before the whole token, including any currency sign.
+            let suffix = tail.split(char::is_whitespace).next().unwrap_or_default();
             let attached = inline
-                && tail
-                    .trim_start_matches(['*', '_'])
-                    .starts_with(['-', '–', '—']);
+                && suffix.chars().any(|c| {
+                    !matches!(
+                        c,
+                        '.' | ','
+                            | ';'
+                            | ':'
+                            | '?'
+                            | '!'
+                            | ')'
+                            | ']'
+                            | '}'
+                            | '"'
+                            | '\''
+                            | '”'
+                            | '’'
+                            | '…'
+                            | '。'
+                            | '，'
+                            | '！'
+                            | '？'
+                            | '*'
+                            | '_'
+                            | '`'
+                    )
+                });
             if attached && let Some(time) = interval {
-                out.push_str(&time.label());
-                out.push_str(" · ");
+                let prefix = out.rsplit(char::is_whitespace).next().unwrap_or_default();
+                out.insert_str(out.len() - prefix.len(), &format!("{} · ", time.label()));
             }
             if inline {
                 for c in quote.chars() {
