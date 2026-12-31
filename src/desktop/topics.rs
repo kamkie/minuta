@@ -10,7 +10,49 @@ struct Proof<'a> {
     facts: Vec<&'a str>,
 }
 
+// Keep the original indices for transcript jump controls, even when some
+// records don't contain a quotation.
+fn history_sources(item: &store::Topic) -> impl Iterator<Item = (usize, &Value, &str)> {
+    ["question", "asked", "evidence", "timeline"]
+        .iter()
+        .filter_map(|k| item.fields.get(*k))
+        .flat_map(|v| {
+            v.as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(v))
+        })
+        .chain(
+            item.questions
+                .iter()
+                .flat_map(|q| q.sources.iter().chain(q.answer.iter())),
+        )
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let quote = r["quote"].as_str().or_else(|| r["text"].as_str())?;
+            Some((i, r, quote))
+        })
+}
+
 impl Desktop {
+    pub(super) fn has_topic_evidence(&self) -> bool {
+        // A quotation always appears, even if its link went stale. Only a
+        // blank quote needs a visible turn to contribute to the timeline.
+        let usable = |quote: &str, id: Option<u64>| {
+            !quote.trim().is_empty()
+                || id
+                    .and_then(|id| store::TranscriptTurn::presentation_index(&self.turns, id))
+                    .is_some_and(|i| i < self.lines.len())
+        };
+        self.topics.topics.iter().any(|item| {
+            !item.quote.trim().is_empty()
+                || item
+                    .related
+                    .iter()
+                    .any(|f| usable(&f.quote, Some(f.turn_id)))
+                || history_sources(item).any(|(_, r, quote)| usable(quote, r["turn_id"].as_u64()))
+        })
+    }
+
     pub(super) fn topics_view(&self, cx: &Context<Self>) -> Div {
         column()
             .gap_2()
@@ -1037,24 +1079,7 @@ impl Desktop {
                 details = details.child(self.private_thread(&key, indices, cx));
             }
             details = details.child(self.topic_opportunities(&sources, &key, expanded, open, cx));
-            for (i, r) in ["question", "asked", "evidence", "timeline"]
-                .iter()
-                .filter_map(|k| item.fields.get(*k))
-                .flat_map(|v| {
-                    v.as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_else(|| std::slice::from_ref(v))
-                })
-                .chain(
-                    item.questions
-                        .iter()
-                        .flat_map(|q| q.sources.iter().chain(q.answer.iter())),
-                )
-                .enumerate()
-            {
-                let Some(quote) = r["quote"].as_str().or_else(|| r["text"].as_str()) else {
-                    continue;
-                };
+            for (i, r, quote) in history_sources(item) {
                 let revisions = if let Some(index) = sources.proof(r) {
                     let proof = proofs.entry(index).or_insert_with(|| Proof {
                         scope: format!("topic-{n}/proof-{}/", i + 1),

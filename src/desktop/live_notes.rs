@@ -118,8 +118,11 @@ fn highlights<'a>(
 
 // The overview and details of a live draft. A layer without anything below its
 // headings counts as missing.
-fn working_layers(text: &str) -> (Option<String>, Option<String>) {
-    let (overview, details) = text
+fn working_layers(
+    text: &str,
+    has_topic_evidence: impl FnOnce() -> bool,
+) -> (Option<String>, Option<String>) {
+    let (intro, details) = text
         .trim_start()
         .strip_prefix(store::DETAIL_MARKER)
         .map_or_else(|| store::note_parts(text), |details| ("", details));
@@ -128,10 +131,28 @@ fn working_layers(text: &str) -> (Option<String>, Option<String>) {
             .replace(store::NOTE_MARKER, "")
             .replace(store::DETAIL_MARKER, "");
         text.lines()
-            .any(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
             .then_some(text)
     };
-    (layer(overview), layer(details))
+    if details.is_empty() {
+        return (layer(intro), None);
+    }
+    // note_parts can move later sections of a long draft into Details.
+    // Only the explicit marker separates evidence from the working note.
+    let full = text
+        .split_once(store::DETAIL_MARKER)
+        .map_or(text, |(note, _)| note)
+        .trim();
+    let overview = layer(full);
+    if overview.is_some() && has_topic_evidence() {
+        return (overview, None);
+    }
+    let overview = if full == intro {
+        overview
+    } else {
+        layer(intro)
+    };
+    (overview, layer(details))
 }
 
 // GPUI runs frame callbacks before drawing. Give a newly opened panel
@@ -502,7 +523,9 @@ impl Desktop {
                 .writing
                 .then(|| self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
             let (overview, details) =
-                working_layers(&self.session.drafts.working().unwrap_or_default());
+                working_layers(&self.session.drafts.working().unwrap_or_default(), || {
+                    self.has_topic_evidence()
+                });
             if let Some(text) = overview {
                 body = body.child(
                     self.note_section(
@@ -564,16 +587,34 @@ mod tests {
             format!("{more}\n\n{details}"),
             format!("{note}\n\n{more}\n\n{details}"),
             format!("# Party plan\n\n{note}\n\n{more}\n\n{details}"),
+            format!("## TL;DR\n\n{note}\n\n  ### Menu\n\n{more}\n\n{details}"),
         ] {
-            let (overview, evidence) = working_layers(&text);
+            let (overview, evidence) = working_layers(&text, || unreachable!());
             assert_eq!(overview, None, "{text}");
             assert_eq!(evidence.unwrap().trim(), details);
         }
-        assert_eq!(working_layers(""), (None, None));
+        assert_eq!(working_layers("", || unreachable!()), (None, None));
         assert_eq!(
-            working_layers("Rice is ordered."),
+            working_layers("Rice is ordered.", || unreachable!()),
             (Some("Rice is ordered.".into()), None)
         );
+    }
+
+    #[test]
+    fn topic_evidence_keeps_all_working_sections_before_explicit_details() {
+        let intro = "We reviewed the lunch order. ".repeat(22);
+        let sections = "### Decisions\nRice is ordered.\n\n### Next steps\nAda will collect it.";
+        let note = format!("{}\n\n{sections}", intro.trim());
+        let evidence = "- 00:05 Ada confirms the order.";
+        let mixed = format!("{note}\n\n{}\n\n{evidence}", store::DETAIL_MARKER);
+        for draft in [&note, &mixed] {
+            assert_eq!(working_layers(draft, || true), (Some(note.clone()), None));
+            let (summary, fallback) = working_layers(draft, || false);
+            assert_eq!(summary.as_deref(), Some(intro.trim()));
+            let fallback = fallback.unwrap();
+            assert!(fallback.starts_with(sections));
+            assert_eq!(fallback.contains(evidence), draft == &mixed);
+        }
     }
 
     #[test]
