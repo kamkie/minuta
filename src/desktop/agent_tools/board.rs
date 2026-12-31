@@ -897,11 +897,14 @@ pub(super) fn apply(
                 "state":state,"known":known,"gaps":missing,"turn_id":turn_id,"quote":quote,
                 "speaker_independent":independent});
             let prior = &old.questions[n];
-            if prior
-                .answer
-                .as_ref()
-                .is_some_and(|a| a["turn_id"] != turn_id)
-                && (prior.state != state || prior.known != known || prior.gaps != missing)
+            // A correction may cite another passage of this very caption.
+            // Expanding or narrowing the same quotation is still a rewording.
+            if prior.answer.as_ref().is_some_and(|a| {
+                a["turn_id"] != turn_id
+                    || a["quote"]
+                        .as_str()
+                        .is_some_and(|old| !old.contains(quote) && !quote.contains(old))
+            }) && (prior.state != state || prior.known != known || prior.gaps != missing)
                 && can_clear_summary(&old, &owner)
             {
                 change["summary"] = json!("");

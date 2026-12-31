@@ -346,6 +346,18 @@ fn repeated_citation_through_either_alias_preserves_an_independent_answer() {
 }
 
 #[test]
+fn same_turn_correction_clears_the_summary_for_a_different_passage() {
+    let mut live = aligned(&["When?", "Friday, sorry, Monday."]);
+    let [a, _] = topics(&mut live);
+    let id = ask(&mut live, &a, "When?", "date", 1);
+    apply(&mut live, answer(&id, 2, "Friday"));
+    apply(&mut live, summary(&a, "Rollout is Friday"));
+    apply(&mut live, answer(&id, 2, "Monday"));
+    assert_eq!(live.topic(&a).detail, "Monday");
+    assert!(!live.topic(&a).fields.contains_key("summary"));
+}
+
+#[test]
 fn folded_answers_only_share_explicit_withdrawals() {
     for mode in ["withdraw", "source", "destination"] {
         let mut live = aligned(&["When?", "In 941", "In 942"]);
