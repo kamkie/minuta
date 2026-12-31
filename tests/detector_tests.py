@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import detectors as d
+import detector_pacing as pacing
 
 
 def span(**changes):
@@ -156,6 +157,34 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual([payload[i] for i in (4, 48009, 97214)], [0, 1, 1])
         self.assertEqual(latency, {"preview": [100], "final": [75, 50]})
         self.assertEqual(len(digest), 64)
+
+    def test_pacing_order_brackets_each_direction_and_omits_warmup(self):
+        order = list(pacing.schedule())
+        self.assertEqual(order[0], ("warmup", "off"))
+        self.assertEqual([i for i, (_, v) in enumerate(order) if v == "off"], [0, 1, 6, 7, 12])
+        self.assertEqual([v for _, v in order[2:6]], list(pacing.VARIANTS))
+        self.assertEqual([v for _, v in order[8:12]], list(reversed(pacing.VARIANTS)))
+
+    def test_noise_and_workload_screens(self):
+        def result(delay, ok=230, digest="same"):
+            rows = [dict(final=i < 34, status="ok" if i < ok else "dropped") for i in range(230)]
+            control = dict(cohere="cpu", cohere_threads=4, speaker_threads=8, packets=100,
+                           captions_sha256=digest, speakers_sha256="same", stop_ms=30,
+                           latency_ms=dict(preview=[delay] * 91, final=[delay] * 34))
+            return dict(settings=dict(split="tune", harness_sha256={}, threads=2, max_age_ms=500),
+                        fixture_sha256="f", controls=[control],
+                        summary=dict(status={}, workload=d.workload(rows)))
+
+        before = result(100)
+        for observed, after, expected in ((200, 149, "pass"), (200, 150, "inconclusive"),
+                                          (201, 102, "inconclusive"), (203, 102, "fail")):
+            trial = pacing.compare(result(observed), before, result(after))
+            self.assertEqual(trial["preview"]["outcome"], expected)
+            self.assertEqual(trial["outcome"], expected)
+        self.assertEqual(pacing.compare(result(100, 1), before, before)["outcome"],
+                         "insufficient detector work")
+        self.assertEqual(pacing.compare(result(100), before, result(100, digest="other"))["outcome"],
+                         "output mismatch")
 
     def test_speaker_clock_covers_gaps_and_excluded_or_mic_only_intervals(self):
         spans = [span(channel="mic", start_ms=12, end_ms=97), span(start_ms=125, end_ms=175),

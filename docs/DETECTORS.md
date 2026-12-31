@@ -30,21 +30,15 @@ Each detector gets the same mono 16 kHz PCM16 converted by the replay before Coh
 
 ## Measure contention
 
-Install [speaker detection](../speakers.ps1) as well. Choose a continuous meeting with both channels, system audio and enough turns over one second for previews. Run each variant serially under comparable machine load. Allow five times the meeting duration plus worker startup. Use a fresh directory per repeat.
+Install [speaker detection](../speakers.ps1) as well. Choose one continuous meeting with both channels, system audio and enough turns over one second for previews. Allow thirteen times its elapsed duration plus worker startups. Choose a fresh output directory.
 
 ```powershell
-$out = (New-Item -ItemType Directory _scratch/lid/load-1).FullName
-foreach ($variant in 'off','tiny','tiny-sliding','ecapa','ecapa-sliding') {
-    $options = @('--load','--assets',$assets,'--backend',($variant -split '-')[0])
-    if ($variant.EndsWith('-sliding')) { $options += '--sliding' }
-    python -I -B tests/detectors.py $fixture "$out/$variant.json" @options
-    if ($LASTEXITCODE) { throw "Inspect $variant before comparing runs" }
-    $run = Get-Content -Raw "$out/$variant.json" | ConvertFrom-Json
-    $run.controls | Select-Object cohere,packets,captions_sha256,speakers_sha256,stop_ms
-}
+python -I -B tests/detector_pacing.py $fixture _scratch/lid/load-1 --assets $assets
 ```
 
-`--load` paces the actual AUTO worker (four threads, CPU or Vulkan reported per meeting) and Nemotron (up to eight CPU threads) independently of a detector with one running and one queued request. It sends growing one-second preview prefixes and exact finalized spans. All variants send 50 ms system packets throughout the timeline, filling partial packets, excluded ranges and gaps with zeros. Each meeting starts fresh caption and speaker workers. The detector stays warm.
+Discard the initial disabled warm-up. The driver brackets Tiny whole, Tiny sliding, ECAPA whole and ECAPA sliding with disabled runs before and after. It repeats that bracket with the four candidates in reverse order. Each invocation starts fresh processes. `summary.json` reports both directions separately. For preview and final latency, compare each candidate p95 to both disabled p95s. Mark the phase inconclusive if the disabled values differ by at least 50 ms or the result crosses the 100 ms added-latency limit depending on the baseline. Compare Stop against both baselines with a 1,000 ms budget. Require consistent results across directions before drawing conclusions.
+
+`--load` paces the actual AUTO worker (four threads, CPU or Vulkan reported per meeting) and Nemotron (up to eight CPU threads) independently of a detector with one running and one queued request. It sends growing one-second preview prefixes and exact finalized spans. All variants send 50 ms system packets throughout the timeline, filling partial packets, excluded ranges and gaps with zeros.
 
 The replay requests Smart Turn on every final. Production requests it on finals after a pause. The replay sends every scheduled preview, while production coalesces previews under load. A slow CPU can therefore build an artificial queue here. The live WhisperX turn worker is absent. Silent gap packets keep the speaker clock running but do not reproduce the missing room audio.
 
