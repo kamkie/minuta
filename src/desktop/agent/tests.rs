@@ -416,8 +416,8 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
     let (tldr, body) = store::note_layers(overview);
     assert!(tldr.contains("The van arrives at noon."));
     assert!(body.contains("40 trays of salmon"));
-    assert!(details.contains("00:01–00:05 · Ada"));
-    assert!(details.contains("≈00:05 · Check the question."));
+    assert!(details.contains("00:01–00:05 · 40 trays of salmon · Ada"));
+    assert!(details.contains("≈00:05 · unverified wording · Check the question."));
     assert!(
         std::fs::read_to_string(dir.join("Minuta.md"))
             .unwrap()

@@ -3063,7 +3063,7 @@ fn timeline_citations_measure_only_the_supporting_physical_caption() {
     // The full caption starts 19.35 seconds early. The selected contributor
     // contains the number with 350 ms of rounding before and 880 ms after.
     let marker = "[[t1:420 square metres]] · Ada measured the eastern lot.";
-    let expected = "02:10–02:18 · Ada measured the eastern lot.";
+    let expected = "02:10–02:18 · 420 square metres · Ada measured the eastern lot.";
     let details = json!({"op":"upsert_section","layer":"details","section_id":"lot","heading":"Survey","markdown":marker});
     let reply = note(
         &mut live,
@@ -3400,7 +3400,7 @@ fn timeline_citations_report_malformed_sources_in_note_receipts() {
 
 #[test]
 fn timeline_citations_keep_ranges_and_hyphenated_words_intact() {
-    let live = aligned(&["5 minutes or three years"]);
+    let live = aligned(&["5 minutes or three years", "Ada will send the invoice"]);
     let sources = crate::desktop::citations::Citations::new(&live.rows);
     for (input, expected) in [
         ("- [[t1:5]]–10 minutes", "- 00:00–00:01 · 5–10 minutes"),
@@ -3416,6 +3416,17 @@ fn timeline_citations_keep_ranges_and_hyphenated_words_intact() {
         ),
         ("- [[t1:5]] · Ada said 5.", "- 00:00–00:01 · Ada said 5."),
         ("- [[t1:5]] — Ada said 5.", "- 00:00–00:01 — Ada said 5."),
+        ("- [[t1:5]] – 10 minutes", "- 00:00–00:01 · 5 – 10 minutes"),
+        ("- [[t1:5]] - 10 minutes", "- 00:00–00:01 · 5 - 10 minutes"),
+        ("- [[t1:5]] - 15 minutes", "- 00:00–00:01 · 5 - 15 minutes"),
+        (
+            "- [[t2:Ada will send the invoice]] — by Friday.",
+            "- 00:01–00:02 · Ada will send the invoice — by Friday.",
+        ),
+        (
+            "- [[t2:Ada will send the invoice]] · Ben objected.",
+            "- 00:01–00:02 · Ada will send the invoice · Ben objected.",
+        ),
     ] {
         assert_eq!(sources.details(input, &live.transcript), expected);
     }

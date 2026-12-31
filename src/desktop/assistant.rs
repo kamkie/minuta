@@ -3441,7 +3441,7 @@ mod tests {
                 v.complete_memory(sent, data.to_string(), None, cx);
                 assert_eq!(v.turns[0].visible(), "The area is 420 square metres.");
                 let draft = v.session.drafts.ready.as_ref().unwrap();
-                assert!(draft.text.ends_with("00:12–00:17 · Ada confirmed 420."), "{}", draft.text);
+                assert!(draft.text.ends_with("00:12–00:17 · 420 square metres · Ada confirmed 420."), "{}", draft.text);
             });
         });
     }

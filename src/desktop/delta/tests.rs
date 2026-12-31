@@ -180,7 +180,7 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let expected = format!(
-        "{NOTE}\n\n<!-- minuta:details -->\n\n### Delivery\n\n00:09–00:13 · Ada confirmed Friday."
+        "{NOTE}\n\n<!-- minuta:details -->\n\n### Delivery\n\n00:09–00:13 · on Friday · Ada confirmed Friday."
     );
     let f = Fixture::new(cx, false);
     let mut dir = PathBuf::new();
@@ -366,7 +366,7 @@ fn delta_session_patches_the_meeting_and_stops_with_a_local_save(
         );
         assert_eq!(
             details,
-            "### Delivery\n\n00:09–00:13 · Ada confirmed Friday."
+            "### Delivery\n\n00:09–00:13 · on Friday · Ada confirmed Friday."
         );
         assert!(
             std::fs::read_to_string(dir.join("Minuta.md"))

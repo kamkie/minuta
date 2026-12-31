@@ -32,7 +32,7 @@ impl Interval {
 
 // A timestamp slot needs both Markdown list syntax (or a bare prefix)
 // and a separate statement. Otherwise the quote can be the fact itself.
-fn timestamp_slot(before: &str, after: &str, quote: &str) -> bool {
+fn following_statement<'a>(before: &str, after: &'a str) -> Option<&'a str> {
     let before = before.rsplit('\n').next().unwrap_or_default().trim();
     let prefix = before.trim_end_matches(['*', '_']).trim_end();
     let after = after
@@ -40,22 +40,27 @@ fn timestamp_slot(before: &str, after: &str, quote: &str) -> bool {
         .next()
         .unwrap_or_default()
         .trim_start_matches(['*', '_']);
-    let Some(statement) = after.trim_start().strip_prefix(['·', '—', '–', '-']) else {
-        return false;
-    };
+    let statement = after.trim_start().strip_prefix(['·', '—', '–', '-'])?;
     if !after.starts_with(char::is_whitespace)
         || !statement.starts_with(char::is_whitespace)
         || !statement.chars().any(char::is_alphanumeric)
         || prefix.starts_with('#')
     {
-        return false;
+        return None;
     }
     let ordered = prefix
         .strip_suffix(['.', ')'])
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    matches!(prefix, "" | "-" | "+")
-        || ordered
-        || prefix.ends_with('·') && statement.contains(quote)
+    (matches!(prefix, "" | "-" | "+") || ordered || prefix.ends_with('·')).then_some(statement)
+}
+
+// A dash or dot may introduce a continuation rather than a restatement.
+// In particular, "5" in "15" is not a second copy of the lower bound.
+fn repeats(statement: &str, quote: &str) -> bool {
+    statement.match_indices(quote).any(|(start, _)| {
+        !statement[..start].ends_with(char::is_alphanumeric)
+            && !statement[start + quote.len()..].starts_with(char::is_alphanumeric)
+    })
 }
 
 impl Citations<'_> {
@@ -269,38 +274,20 @@ impl Citations<'_> {
             if interval.is_none_or(|time| time.approximate) {
                 unresolved.push(json!({"turn_id":id,"quote":quote}));
             }
-            let slot = details && interval.is_some() && timestamp_slot(&out, tail, quote);
-            let inline = !quote.is_empty() && !slot;
+            let statement = if details && interval.is_some() {
+                following_statement(&out, tail)
+            } else {
+                None
+            };
+            let inline = !quote.is_empty() && !statement.is_some_and(|s| repeats(s, quote));
             // If the quote continues into a unit, decimal or compound word,
             // put the time before the whole token, including any currency sign.
             let suffix = tail.split(char::is_whitespace).next().unwrap_or_default();
-            let attached = inline
-                && suffix.chars().any(|c| {
-                    !matches!(
-                        c,
-                        '.' | ','
-                            | ';'
-                            | ':'
-                            | '?'
-                            | '!'
-                            | ')'
-                            | ']'
-                            | '}'
-                            | '"'
-                            | '\''
-                            | '”'
-                            | '’'
-                            | '…'
-                            | '。'
-                            | '，'
-                            | '！'
-                            | '？'
-                            | '*'
-                            | '_'
-                            | '`'
-                    )
-                });
-            if attached && let Some(time) = interval {
+            let continued = suffix
+                .chars()
+                .any(|c| !".,;:?!)]}\"'”’…。，！？*_`".contains(c));
+            let leading_time = inline && (statement.is_some() || continued);
+            if leading_time && let Some(time) = interval {
                 let prefix = out.rsplit(char::is_whitespace).next().unwrap_or_default();
                 out.insert_str(out.len() - prefix.len(), &format!("{} · ", time.label()));
             }
@@ -312,7 +299,7 @@ impl Citations<'_> {
                     out.push(c);
                 }
             }
-            if !attached && let Some(interval) = interval {
+            if !leading_time && let Some(interval) = interval {
                 if inline {
                     out.push_str(" (");
                 }
