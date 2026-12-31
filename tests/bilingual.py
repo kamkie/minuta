@@ -241,29 +241,23 @@ def events(rows, found):
                 if other["end_ms"] > start:
                     first.update(word_score(other, found.get(other["id"], {}), start, stop))
                 j += 1
-            # The next annotated change ends the opportunity to catch this one.
+            # Grade labels on the target exchange independently of when they arrived.
             limit = limits[i]
             cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
-            detected = False
+            hits = []
             for j in range(i, limit):
                 other = rows[j]
                 result = found.get(other["id"], {})
-                if other["language"] != target or result.get("language") != target:
-                    continue
-                if result.get("detected_ms", 0) > cutoff:
-                    counts["late"] += 1
-                    continue
-                if j == i:
-                    counts["immediate"] += 1
-                if "detected_ms" in result:
-                    elapsed = result["detected_ms"] - start
-                    delay = elapsed if delay is None else min(delay, elapsed)
-                elif not detected:
-                    # A later timestamp cannot stand in for an untimed first decision.
-                    detected = True
-                    break
-                detected = True
-            counts["missed"] = int(not detected)
+                if other["language"] == target and result.get("language") == target:
+                    hits.append(result.get("detected_ms"))
+            counts.update(immediate=int(label == target), missed=int(not hits))
+            if hits:
+                if hits[0] is None:
+                    counts["untimed"] = 1
+                else:
+                    arrival = min(t for t in hits if t is not None)
+                    delay = arrival - start
+                    counts["late" if arrival > cutoff else "on_time"] = 1
         words = word_score(s, p, s["start_ms"], s["end_ms"])
         yield s, counts, words, first, delay
 
@@ -289,10 +283,11 @@ def summarize(samples, has_language):
             counts["exposure_ms"] += max(0, span["end_ms"] - max(end, span["start_ms"]))
             last[meeting] = max(end, span["end_ms"])
     for key in ("spans clear labeled decisions decided correct abstentions unavailable missing_prediction "
-                "switches immediate missed late first_replies reply_labeled reply_correct false_switches exposure_ms").split():
+                "switches immediate missed untimed on_time late first_replies reply_labeled reply_correct "
+                "false_switches exposure_ms").split():
         counts.setdefault(key, 0)
     if not has_language:
-        for key in ("correct", "immediate", "missed", "late", "reply_correct", "false_switches"):
+        for key in ("correct", "immediate", "missed", "untimed", "on_time", "late", "reply_correct", "false_switches"):
             counts[key] = None
     for group in (words, first):
         for key in ("rows", "scored", "words", "errors", "exact", "omissions", "reference_unavailable",

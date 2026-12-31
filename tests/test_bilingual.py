@@ -163,11 +163,18 @@ class Scoring(unittest.TestCase):
         self.assertEqual(report["first_3s"]["partial_unscored"], 1)
         self.assertEqual(report["first_3s"]["unscored_words"], 1)
 
-    def test_late_decision_cannot_rescue_previous_switch(self):
-        rows = fixture(span("a", 0, 500, "en", switch_from="pl"), span("b", 500, 1000, switch_from="en"))
-        results = [dict(id="a", language="en", detected_ms=800), dict(id="b", language="pl")]
-        report = replay.score(rows, results)["eval/synthetic"]["all"]
-        self.assertEqual((report["missed"], report["immediate"], report["late"]), (1, 1, 1))
+    def test_switch_hits_do_not_depend_on_reporting_latency(self):
+        rows = fixture(span("p", 0, 1000), span("d", 1000, 1500, "de", switch_from="pl"),
+                       span("b", 1500, 2500, switch_from="de"))
+        results = [dict(id=s["id"], language=s["language"]) for s in rows]
+        untimed = replay.score(rows, results)["eval/synthetic"]["all"]
+        timed = [p | dict(detected_ms=s["end_ms"] + 50) for p, s in zip(results, rows)]
+        measured = replay.score(rows, timed)["eval/synthetic"]["all"]
+        for report in (untimed, measured):
+            self.assertEqual((report["missed"], report["immediate"]), (0, 2))
+        self.assertEqual((untimed["untimed"], untimed["on_time"], untimed["late"]), (2, 0, 0))
+        self.assertEqual((measured["untimed"], measured["on_time"], measured["late"]), (0, 1, 1))
+        self.assertEqual(measured["detection_delays_ms"], [550, 1050])
 
 
 class Alignment(unittest.TestCase):
