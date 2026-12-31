@@ -623,12 +623,15 @@ fn conforms(value: &Value, schema: &Value) -> bool {
 
 impl Config {
     fn live_schema(&self) -> Value {
-        let mut properties = Map::new();
-        for key in ["hint_ops", "board_ops", "transcript_ops", "note_ops"] {
-            properties.insert(key.into(), self.schema["properties"][key].clone());
-        }
-        properties.insert("collect".into(),json!({"type":"boolean","description":"True for ongoing passive narration where the next few clips can be reviewed together. False when a prompt cue or follow-up may matter."}));
-        let required = properties.keys().collect::<Vec<_>>();
+        let all = &self.schema["properties"];
+        let properties = json!({
+            "hint_ops":all["hint_ops"],
+            "board_ops":all["board_ops"],
+            "transcript_ops":all["transcript_ops"],
+            "note_ops":all["note_ops"],
+            "collect":{"type":"boolean","description":"True for ongoing passive narration where the next few clips can be reviewed together. False when a prompt cue or follow-up may matter."}
+        });
+        let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
         json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
     }
 
