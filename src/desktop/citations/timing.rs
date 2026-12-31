@@ -186,28 +186,31 @@ impl Citations<'_> {
                 continue;
             }
             let (number, after_id) = token.split_at(digits);
-            let Some(body) = after_id.strip_prefix(':') else {
-                rest = after_id.strip_prefix("]]").unwrap_or(after_id);
-                continue;
-            };
+            let id = number.parse::<u64>().ok();
+            let body = after_id.strip_prefix(':').unwrap_or(after_id);
             // A broken opener cannot consume another reference or the prose
             // between them. Drop just the opener and resume scanning.
             let Some((quote, tail)) = body
                 .split_once("]]")
                 .filter(|(quote, _)| !quote.contains(['\n', '\r']) && !quote.contains("[[t"))
             else {
+                unresolved.push(json!({"turn_id":id,"quote":"","malformed":true}));
                 rest = body;
                 continue;
             };
             let quote = quote.trim();
-            let Ok(id) = number.parse::<u64>() else {
+            let Some(id) = id else {
+                unresolved.push(json!({"turn_id":null,"quote":quote,"malformed":true}));
                 out.push_str(quote);
                 rest = tail;
                 continue;
             };
             let interval = self.positions.get(&id).and_then(|&i| {
                 let row = &self.rows[i];
-                if !quote.is_empty() && (row.supports(quote) || row.visible().contains(quote)) {
+                if after_id.starts_with(':')
+                    && !quote.is_empty()
+                    && (row.supports(quote) || row.visible().contains(quote))
+                {
                     self.interval(id, quote, &lines)
                 } else {
                     self.approximate(i, &lines)

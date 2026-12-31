@@ -3313,6 +3313,32 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_report_malformed_sources_in_note_receipts() {
+    let mut live = aligned(&["Survey complete"]);
+    let reply = note(
+        &mut live,
+        0,
+        json!([{
+            "op":"upsert_section","layer":"details","heading":"Survey","section_id":"lot",
+            "markdown":"- [[t1]] · Ada measured it.\n- [[t1:]] · Check.\n- [[t:No ID]]\n- [[t1:Unclosed text\n- [[t1:Broken [[t1:Survey complete]]"
+        }]),
+    );
+    let errors = reply["results"][0]["unresolved_sources"]
+        .as_array()
+        .unwrap();
+    assert_eq!(errors.len(), 5, "{reply}");
+    assert_eq!(errors[0], json!({"turn_id":1,"quote":""}));
+    assert_eq!(errors[0], errors[1]);
+    assert!(errors[2..].iter().all(|v| v["malformed"] == true));
+    let text = live.engine.note.render();
+    assert!(text.contains("- ≈00:00 · Ada measured it."), "{text}");
+    assert!(
+        !text.contains("[[t") && text.contains("No ID") && text.contains("Unclosed text"),
+        "{text}"
+    );
+}
+
+#[test]
 fn timeline_citations_preserve_inline_measurements_and_clean_generated_layers() {
     let mut live = aligned(&["420 square metres", "Survey complete"]);
     let reply = note(
