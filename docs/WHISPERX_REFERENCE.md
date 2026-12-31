@@ -25,7 +25,7 @@ Supply `activity` as an array of absolute `[start_ms, end_ms, speaker]` interval
 Within each split and kind compare the paired `control` and `candidate` counts separately for eligible and forced rows. Inspect first replies, overlap and interruption tags and both languages. A changed selector on a bypassed row has no measured production effect.
 
 * Coverage divides timed exact words by all frozen words in that sample. The entire returned sequence must match, including punctuation. Substituted starts for untimed words earn no credit. Unordered or out-of-clip times invalidate the row.
-* Onset and end mean absolute errors use only timed words with a one-to-one normalized match to the annotation sequence. Report the compared count and check annotation precision before interpreting changes.
+* Onset and end mean absolute errors use only timed words with a one-to-one normalized match to the annotation sequence. Median and nearest-rank p95 pool absolute errors on those two boundaries. Report the compared count and check annotation precision before interpreting changes.
 * Wrong-speaker and unknown-speaker counts use returned word labels with a comparable speaker reference. Unavailable labels, rejected prior splits, failed packs and mismatches appear separately in status and fallback counts. Raw exact timings can still be measured when offline attribution abstains. The experiment retains the original frozen text and manual speaker in every case. The model-free tests exercise these paths with `python -I -B tests/reference_tests.py`.
 
 Hold the current selector until eligible, held-out replies demonstrate a timing or attribution benefit without text loss. A forced-only improvement would require a separate evaluation of changing the eligibility rules.

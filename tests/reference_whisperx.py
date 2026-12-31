@@ -2,9 +2,11 @@
 
 from collections import Counter, defaultdict
 from importlib.metadata import version
+import math
 import os
 from pathlib import Path
 import runpy
+from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -138,7 +140,7 @@ def assess(s, text, data, labels, raw, path, gate):
     if not comparable and s.get("word_speakers"):
         owners = None
     score = Counter()
-    starts, ends, assigned = [], [], []
+    starts, ends, assigned, errors = [], [], [], []
     last = start
     for i, segment in enumerate(raw):
         if not fallback:
@@ -158,9 +160,11 @@ def assess(s, text, data, labels, raw, path, gate):
         starts.append(a)
         ends.append(b)
         if comparable:
+            errors.extend((abs(a - ref[i][1]), abs(b - ref[i][2])))
             score.update(compared=1, onset_error_ms=abs(a - ref[i][1]),
                          end_error_ms=abs(b - ref[i][2]))
     return dict(status=fallback or ("aligned" if len(starts) == len(words) else "partial"),
+                boundary_errors_ms=errors,
                 timed=len(starts), starts_ms=starts, ends_ms=ends, assigned=assigned, **score)
 
 
@@ -208,10 +212,14 @@ def summarize(rows):
                      evidence=Counter(r["evidence"] for r in subset))
         for mode in ("control", "candidate"):
             trials = [r[mode] for r in subset]
+            errors = sorted(e for trial in trials for e in trial.get("boundary_errors_ms", []))
             counts = {k: sum(t.get(k, 0) for t in trials) for k in (
                 "words_total", "timed", "compared", "onset_error_ms", "end_error_ms",
                 "attribution_words", "wrong", "unknown")}
             stats[mode] = dict(counts, status=Counter(t["status"] for t in trials),
+                               attempted=sum(t["model"] is not None for t in trials),
+                               median_boundary_ms=median(errors) if errors else None,
+                               p95_boundary_ms=errors[math.ceil(.95 * len(errors)) - 1] if errors else None,
                                fallback_rows=sum(t["status"] not in ("aligned", "partial") for t in trials),
                                coverage=bilingual.ratio(counts["timed"], counts["words_total"]),
                                onset_mae_ms=bilingual.ratio(counts["onset_error_ms"], counts["compared"]),

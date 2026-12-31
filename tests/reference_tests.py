@@ -126,7 +126,10 @@ class Alignment(unittest.TestCase):
             self.assertEqual(candidate["onset_error_ms"], 10)
             self.assertEqual(candidate["end_error_ms"], 10)
             self.assertEqual(candidate["wrong"], 0)
-            self.assertEqual(wx.summarize([result])["eligible"]["control"]["fallback_rows"], 1)
+            metrics = wx.summarize([result])["eligible"]
+            self.assertEqual(metrics["control"]["fallback_rows"], 1)
+            self.assertEqual(metrics["candidate"]["median_boundary_ms"], 5)
+            self.assertEqual(metrics["candidate"]["p95_boundary_ms"], 10)
 
     def test_offline_prior_and_explicit_choice(self):
         prior = self.row | dict(offline_activity=[[0, 800, "A"]])
