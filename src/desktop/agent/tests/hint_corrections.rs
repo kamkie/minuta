@@ -349,3 +349,112 @@ fn check_restored_hint(cx: &mut gpui_kit::TestAppContext, case: &str) {
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
+
+#[gpui_kit::test]
+fn corrected_preview_retries_once_after_release(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["manual", "auto", "voice", "steer", "coalesce"] {
+        preview_action(cx, case);
+    }
+}
+
+fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let retry = matches!(case, "manual" | "auto" | "voice" | "steer" | "coalesce");
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("count").await;
+        let mut fields = card("Can they deliver 40 trays?", json!([1]));
+        if case == "voice" {
+            fields["board_ops"][0]["ref"] = json!("food");
+            fields["hint_ops"][0]["topic_id"] = json!("food");
+        }
+        server.stream_cards("count", &fields).await;
+        if case == "steer" {
+            let req = server.receive().await.unwrap();
+            assert_eq!(req["method"], "turn/steer");
+            server
+                .send(json!({"id":req["id"],"result":{"turnId":"count"}}))
+                .await;
+        }
+        wait.await.unwrap();
+        server.answer("count", &update(fields), 100).await;
+        if retry {
+            let p = server.begin("repair").await;
+            assert!(message(&p).contains("14 trays"), "{}", message(&p));
+            let guidance = &state(&p)["guidance"];
+            assert_eq!(guidance["requested"], case != "auto");
+            let mut answer = card("Can they deliver 14 trays?", json!([1]));
+            answer["board_ops"] = json!([]);
+            if case == "voice" {
+                assert_eq!(guidance["voice_request"], "Check delivery");
+                assert_eq!(guidance["priority"], "item-1");
+                answer["hint_ops"][0]["topic_id"] = json!("item-1");
+            }
+            server.answer("repair", &update(answer), 200).await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        v.prefs.automatic = case == "auto";
+        v.session.hint_requested = case != "auto";
+        if case == "voice" {
+            v.session.voice_hint = Some("Check delivery".into());
+            v.session.priority = "item-1".into();
+        }
+        v.request_with("memory", None, true, w, cx).unwrap();
+    });
+    f.until(cx, |v| !visible(v).is_empty());
+    act(&f, cx, |v, w, cx| {
+        v.hover = true;
+        if matches!(case, "dismiss" | "pin") {
+            v.change_hint(0, case == "pin", cx).unwrap();
+        }
+        correct_caption(v, cx, 1, "40", "14", false);
+        if case == "steer" {
+            v.session.hint_requested = true;
+            v.preempt_agent(w, cx);
+        }
+    });
+    if case == "steer" {
+        f.until(cx, |v| {
+            v.session.drafts.agent.as_ref().unwrap().steering.is_none()
+        });
+    }
+    release.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert_eq!(visible(v).len(), usize::from(case != "dismiss"), "{case}");
+        for _ in 0..2 {
+            v.automate(Duration::ZERO, w, cx);
+            assert!(!v.streams.contains_key("memory"), "{case}");
+        }
+        if matches!(case, "late_dismiss" | "late_pin") {
+            v.change_hint(0, case == "late_pin", cx).unwrap();
+        }
+        v.hover = false;
+        if case == "coalesce" {
+            v.click(A::Hint, w, cx);
+        }
+        v.automate(Duration::ZERO, w, cx);
+        assert_eq!(v.streams.contains_key("memory"), retry, "{case}");
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        if retry {
+            assert_eq!(visible(v), ["Can they deliver 14 trays?"], "{case}");
+        } else {
+            assert_eq!(
+                visible(v).len(),
+                usize::from(case.ends_with("pin")),
+                "{case}"
+            );
+        }
+    });
+    no_repeat(&f, cx);
+    assert_eq!(task(&dir, "memory")["calls"], if retry { 2 } else { 1 });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}

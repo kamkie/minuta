@@ -1545,8 +1545,9 @@ impl Desktop {
                 return Ok(());
             }
             let enabled = hints.is_some();
+            let reading = self.hold_presentation();
             if enabled && let Some(delta) = &mut self.session.drafts.delta {
-                delta.retry_requested_hint = false;
+                delta.started_hints(reading);
             }
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
@@ -2962,9 +2963,6 @@ impl Desktop {
             // Tool calls already published accepted cards. A skipped turn,
             // rejected hint or changed final answer can leave previews behind.
             run.discard(&mut live);
-            if run.source_changed {
-                self.retry_corrected_hints(Some(&run));
-            }
             let result = run.published();
             outcome = Some((run, result));
         }
@@ -3074,6 +3072,9 @@ impl Desktop {
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
+            if run.source_changed {
+                self.retry_corrected_hints(&run);
+            }
             self.log_hint(&run, result);
         }
         self.log_fields(

@@ -14,6 +14,16 @@ pub(super) mod tests;
 
 const NOTE_INTERVAL_MS: u64 = 50_000;
 
+// Only an unfinished request carries its original guidance into a retry.
+// An accepted card is reconsidered separately, when it leaves the screen.
+enum HintRetry {
+    Automatic,
+    Requested {
+        voice: Option<String>,
+        priority: String,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct DeltaLive {
     pub engine: Engine,
@@ -33,9 +43,18 @@ pub(super) struct DeltaLive {
     // At least one card must retire when the reader leaves.
     pub(super) retire_after_reading: bool,
     pub(super) retry_requested_hint: bool,
+    // A user action can commit a preview while its stale final is waiting.
+    after_reading: Option<(Vec<usize>, HintRetry)>,
 }
 
 impl DeltaLive {
+    pub(super) fn started_hints(&mut self, reading: bool) {
+        self.retry_requested_hint = false;
+        if !reading {
+            self.after_reading = None;
+        }
+    }
+
     pub(super) fn note_due(
         &mut self,
         now: u64,
@@ -590,19 +609,49 @@ impl Desktop {
 
     /// The correction may be the last thing we hear. Reuse the normal
     /// scheduler without waiting for the next batch of remote speech.
-    pub(super) fn retry_corrected_hints(&mut self, run: Option<&hints::HintRun>) {
+    pub(super) fn retry_corrected_hints(&mut self, run: &hints::HintRun) {
         if !self.recording || self.session.finishing || self.session.stopping {
             return;
         }
-        if let Some(run) = run
-            && run.requested
-            && run.timing.shown == 0
-            && !run.voice_handled
-            && !self.session.hint_requested
+        let retry = if run.requested && run.timing.shown == 0 && !run.voice_handled {
+            HintRetry::Requested {
+                voice: run.voice_request.clone(),
+                priority: run.priority.clone(),
+            }
+        } else if self.prefs.automatic {
+            HintRetry::Automatic
+        } else {
+            return;
+        };
+        let held = self
+            .hints
+            .iter()
+            .filter(|h| {
+                h.retiring && !h.hidden && h.record.is_none() && run.preview.contains(&h.hint_id)
+            })
+            .map(|h| h.hint_id)
+            .collect::<Vec<_>>();
+        if !held.is_empty()
+            && let Some(delta) = &mut self.session.drafts.delta
         {
+            delta.after_reading = Some((held, retry));
+        } else {
+            self.schedule_hint_retry(retry);
+        }
+    }
+
+    fn schedule_hint_retry(&mut self, retry: HintRetry) {
+        if !self.recording
+            || self.session.finishing
+            || self.session.stopping
+            || self.session.hint_requested
+        {
+            return;
+        }
+        if let HintRetry::Requested { voice, priority } = retry {
             self.session.hint_requested = true;
-            self.session.voice_hint.clone_from(&run.voice_request);
-            self.session.priority.clone_from(&run.priority);
+            self.session.voice_hint = voice;
+            self.session.priority = priority;
         } else if self.prefs.automatic {
             self.session.listening_due = 0;
             self.session.hint_due = Some(self.ms());
@@ -667,7 +716,7 @@ impl Desktop {
             cx.notify();
         }
         if save {
-            self.retry_corrected_hints(None);
+            self.schedule_hint_retry(HintRetry::Automatic);
         }
         let result = if pins_changed {
             self.persist_pins(cx)
@@ -684,6 +733,18 @@ impl Desktop {
     pub(super) fn reveal_queued_hints(&mut self, cx: &mut Context<Self>) {
         if self.hold_presentation() {
             return;
+        }
+        if let Some((previews, retry)) = self
+            .session
+            .drafts
+            .delta
+            .as_mut()
+            .and_then(|d| d.after_reading.take())
+            && self.hints.iter().any(|h| {
+                !h.hidden && h.record.is_none() && h.retiring && previews.contains(&h.hint_id)
+            })
+        {
+            self.schedule_hint_retry(retry);
         }
         self.retire_corrected_hints(&Default::default(), cx);
         let Some(delta) = &mut self.session.drafts.delta else {
