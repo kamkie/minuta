@@ -571,6 +571,7 @@ pub(super) fn apply(
                 if old.turn_id != turn_id
                     && old.text != text
                     && let Some(summary) = item.fields.get("summary")
+                    && ledger.fresh(&topic_item(&id), base).is_ok()
                     && topic(m.topics, &id)
                         .is_ok_and(|i| m.topics.topics[i].fields.get("summary") == Some(summary))
                 {

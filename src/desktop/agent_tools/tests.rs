@@ -1937,6 +1937,41 @@ fn boundary(ids: &[u64], words: &[&str]) -> Value {
 }
 
 #[test]
+fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction() {
+    for rename in [false, true] {
+        let mut live = aligned(&["Beam 941", "Actually 943", "Make that 945"]);
+        let made = live.board(json!([{"op":"create_topic","title":"Site","summary":"Beam 941"}]));
+        let id = made["results"][0]["topic_id"].as_str().unwrap();
+        let entry = live.fact(id, 1, "941", "Beam 941");
+        let base = live.rev("board_rev");
+        if rename {
+            live.topics.topics[0].title = "Renamed".into();
+        } else {
+            let reply =
+                live.board(json!([{"op":"update_topic","topic_id":id,"summary":"Beam 943"}]));
+            assert_eq!(statuses(&reply), ["ok"]);
+        }
+        let change = |turn, year| {
+            json!({"base_rev":base,"ops":[{"op":"add_fact",
+            "topic_id":id,"kind":"observation","turn_id":turn,"text":format!("Beam {year}"),
+            "quote":year,"replaces_entry_id":entry}]})
+        };
+        assert_eq!(statuses(&live.call(spec::BOARD, change(2, "943"))), ["ok"]);
+        assert_eq!(
+            statuses(&live.call(spec::BOARD, change(3, "945"))),
+            ["stale"]
+        );
+        let topic = live.topic(id);
+        assert_eq!(topic.related[0].text, "Beam 943");
+        if rename {
+            assert_eq!(topic.title, "Renamed");
+        } else {
+            assert_eq!(topic.fields["summary"], "Beam 943");
+        }
+    }
+}
+
+#[test]
 fn topic_history_completion_reuses_the_provisional_id_and_refreshes_the_summary() {
     for guide in &crate::quality::LIVE_NOTE_GUIDES[1..] {
         assert!(guide.contains("earlier entry_id in replaces_entry_id"));
