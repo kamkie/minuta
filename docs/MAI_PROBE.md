@@ -89,8 +89,11 @@ charges by generation ID and provider activity before retrying a failed interval
   Missing labels and unvalidated cross-request identities leave speaker accuracy unknown.
 - Inspect local `attempts[].response` for reported duration, original word times,
   speaker values and provider error code and message. Invalid readings include
-  a rejection reason. The probe selects contract fields and redacts the selected
-  key from returned strings. These files can contain synthetic transcript text.
+  a rejection reason. `dropped_fields` lists unexpected field names, and nested
+  values in scalar fields retain a type marker. Non-JSON `response_excerpt` and
+  the `raw`, `provider_name` and `provider_code` strings in `error.metadata` keep
+  up to 1024 characters after key redaction. These local files can contain
+  synthetic transcript text.
 - `attempts` records HTTP outcome, elapsed time, generation ID when present and
   reported `usage.seconds` and `usage.cost`. `totals` separates accepted readings,
   changed text, known paid calls and remaining spans. Partial accounting gives

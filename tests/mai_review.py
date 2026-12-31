@@ -169,6 +169,43 @@ class Probe(unittest.TestCase):
         self.assertNotIn(secret, evidence)
         self.assertNotIn("Authorization", evidence)
 
+    def test_provider_errors_redact_before_truncating_excerpts(self):
+        secret = "synthetic-credential"
+        reason = "unsupported parameter: diarization"
+        prefix = reason.ljust(probe.EXCERPT_LIMIT - 10, ".")
+        echoed = prefix + secret + "tail"
+        metadata = dict(raw=echoed, provider_name="Azure", provider_code="Unsupported",
+                        headers={"Authorization": secret}, internal="unrelated")
+        error = dict(code=400, message="Provider returned error", metadata=metadata)
+        keys = {"MINUTA_OPENROUTER_PERSONAL": secret}
+        for i, body in enumerate((json.dumps({"error": error}).encode(), echoed.encode())):
+            self.review.submit(span(i), PCM, Mock(return_value=(400, None, body)), keys)
+        structured, plain = self.review.attempts
+        details = structured["response"]["error"]["metadata"]
+        self.assertEqual(details, dict(raw=prefix + "[redacted]", provider_name="Azure", provider_code="Unsupported"))
+        self.assertEqual(plain["response_excerpt"], prefix + "[redacted]")
+        self.assertEqual(plain["response_bytes"], len(echoed))
+        evidence = json.dumps(self.review.attempts)
+        for excluded in ("synthetic-", "Authorization", "unrelated"):
+            self.assertNotIn(excluded, evidence)
+
+    def test_unexpected_fields_and_nested_speakers_are_diagnostic_only(self):
+        words = [dict(word="Tak", start=0, end=.25, speaker={"id": 1}),
+                 dict(word="sure", start=.25, end=.5, speaker=["Guest"], speaker_id="Guest-1")]
+        alternate = [dict(word="Tak", start_time=0, end_time=.25)]
+        send = Mock(side_effect=[response(words=words), response("b", words=alternate),
+                                 response("c", text={"hidden": 1}, words=[dict(word={}, start=0, end=.5)])])
+        probe.evaluate(self.review, self.batch[:3], send, {"MINUTA_OPENROUTER_PERSONAL": "fake-key"})
+        labels, timing, malformed = self.review.attempts
+        saved = labels["response"]["words"]
+        self.assertEqual([row["speaker"] for row in saved], [{"type": "object"}, {"type": "array"}])
+        self.assertEqual(saved[1]["dropped_fields"], ["speaker_id"])
+        self.assertNotIn("Guest", json.dumps(saved))
+        self.assertEqual(self.review.changes["s0"]["unrecognized_speakers"], [0, 1])
+        self.assertEqual(self.review.changes["s0"]["local_speakers"], [None, None])
+        self.assertEqual(timing["response"]["words"][0]["dropped_fields"], ["start_time", "end_time"])
+        self.assertEqual((timing["status"], malformed["status"]), ("invalid", "invalid"))
+
     def test_partial_timeout_and_rate_limit(self):
         send = Mock(side_effect=[response(), TimeoutError(), response("b", words=[]), (429, None, b"")])
         self.run_batch(send)
