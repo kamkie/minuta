@@ -4057,7 +4057,7 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
         let (tx, rx) = std::sync::mpsc::sync_channel(100);
         let worker = f.rt.spawn(live::run(
             receiver,
-            rx,
+            rx.into(),
             feed.clone(),
             dir,
             updates,

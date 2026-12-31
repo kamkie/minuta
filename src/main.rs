@@ -778,7 +778,10 @@ fn start(app: &App, recording: Recording) -> Result<String> {
             .map_err(|_| crate::i18n::tr("No audio session.", "Brak sesji audio."))?;
         let worker = tokio::spawn(live::run(
             receiver,
-            rx,
+            audio::Incoming {
+                packets: rx,
+                clock: recorder.clock(),
+            },
             feed.clone(),
             dir,
             updates,
