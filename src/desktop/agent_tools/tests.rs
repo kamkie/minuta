@@ -2451,6 +2451,75 @@ fn timeline_citations_keep_corrected_quotes_on_the_only_visible_caption() {
     }
 }
 
+fn corrected_cut(first: &str, last: &str, corrected: &str) -> Live {
+    let mut live = aligned(&[first, "Review by", last]);
+    let rev = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":3,"heard":"Fridy","likely":"Friday",
+        "reason":"Spelling","confidence":0.99});
+    let cut = boundary(
+        &[1, 2, 3],
+        &[&format!("{first} Review"), &format!("by {corrected}")],
+    );
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix, cut]}));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    assert!(live.rows[2].hidden());
+    live
+}
+
+#[test]
+fn timeline_citations_follow_physical_corrections_across_a_cut_and_undo() {
+    use crate::desktop::citations::Citations;
+    let mut live = corrected_cut("Plan.", "noon Fridy after lunch", "noon Friday after lunch");
+    let proof = json!({"turn_id":3,"quote":"noon Fridy","index":2});
+    let before = live.rows.clone();
+    let targets = Citations::new(&live.rows);
+    assert_eq!(targets.proof(&proof), Some(1));
+    assert_eq!(targets.resolve(3, "Fridy after lunch"), Some(1));
+    assert_eq!(targets.resolve(3, "noon Friday"), Some(1));
+    assert_eq!(targets.resolve(3, "Fridy at noon"), None);
+    assert_eq!(live.rows, before);
+    for row in &mut live.rows {
+        row.unjoin();
+    }
+    assert_eq!(Citations::new(&live.rows).proof(&proof), Some(2));
+    assert_eq!(live.rows[2].visible(), "noon Friday after lunch");
+    assert_eq!(live.rows[2].raw_text, "noon Fridy after lunch");
+}
+
+#[test]
+fn timeline_citations_reject_conflicting_or_unverified_corrections() {
+    use crate::desktop::citations::Citations;
+    for first in ["Fridy", "Friday", "friday"] {
+        let live = corrected_cut(first, "Fridy", "Friday");
+        assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    }
+    let live = corrected_cut("Plan.", "Fridy Friday", "Friday Friday");
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    let mut live = corrected_cut("Plan.", "Fridy", "Friday");
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), Some(1));
+    live.rows[1].edit_wording("by Monday".into());
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    live.rows[1].manual_edit = None;
+    live.rows[2].prior_evidence.push("Fridy Review".into());
+    let k = live.rows[2].prior_evidence.len() - 1;
+    live.rows[2].prior_groups.insert(k, vec![1, 2, 3]);
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+}
+
+#[test]
+fn timeline_citations_require_the_recorded_edit_to_explain_the_physical_change() {
+    use crate::desktop::citations::Citations;
+    let mut live = corrected_cut("Plan.", "Fridy", "Friday");
+    let original = live.rows[2].clone();
+    live.rows[2].correction.as_mut().unwrap().likely = "Monday".into();
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    live.rows[2] = original;
+    // A previous manual reading isn't a reversible correction of raw_text.
+    live.rows[2].prior_evidence.push("Thursday".into());
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Thursday"), None);
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), Some(1));
+}
+
 fn repeated_agreement(first: &str) -> Live {
     let mut live = aligned(&[first, "Agreed. Ship", "it. Agreed."]);
     let rev = live.rev("transcript_rev");

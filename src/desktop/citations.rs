@@ -9,6 +9,36 @@ pub(super) struct Citations<'a> {
     positions: BTreeMap<u64, usize>,
 }
 
+// Replay only a recorded physical edit wholly inside the original quote.
+// Archived captions and manual edits don't describe a splice on raw_text.
+fn moved_correction(
+    group: &[&TranscriptTurn],
+    source: &TranscriptTurn,
+    quote: &str,
+) -> Option<u64> {
+    let edit = source.correction.as_ref()?;
+    let raw = &source.raw_text;
+    if edit.likely.trim().is_empty()
+        || !quote.contains(&edit.heard)
+        || raw.find(&edit.heard) != raw.rfind(&edit.heard)
+        || raw.replacen(&edit.heard, &edit.likely, 1) != source.display_text
+    {
+        return None;
+    }
+    let corrected = quote.replacen(&edit.heard, &edit.likely, 1);
+    let wording = group
+        .iter()
+        .map(|r| r.display_text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let needle = corrected.to_lowercase();
+    if wording.find(&needle) != wording.rfind(&needle) {
+        return None;
+    }
+    agent_tools::moved_quote(group, source, &corrected)
+}
+
 impl<'a> Citations<'a> {
     pub fn new(rows: &'a [TranscriptTurn]) -> Self {
         Self {
@@ -44,6 +74,7 @@ impl<'a> Citations<'a> {
         if !source.supports(quote) && !source.display_text.contains(quote) {
             return None;
         }
+        let mut target = None;
         if let Some(ids) = current {
             if !ids.contains(&id) {
                 return None;
@@ -64,7 +95,20 @@ impl<'a> Citations<'a> {
             {
                 return self.positions.get(&only.turn_id).copied();
             }
-            if let Some(target) = agent_tools::moved_quote(&group, source, quote) {
+            if source.raw_text != source.display_text
+                && source.raw_text.find(quote) != source.raw_text.rfind(quote)
+            {
+                return None;
+            }
+            if source.raw_text.contains(quote) && !source.display_text.contains(quote) {
+                // Another caption may still contain the old wording. Require
+                // its destination below to agree with the corrected offset.
+                if prior.clone().next().is_some() {
+                    return None;
+                }
+                let moved = moved_correction(&group, source, quote)?;
+                target = Some(*self.positions.get(&moved)?);
+            } else if let Some(target) = agent_tools::moved_quote(&group, source, quote) {
                 // Identical words can move out while another occurrence
                 // moves in. We don't know which version the citation used.
                 if target != id && source.visible().contains(quote) {
@@ -95,7 +139,6 @@ impl<'a> Citations<'a> {
         }
         // After a correction or Undo, a quote from an earlier reading
         // needs a unique visible match among its contributors.
-        let mut target = None;
         let quote = quote.to_lowercase();
         for ids in current.into_iter().chain(prior) {
             let mut text = String::new();
