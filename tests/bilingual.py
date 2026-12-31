@@ -303,15 +303,16 @@ def ratio(n, d):
 
 def summarize(samples, has_language):
     counts, words, first, first_target = Counter(), Counter(), Counter(), Counter()
-    delays = []
+    switches = {}
     last = {}
     for span, observation, full, window, target_window, delay in samples:
         counts.update(observation)
         words.update(full)
         first.update(window)
         first_target.update(target_window)
-        if delay is not None:
-            delays.append(delay)
+        if "switch_from" in span:
+            status = next(k for k in ("missed", "untimed", "on_time", "late") if observation[k])
+            switches[span["id"]] = dict(status=status if has_language else None, delay_ms=delay)
         # Concurrent channels contribute one interval of wall-clock exposure.
         if language(span["language"]):
             meeting = span["meeting"]
@@ -336,7 +337,9 @@ def summarize(samples, has_language):
         "coverage": ratio(counts["decided"], counts["clear"]) if has_language else None,
         "reply_success": ratio(counts["reply_correct"], counts["first_replies"]) if has_language else None,
         "false_per_hour": ratio(counts["false_switches"] * 3600000, counts["exposure_ms"]) if has_language else None,
-        "detection_delays_ms": delays, "full": words, "first_3s": first, "first_3s_target": first_target,
+        "switch_records": switches,
+        "detection_delays_ms": [r["delay_ms"] for r in switches.values() if r["delay_ms"] is not None],
+        "full": words, "first_3s": first, "first_3s_target": first_target,
     }
 
 
@@ -345,13 +348,24 @@ def score(spans, predictions):
 
 
 def common_support(spans, arms):
-    """Compare prediction lists on identical scorable words in every window."""
+    """Pair scorable words by window and measured delays by switch onset ID."""
     indexed = {name: predictions_by_id(spans, rows) for name, rows in arms.items()}
     # Each window uses the same reference bounds across arms. A transcript can
     # support a full intersection but lack the word times needed for a clip.
     support = {(s["id"], partial) for s in spans for partial in (False, True)
                if all(usable(found.get(s["id"], {}), partial) for found in indexed.values())}
-    return {name: grouped_scores(spans, found, support) for name, found in indexed.items()}
+    reports = {name: grouped_scores(spans, found, support) for name, found in indexed.items()}
+    for group, facets in next(iter(reports.values()), {}).items():
+        for facet in facets:
+            summaries = [report[group][facet] for report in reports.values()]
+            shared = [key for key in summaries[0]["switch_records"]
+                      if all(s["switch_records"][key]["delay_ms"] is not None for s in summaries)]
+            for summary in summaries:
+                records = summary["switch_records"]
+                summary["paired_switch_ids"] = shared
+                summary["paired_detection_delays_ms"] = [records[key]["delay_ms"] for key in shared]
+                summary["excluded_delays"] = len(summary["detection_delays_ms"]) - len(shared)
+    return reports
 
 
 def grouped_scores(spans, found, support=None):
