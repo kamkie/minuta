@@ -309,23 +309,17 @@ impl Wording {
         edges
     }
 
-    // Equal word counts alone can conceal an insertion and a deletion.
-    // Only carry positions across one-token substitutions. For a complete
-    // join we can check each archived reading against the preceding one.
-    fn substitutions(&self, shown: &Self, target: &TranscriptTurn) -> bool {
-        let single = |a: &Self, b: &Self| {
-            let left = a.token_edges();
-            let right = b.token_edges();
-            left.len() == right.len()
-                && left
-                    .windows(2)
-                    .zip(right.windows(2))
-                    .filter(|(l, r)| a.body[l[0]..l[1]] != b.body[r[0]..r[1]])
-                    .take(2)
-                    .count()
-                    <= 1
-        };
-        let mut previous = None;
+    fn tokens(&self, edges: &[usize]) -> Vec<&str> {
+        edges.windows(2).map(|p| &self.body[p[0]..p[1]]).collect()
+    }
+
+    fn corrected_cuts(&self, shown: &Self, target: &TranscriptTurn) -> Vec<Option<usize>> {
+        let before = self.token_edges();
+        let after = shown.token_edges();
+        let old = self.tokens(&before);
+        let new = shown.tokens(&after);
+        // Only a complete join has archived readings of the entire group.
+        let mut history = Vec::new();
         if shown.cuts.len() == 1
             && let Some(segment) = &target.resegment
         {
@@ -334,43 +328,51 @@ impl Wording {
                     continue;
                 }
                 let Some(text) = target.prior_evidence.get(index) else {
-                    return false;
+                    return vec![None; self.cuts.len()];
                 };
-                let step = Self::from_rows(std::iter::once(text.as_str()));
-                if !single(previous.as_ref().unwrap_or(self), &step) {
-                    return false;
-                }
-                previous = Some(step);
+                history.push(Self::from_rows(std::iter::once(text.as_str())));
             }
         }
-        single(previous.as_ref().unwrap_or(self), shown)
-    }
-
-    fn corrected_cuts(&self, shown: &Self, target: &TranscriptTurn) -> Vec<Option<usize>> {
-        let before = self.token_edges();
-        let after = shown.token_edges();
-        let substitutions = std::cell::LazyCell::new(|| self.substitutions(shown, target));
-        // A shared initial or final letter can belong to an inserted word.
-        // Anchor a cut only when a whole token on the far side still agrees.
-        let old = before.windows(2).map(|p| &self.body[p[0]..p[1]]);
-        let new = after.windows(2).map(|p| &shown.body[p[0]..p[1]]);
-        let prefix = old
-            .clone()
-            .zip(new.clone())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = old
-            .clone()
-            .rev()
-            .zip(new.clone().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        // A newly inserted copy can extend the common prefix or suffix
-        // beyond the true boundary. Require a unique whole-token anchor.
+        let mut readings = vec![old];
+        readings.extend(history.iter().map(|step| step.tokens(&step.token_edges())));
+        readings.push(new);
+        let old = &readings[0];
+        let new = readings.last().unwrap();
+        // An insertion and a deletion can cancel out. Verify the count and
+        // substitution at every step before projecting a position directly.
+        let substitutions = readings.windows(2).all(|pair| {
+            let (left, right) = (&pair[0], &pair[1]);
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .filter(|(l, r)| l != r)
+                    .take(2)
+                    .count()
+                    <= 1
+        });
+        // The same anchor must be unambiguous in every reading. A word can
+        // be inserted on one side and its original removed on the other.
+        let prefix = readings
+            .iter()
+            .map(|step| old.iter().zip(step).take_while(|(l, r)| l == r).count())
+            .min()
+            .unwrap();
+        let suffix = readings
+            .iter()
+            .map(|step| {
+                old.iter()
+                    .rev()
+                    .zip(step.iter().rev())
+                    .take_while(|(l, r)| l == r)
+                    .count()
+            })
+            .min()
+            .unwrap();
         let unique = |j: usize| {
-            let word = &self.body[before[j]..before[j + 1]];
-            old.clone().filter(|w| *w == word).take(2).count() == 1
-                && new.clone().filter(|w| *w == word).take(2).count() == 1
+            readings
+                .iter()
+                .all(|step| step.iter().filter(|&&w| w == old[j]).take(2).count() == 1)
         };
         self.cuts
             .iter()
@@ -387,13 +389,12 @@ impl Wording {
                 }
                 // Separate spelling fixes can straddle a cut, and a digit can
                 // be inserted at the cut itself. Use an unchanged neighboring
-                // token only if its position is unique in both readings.
-                if i == 0 || !*substitutions {
+                // token only if its position is unique throughout.
+                if i == 0 || !substitutions {
                     return None;
                 }
                 for j in [i - 1, i] {
-                    let word = &self.body[before[j]..before[j + 1]];
-                    if word == &shown.body[after[j]..after[j + 1]] && unique(j) {
+                    if old[j] == new[j] && unique(j) {
                         return Some(after[i]);
                     }
                 }

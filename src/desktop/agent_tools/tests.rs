@@ -3491,6 +3491,41 @@ fn timeline_citations_keep_spelling_fixes_exact_beside_repeated_words() {
 }
 
 #[test]
+fn timeline_citations_reject_replaced_anchors_across_archived_readings() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon"]);
+    let rev = live.rev("transcript_rev");
+    let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
+    let reply = live.call(spec::TRANSCRIPT,json!({"base_rev":rev,"ops":[join,
+        {"op":"correct","turn_id":1,"heard":"ten","likely":"ten trays…","confidence":0.99,"reason":"Audio"},
+        {"op":"correct","turn_id":1,"heard":"trays of","likely":"boxes of","confidence":0.99,"reason":"Audio"}]}));
+    assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+    // The correction tool trims literal overlaps. Check the same archive
+    // without the ellipsis too, as after a direct edit of the joined row.
+    let mut plain = live.rows.clone();
+    for text in &mut plain[0].prior_evidence {
+        text.retain(|c| c != '…');
+    }
+    plain[0]
+        .resegment
+        .as_mut()
+        .unwrap()
+        .text
+        .retain(|c| c != '…');
+    for rows in [&live.rows, &plain] {
+        let sources = crate::desktop::citations::Citations::new(rows);
+        let lines = live.transcript.lines().collect::<Vec<_>>();
+        for quote in ["trays", "ten trays"] {
+            assert_eq!(
+                sources.interval(1, quote, &lines).unwrap().label(),
+                "≈00:00",
+                "{quote}"
+            );
+        }
+        assert!(sources.meeting_spans(&rows[0]).is_none());
+    }
+}
+
+#[test]
 fn timeline_citations_wrapped_private_markers_stay_out_of_saved_exports() {
     use crate::store;
     let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);
