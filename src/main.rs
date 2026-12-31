@@ -230,15 +230,55 @@ fn correct_speaker(
     Ok(Some(updated))
 }
 
-fn correct_words(app: &App, id: &str, changes: &[store::TranscriptTurn]) -> Result<()> {
+fn correct_words(
+    app: &App,
+    id: &str,
+    changes: &[store::TranscriptTurn],
+    expected: (&str, &[store::TranscriptTurn]),
+) -> Result<()> {
     let dir = store::folder(&app.root, id)?;
+    // Recognition may have replaced a provisional row or inserted an
+    // interruption since the UI read its snapshot. Compare the entire
+    // coupled range again under the writer lock before amending any row.
+    let check = |text: &str, rows: &[store::TranscriptTurn]| -> Result<()> {
+        for segment in changes.iter().filter_map(|r| r.resegment.as_ref()) {
+            let range = |rows: &[store::TranscriptTurn]| {
+                let first = rows
+                    .iter()
+                    .position(|r| Some(&r.turn_id) == segment.group.first())?;
+                let last = rows
+                    .iter()
+                    .position(|r| Some(&r.turn_id) == segment.group.last())?;
+                (first <= last).then_some(first..=last)
+            };
+            if let Some(old) = range(expected.1)
+                && let Some(now) = range(rows)
+                && expected.1[old.clone()] == rows[now.clone()]
+                && expected
+                    .0
+                    .lines()
+                    .skip(*old.start())
+                    .take(old.count())
+                    .eq(text.lines().skip(*now.start()).take(now.count()))
+            {
+                continue;
+            }
+            return Err(i18n::tr("The turn has changed.", "Wypowiedź uległa zmianie.").into());
+        }
+        Ok(())
+    };
     let recording = app.recording.lock().unwrap();
     if let Some(session) = recording.as_ref().filter(|s| s.meeting.id == id) {
-        return session.feed.lock().unwrap().correct_words(&dir, changes);
+        let mut feed = session.feed.lock().unwrap();
+        if changes.iter().any(|r| r.resegment.is_some()) {
+            check(&feed.transcript(), &feed.turns())?;
+        }
+        return feed.correct_words(&dir, changes);
     }
     let _guard = app.billing.lock().unwrap();
     let meeting = store::read(&dir)?;
     let doc = store::document(&dir)?;
+    check(&doc.transcript, &doc.turns)?;
     let mut archive =
         quality::Archive::load(&dir, &doc.transcript, meeting.duration, &meeting.language)?;
     let before = archive.clone();
@@ -657,6 +697,7 @@ async fn start(
         }
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
+        feed.lock().unwrap().audio_file.clone_from(&audio_file);
         feed.lock().unwrap().connected = [mic, system];
         additions
             .send(lanes)

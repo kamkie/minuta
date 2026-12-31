@@ -1168,11 +1168,8 @@ impl Desktop {
                                 ),
                         );
                         if reveal {
-                            let raw = self
-                                .turns
-                                .iter()
-                                .find(|t| t.turn_id == id)
-                                .map(|t| t.visible())
+                            let raw = store::TranscriptTurn::presentation_index(&self.turns, id)
+                                .map(|i| self.turns[i].visible())
                                 .unwrap_or(&quote);
                             log = log.child(
                                 div()

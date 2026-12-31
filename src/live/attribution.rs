@@ -57,6 +57,7 @@ impl Captions {
         if row.turn_id != id
             || row.visible() != text
             || row.manual_edit.is_some()
+            || row.resegment.is_some()
             || !row.dialogue.is_empty()
         {
             return false;

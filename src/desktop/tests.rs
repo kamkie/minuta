@@ -2686,6 +2686,46 @@ fn live_interleaved_turns(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn joined_caption_renders_once_live_and_saved(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            let mut rows = crate::store::TranscriptTurn::legacy("A\nB");
+            for (row, text) in rows.iter_mut().zip(["", "A B"]) {
+                row.resegment = Some(crate::store::Resegmentation {
+                    group: vec![1, 2],
+                    text: text.into(),
+                });
+            }
+            v.update_captions("[00:00] Ada · \n[00:02] Ada · A B".into(), rows, cx);
+            cx.notify();
+        });
+        for saved in [false, true] {
+            if saved {
+                entity.update(cx, |v, cx| {
+                    v.recording = false;
+                    v.saved_transcript();
+                    v.click(A::Tab(super::Tab::Full), w, cx);
+                });
+            }
+            w.render_frame(cx);
+            assert!(w.find_all(("original", 1usize)).is_empty());
+            assert!(w.find_all(("speaker", 0usize)).is_empty());
+            assert_eq!(w.find_all(("original", 2usize)).len(), 1);
+            assert!(
+                w.find(("original", 2usize))
+                    .label()
+                    .unwrap()
+                    .contains("A B")
+            );
+            assert_eq!(w.find_all(("speaker", 1usize)).len(), 1);
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn correction_icon_explains_the_edit_on_hover_and_click(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -4046,11 +4086,11 @@ fn conversation_content_is_model_classified() {
     #[rustfmt::skip]
     const FIELDS:&[&str]=&["question","asked","evidence","known","progress","gaps","kind","focus","role",
         "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","goal_suggestion","context","pair","manual",
-        "topic","speaker","edit","hint_filter"];
+        "topic","speaker","edit","hint_filter","turn_id","text","correct","resegment"];
     #[rustfmt::skip]
     const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",
         "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred","tentative","unknown",
-        "left","up","right","down","md","txt","csv","br","cr","Ja","Rozmówcy","ru","uk","be","sr","bg","mk","kk","mn","ky","tg"];
+        "left","up","right","down","md","txt","csv","br","cr","Ja","Rozmówcy","ru","uk","be","sr","bg","mk","kk","mn","ky","tg","reinterpret","repair","proofread"];
     fn string(token: &TokenTree) -> Option<String> {
         let TokenTree::Literal(l) = token else {
             return None;
@@ -4143,6 +4183,26 @@ fn conversation_content_is_model_classified() {
         ("workspace", include_str!("workspace.rs")),
         ("delta", include_str!("delta.rs")),
         ("agent tools", include_str!("agent_tools.rs")),
+        (
+            "transcript schema",
+            include_str!("agent_tools/spec.rs")
+                .split_once("fn transcript()")
+                .unwrap()
+                .1
+                .split_once("fn hint()")
+                .unwrap()
+                .0,
+        ),
+        (
+            "transcript storage",
+            include_str!("../store.rs")
+                .split_once("pub struct Resegmentation")
+                .unwrap()
+                .1
+                .split_once("pub struct Document")
+                .unwrap()
+                .0,
+        ),
         ("agent board", include_str!("agent_tools/board.rs")),
         ("agent hints", include_str!("agent_tools/cues.rs")),
         ("agent note", include_str!("agent_tools/note.rs")),

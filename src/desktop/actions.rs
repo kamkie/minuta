@@ -218,7 +218,7 @@ pub(super) fn entries(s: &str) -> Vec<String> {
 
 pub(super) fn split_line(s: &str) -> (&str, &str, &str) {
     if let Some((stamp, body)) = s.strip_prefix('[').and_then(|s| s.split_once("] "))
-        && let Some((speaker, text)) = body.split_once(" · ")
+        && let Some((speaker, text)) = store::TranscriptTurn::split_body(body)
     {
         (stamp, speaker, text)
     } else {
@@ -516,7 +516,9 @@ impl Desktop {
             .iter()
             .zip(self.lines.iter())
             .zip(rows.iter().zip(self.turns.iter()))
-            .take_while(|((a, b), (r, s))| a == b && r.dialogue == s.dialogue)
+            .take_while(|((a, b), (r, s))| {
+                a == b && r.dialogue == s.dialogue && r.resegment == s.resegment
+            })
             .count();
         let ids = self
             .turns
@@ -714,16 +716,20 @@ impl Desktop {
                     && r.raw_text == update.raw_text
                     && r.manual_edit.is_none()
                     && match update.correction.as_ref() {
+                        _ if revise && update.resegment.is_some() => true,
                         Some(c) if c.source == "reference_spelling" => {
                             r.short_reference() && c.heard == r.display_text
                         }
                         Some(c) if c.source == "reinterpret" => true,
-                        _ => r.correction.is_none() || revise && agent_tools::revisable(r),
+                        _ => {
+                            r.resegment.is_none()
+                                && (r.correction.is_none() || revise && agent_tools::revisable(r))
+                        }
                     }
             }) else {
                 continue;
             };
-            let Some((label, _)) = lines[i].split_once(" · ") else {
+            let Some((label, _)) = store::TranscriptTurn::split_body(&lines[i]) else {
                 continue;
             };
             lines[i] = format!("{label} · {}", update.visible());
@@ -742,7 +748,12 @@ impl Desktop {
             return Ok(());
         }
         if let Some(id) = &self.id {
-            crate::correct_words(&self.backend, id, &accepted)?;
+            crate::correct_words(
+                &self.backend,
+                id,
+                &accepted,
+                (&self.transcript, &self.turns),
+            )?;
         }
         for term in terms {
             if crate::discovery::dictionary_term(&term)

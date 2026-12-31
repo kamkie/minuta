@@ -804,7 +804,7 @@ impl Desktop {
                 }
             }
             A::TurnEvidence(id) => {
-                if let Some(index) = self.turns.iter().position(|r| r.turn_id == id) {
+                if let Some(index) = store::TranscriptTurn::presentation_index(&self.turns, id) {
                     if !self.recording {
                         self.session.tab = Tab::Full;
                     }
@@ -821,7 +821,7 @@ impl Desktop {
                         .fields
                         .get("evidence")
                         .and_then(|v| v["turn_id"].as_u64())
-                        .and_then(|id| self.turns.iter().position(|r| r.turn_id == id))
+                        .and_then(|id| store::TranscriptTurn::presentation_index(&self.turns, id))
                     {
                         self.list.scroll_to_reveal_item(n);
                     }

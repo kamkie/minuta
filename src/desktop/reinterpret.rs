@@ -10,6 +10,15 @@ pub(super) struct RetryTurn {
 }
 
 impl Desktop {
+    // A group clip can replace one caption only after a complete merge.
+    fn shares_clip(&self, row: &store::TranscriptTurn) -> bool {
+        row.resegment.as_ref().is_some_and(|s| {
+            self.turns.iter().any(|other| {
+                other.turn_id != row.turn_id && s.group.contains(&other.turn_id) && !other.hidden()
+            })
+        })
+    }
+
     fn preview_model(&self, line: &str, cx: &Context<Self>) -> Option<String> {
         (self.analysis_enabled()
             && self.prefs.auto_repair
@@ -75,6 +84,12 @@ impl Desktop {
         };
         if row.manual_edit.is_some() {
             return d.child(self.small(tr("Manually edited", "Poprawiono ręcznie")));
+        }
+        if self.shares_clip(row) {
+            return d.child(self.small(tr(
+                "Audio shared across captions",
+                "Wspólne nagranie kilku wypowiedzi",
+            )));
         }
         let astra = tr("Reinterpret with Astra", "Rozpoznaj z Astrą");
         d = d
@@ -146,7 +161,11 @@ impl Desktop {
         let Some(row) = self
             .turns
             .get(index)
-            .filter(|r| r.manual_edit.is_none() && self.lines.get(index) == Some(line))
+            .filter(|r| {
+                r.manual_edit.is_none()
+                    && !self.shares_clip(r)
+                    && self.lines.get(index) == Some(line)
+            })
             .cloned()
         else {
             return Err(changed());
@@ -329,14 +348,19 @@ impl Desktop {
             )
             .into());
         }
+        row.remember_segment();
         if edited != *text {
             row.manual_edit = Some(edited.clone());
         }
-        row.display_text = edited;
+        if let Some(s) = &mut row.resegment {
+            s.text.clone_from(&edited);
+        } else {
+            row.display_text.clone_from(&edited);
+        }
         row.memory_edits.clear();
         row.correction = Some(store::Correction {
             heard: row.raw_text.clone(),
-            likely: row.display_text.clone(),
+            likely: edited,
             source: "reinterpret".into(),
             reason: "repair".into(),
             confidence: 1.,

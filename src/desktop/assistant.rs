@@ -44,6 +44,11 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
         .skip(start)
         .map(|(index, (line, row))| {
             let (time, speaker, _) = actions::split_line(line);
+            // Keep physical indices for cursors and revision checks. The
+            // outgoing batch omits these slots.
+            if row.hidden() {
+                return json!({"turn_id":row.turn_id,"index":index,"hidden":true,"text":""});
+            }
             if matches!(speaker, live::MUTED | live::COMMAND) {
                 return json!({"turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":"","muted":true});
             }
@@ -568,7 +573,11 @@ fn hint_focus<'a>(
         if requested && !preview.is_empty() {
             return None;
         }
-        return rows.last().filter(|_| !remote_preview(preview));
+        return rows
+            .iter()
+            .rev()
+            .find(|r| !r.hidden())
+            .filter(|_| !remote_preview(preview));
     }
     None
 }
@@ -1569,7 +1578,10 @@ impl Desktop {
                 _ => end.saturating_sub(12).min(sent.first),
             }
             .min(end);
-            let recent = turns(&sent.snapshot, &sent.rows[..end], start);
+            let recent = turns(&sent.snapshot, &sent.rows[..end], start)
+                .into_iter()
+                .filter(|t| t["hidden"] != true)
+                .collect();
             extra.live = Some((
                 self.session
                     .socket
@@ -1889,7 +1901,7 @@ impl Desktop {
         minuta["live_notes"] = json!(self.prefs.auto_notes);
         minuta["transcription"] = json!(self.get("speech", cx));
         Some(json!({
-            "recent_evidence":self.turns.iter().zip(self.lines.iter()).rev().filter(|(_,l)|!live::muted_line(l)).take(3).map(|(r,_)|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
+            "recent_evidence":self.turns.iter().zip(self.lines.iter()).rev().filter(|(r,l)|!r.hidden() && !live::muted_line(l)).take(3).map(|(r,_)|json!({"turn_id":r.turn_id,"text":r.visible()})).collect::<Vec<_>>(),
             "commentary":commentary.map(|r|json!({"turn_id":r.turn_id,"text":r.visible()})),
             "hint_mode":if explicitly_requested {"manual"} else if direct && !requested {"direct"} else {"auto"},
             "direct":direct && !requested && !self.session.finishing,
@@ -1994,7 +2006,7 @@ impl Desktop {
             context: json!({"phase":memory["phase"],"focus":memory["focus"],"role":memory["role"],"purpose":memory["purpose"],
                 "self_name":memory["self_name"],"actions":tasks::context(&self.topics)}),
             topics: sent.before.clone(),
-            turns: batch,
+            turns: batch.into_iter().filter(|t| t["hidden"] != true).collect(),
             first_new: sent.first,
             guidance,
             recent_hints: history

@@ -123,6 +123,10 @@ impl MuteHistory {
 }
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
+pub(crate) fn unattributed(name: &str) -> bool {
+    name == LABELS[1] || name == "Others"
+}
+
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;
@@ -503,6 +507,7 @@ pub struct Captions {
     pub remote_processed: Option<u64>,
     identities: attribution::Identities,
     pub(crate) private: bool,
+    pub(crate) audio_file: String,
     pub mute: MuteHistory,
 
     pub languages: Vec<String>,
@@ -552,7 +557,8 @@ fn amend(row: &mut TranscriptTurn, changes: &[TranscriptTurn]) -> bool {
         return false;
     };
     if row.manual_edit.is_some()
-        || row.correction.as_ref().is_some_and(|c| c.reason == "astra")
+        || new.resegment.is_none()
+            && row.correction.as_ref().is_some_and(|c| c.reason == "astra")
             && new
                 .correction
                 .as_ref()
@@ -620,11 +626,16 @@ impl Captions {
             })
     }
     pub fn turns(&self) -> Vec<TranscriptTurn> {
+        let disputed = self.disputed_groups();
         self.prefix_turns
             .iter()
             .cloned()
             .chain(self.turns.iter().map(|(&(start, source), row)| {
                 let mut row = row.clone();
+                if disputed.contains(&row.turn_id) {
+                    row.unjoin();
+                }
+                row.mixed_voices = self.mixed_turn(start, source);
                 if self.assigned.is_some() || self.corrections.contains_key(&start) {
                     row.dialogue.clear();
                 } else {
@@ -632,6 +643,15 @@ impl Captions {
                         self.resolve_part(row.turn_id, i, part);
                     }
                 }
+                row.audio_file.clone_from(&self.audio_file);
+                row.private_audio = self.private
+                    || source == 0
+                        && self.spans.get(&(start, source)).is_some_and(|&(end, _)| {
+                            self.mute
+                                .exclusions(start, end)
+                                .iter()
+                                .any(|&(a, b)| a < end && b > start)
+                        });
                 row.span =
                     self.spans
                         .get(&(start, source))
@@ -750,10 +770,41 @@ impl Captions {
                 .max()
                 .unwrap_or(0);
         }
-        // A new ASR decode replaces a provisional Whisper block. Relabels
-        // and display corrections never allocate an identity.
         let mut row = TranscriptTurn::new(self.next_id + 1, &text);
         script_guard(&mut row, &self.languages);
+        // A replacement or late interruption invalidates the whole cut.
+        // A filtered new decode never enters the timeline.
+        let affected = self
+            .turns
+            .get(&key)
+            .and_then(|r| r.resegment.as_ref())
+            .or_else(|| {
+                if row.visible().trim().is_empty() {
+                    return None;
+                }
+                let (_, left) = self.turns.range(..key).next_back()?;
+                let (_, right) = self.turns.range(key..).next()?;
+                left.resegment
+                    .as_ref()
+                    .filter(|s| s.group.contains(&right.turn_id))
+            });
+        if let Some(group) = affected.map(|s| s.group.clone()) {
+            if self.manually_joined().iter().any(|id| group.contains(id)) {
+                // Keep every physical source of a manual edit. A new
+                // interruption still gets its own chronological slot.
+                if self.turns.contains_key(&key) {
+                    return;
+                }
+            } else {
+                for row in self
+                    .turns
+                    .values_mut()
+                    .filter(|r| group.contains(&r.turn_id))
+                {
+                    row.unjoin();
+                }
+            }
+        }
         if row.visible().trim().is_empty() {
             self.filtered.insert(key, text);
             self.lines.remove(&key);
@@ -787,8 +838,10 @@ impl Captions {
             {
                 let body = line.trim_end_matches(['\r', '\n']);
                 if amend(row, changes) {
-                    let label = body.len() - TranscriptTurn::words(body).len();
-                    text.push_str(&body[..label]);
+                    if let Some((label, _)) = TranscriptTurn::split_body(body) {
+                        text.push_str(label);
+                        text.push_str(" · ");
+                    }
                     text.push_str(row.visible());
                     text.push_str(&line[body.len()..]);
                 } else {
@@ -1020,20 +1073,24 @@ impl Captions {
         name: &str,
     ) -> Result<()> {
         let mut updated = self.transcript();
-        crate::store::relabel(&mut updated, index, expected, name)?;
+        let members =
+            crate::store::relabel_group(&mut updated, &self.turns(), index, expected, name)?;
         let before = self.prefix.lines().count();
         if index < before {
-            crate::store::relabel(&mut self.prefix, index, expected, name)?;
-        } else {
-            let mut row = before;
-            let (&(ms, _), _) = self
+            crate::store::relabel_group(
+                &mut self.prefix,
+                &self.prefix_turns,
+                index,
+                expected,
+                name,
+            )?;
+        }
+        for i in members.into_iter().filter(|i| *i >= before) {
+            let &(ms, _) = self
                 .lines
-                .iter()
-                .find(|&(&(_, src), text)| {
-                    let found = row == index && src == usize::from(!local(name));
-                    row += text.split('\n').count();
-                    found
-                })
+                .keys()
+                .nth(i - before)
+                .filter(|&&(_, src)| src == usize::from(!local(name)))
                 .ok_or(crate::i18n::tr(
                     "The turn has changed.",
                     "Wypowiedź uległa zmianie.",
@@ -1064,6 +1121,17 @@ impl Captions {
     // Every snapshot contains all committed turns, including earlier failed writes.
     pub(crate) fn checkpoint(&mut self, dir: &std::path::Path) {
         self.refresh_identities();
+        let disputed = self.disputed_groups();
+        if !disputed.is_empty() {
+            for row in self
+                .turns
+                .values_mut()
+                .filter(|r| disputed.contains(&r.turn_id))
+            {
+                row.unjoin();
+            }
+            self.revision += 1;
+        }
         if self.private {
             return;
         }
@@ -1127,35 +1195,80 @@ impl Captions {
             .or_else(|| self.tentative.get(&ms))
     }
 
+    fn speaker(&self, ms: u64, source: usize) -> std::borrow::Cow<'_, str> {
+        if source == 0 {
+            return self.mic_label(ms).into();
+        }
+        if let Some(name) = self.remote_name(ms) {
+            return name.as_str().into();
+        }
+        self.spans
+            .get(&(ms, source))
+            .and_then(|&(end, _)| self.voices.label(ms, end))
+            .map_or_else(|| LABELS[source].into(), Into::into)
+    }
+
+    fn mixed_turn(&self, ms: u64, source: usize) -> bool {
+        source == 1
+            && self
+                .spans
+                .get(&(ms, source))
+                .is_some_and(|&(end, _)| self.voices.mixed(ms, end).is_some())
+    }
+
+    // Automatic updates may retire an entire join only when none of its
+    // members carries a user edit. Explicit Undo uses the saved snapshot.
+    fn manually_joined(&self) -> BTreeSet<u64> {
+        self.turns
+            .values()
+            .filter(|r| r.manual_edit.is_some())
+            .filter_map(|r| r.resegment.as_ref())
+            .flat_map(|s| s.group.iter().copied())
+            .collect()
+    }
+
+    // Both readers must agree even between diarization and the checkpoint
+    // that permanently retires the disputed overlay.
+    fn disputed_groups(&self) -> BTreeSet<u64> {
+        let mut first = BTreeMap::new();
+        let mut disputed = BTreeSet::new();
+        for (&(ms, src), row) in &self.turns {
+            let Some(s) = &row.resegment else { continue };
+            let name = self.speaker(ms, src);
+            if unattributed(&name)
+                || row.mixed_voices
+                || self.mixed_turn(ms, src)
+                || first.entry(s.group.first()).or_insert_with(|| name.clone()) != &name
+            {
+                disputed.extend(s.group.iter().copied());
+            }
+        }
+        if !disputed.is_empty() {
+            let protected = self.manually_joined();
+            disputed.retain(|id| !protected.contains(id));
+        }
+        disputed
+    }
+
     pub fn transcript(&self) -> String {
+        let disputed = self.disputed_groups();
         let current = self
             .lines
             .iter()
             .map(|(&(ms, src), line)| {
-                let line = self
-                    .turns
-                    .get(&(ms, src))
-                    .map_or(line.as_str(), TranscriptTurn::visible);
+                let line = self.turns.get(&(ms, src)).map_or(line.as_str(), |r| {
+                    if disputed.contains(&r.turn_id) {
+                        &r.display_text
+                    } else {
+                        r.visible()
+                    }
+                });
                 let stamp = self.offset_ms.saturating_add(ms);
-                let name = (src == 1).then(|| self.remote_name(ms)).flatten();
-                let voice = if src == 1 && name.is_none() {
-                    self.spans
-                        .get(&(ms, src))
-                        .and_then(|&(end, _)| self.voices.label(ms, end))
-                } else {
-                    None
-                };
                 format!(
                     "[{:02}:{:02}] {} · {}",
                     stamp / 60000,
                     stamp / 1000 % 60,
-                    name.or(voice.as_ref())
-                        .map(String::as_str)
-                        .unwrap_or_else(|| if src == 0 {
-                            self.mic_label(ms)
-                        } else {
-                            LABELS[src]
-                        }),
+                    self.speaker(ms, src),
                     line
                 )
             })

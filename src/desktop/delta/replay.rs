@@ -63,9 +63,12 @@ fn copy(from: &Path, dir: &Path, limit: u64) -> Source {
         let (label, spoken) = line.split_once(" · ").unwrap_or((&line, ""));
         let mut row = serde_json::from_value::<TranscriptTurn>(turn["layer"].clone())
             .unwrap_or_else(|_| TranscriptTurn::new(result.rows.len() as u64 + 1, spoken));
+        row.audio_file = turn["file"].as_str().unwrap_or_default().into();
+        row.private_audio = turn["private_audio"] == true;
         let mut line = line.clone();
         if row.manual_edit.is_none() {
             row.correction = None;
+            row.resegment = None;
             row.memory_edits.clear();
             row.display_text.clone_from(&row.raw_text);
             line = format!("{label} · {}", row.raw_text);

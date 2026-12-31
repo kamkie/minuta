@@ -191,6 +191,7 @@ fn next_job(
             || c.assigned.is_some()
             || c.corrections.contains_key(&start)
             || row.manual_edit.is_some()
+            || row.resegment.is_some()
             || !row.dialogue.is_empty()
         {
             continue;
@@ -438,6 +439,24 @@ async fn run_aligner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joined_turn_is_excluded_from_alignment_jobs() {
+        let mut c = crate::live::Captions::default();
+        c.voices.separate = true;
+        c.voices
+            .extend(2000, vec![(0, 1000, 1), (1000, 2000, 2)])
+            .unwrap();
+        c.spans.insert((0, 1), (2000, 0));
+        c.turns
+            .insert((0, 1), crate::store::TranscriptTurn::new(1, "One two"));
+        assert!(needs_split(&c));
+        assert!(c.turns()[0].mixed_voices);
+        c.turns.get_mut(&(0, 1)).unwrap().resegment = Some(crate::store::Resegmentation {
+            group: vec![1, 2],
+            text: "One two three".into(),
+        });
+        assert!(!needs_split(&c));
+    }
     #[test]
     fn clip_requires_contiguous_packets() {
         let mut a = Audio::default();

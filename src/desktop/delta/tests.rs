@@ -971,6 +971,67 @@ fn delta_queued_write_does_not_reach_the_meeting_after_a_reroute(
 }
 
 #[gpui_kit::test]
+fn delta_resegment_rolls_back_and_retries_the_same_call(cx: &mut gpui_kit::TestAppContext) {
+    let (f, dir, _listener) = record(cx);
+    let feed = crate::live::Captions::resume(String::new(), 0);
+    {
+        let mut c = feed.lock().unwrap();
+        c.audio_file = "audio.wav".into();
+        c.set_pair("Ada").unwrap();
+        c.spans.insert((0, 1), (900, 700));
+        c.spans.insert((1000, 1), (1800, 700));
+    }
+    crate::live::complete(&feed, &dir, 1, 0, "dalsza").unwrap();
+    crate::live::complete(&feed, &dir, 1, 1000, "krawędź").unwrap();
+    f.run(cx, |entity, _, cx| {
+        entity.update(cx, |v, cx| {
+            let mut settings = v.config(cx);
+            settings.model = "whisper".into();
+            let c = feed.lock().unwrap();
+            crate::quality::capture(&dir, &c, "audio.wav", &settings).unwrap();
+            let raw = c.transcript();
+            let rows = c.turns();
+            v.update_captions(raw.clone(), rows.clone(), cx);
+            let batch = v.delta_batch().unwrap();
+            let op = json!({"op":"resegment","turn_ids":[1,2],
+                "rows":[{"turn_id":2,"text":"dalsza krawędź"}]});
+            let args = json!({"base_rev":batch["state"]["transcript_rev"],"ops":[op]});
+            let call = tool_call("join", "transcript_patch", args);
+            // An external edit landed since the UI read these captions.
+            let path = store::transcript_path(&dir).unwrap();
+            let edited = raw.replace("krawędź", "changed");
+            std::fs::write(&path, &edited).unwrap();
+            assert_eq!(v.delta_call(&call, cx)["code"], "save_failed");
+            assert_eq!(store::document(&dir).unwrap().transcript, edited);
+            assert_eq!(*v.turns, rows);
+            std::fs::write(&path, &raw).unwrap();
+            let blocker = dir.join("turns.tmp");
+            std::fs::create_dir(&blocker).unwrap();
+            let failed = v.delta_call(&call, cx);
+            assert_eq!(failed["code"], "save_failed", "{failed}");
+            assert_eq!(*v.turns, rows);
+            assert_eq!(store::document(&dir).unwrap().turns, rows);
+            std::fs::remove_dir(&blocker).unwrap();
+            let reply = v.delta_call(&call, cx);
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert_eq!(v.delta_call(&call, cx), reply);
+            assert_eq!(v.turns.len(), 2);
+            assert!(v.turns[0].hidden());
+            assert_eq!(v.turns[1].visible(), "dalsza krawędź");
+            let doc = store::document(&dir).unwrap();
+            assert_eq!(*v.turns, doc.turns);
+            assert_eq!(doc.transcript, v.transcript);
+            assert_eq!(
+                std::fs::read(dir.join("transcript-original.txt")).unwrap(),
+                raw.as_bytes()
+            );
+            v.finish_delta(&raw, &rows);
+            assert_eq!(v.delta_batch().unwrap()["edited_turns"], json!([]));
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn delta_failed_hint_save_can_be_retried(cx: &mut gpui_kit::TestAppContext) {
     let (f, dir, _listener) = record(cx);
     let call = || {

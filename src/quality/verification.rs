@@ -48,6 +48,7 @@ impl Background {
                 && !self.jobs.contains_key(&row.turn_id)
                 && row.raw_text == check.raw
                 && row.manual_edit.is_none()
+                && row.resegment.is_none()
                 && row.correction.as_ref().is_none_or(|e| e.source == "memory")
                 && !live::muted_line(line)
                 && TranscriptTurn::words(line) == row.visible())
@@ -329,6 +330,7 @@ fn eligible(t: &Turn) -> bool {
         && !t.estimated
         && t.layer.as_ref().is_some_and(|r| {
             r.manual_edit.is_none()
+                && r.resegment.is_none()
                 && r.visible() == t.text()
                 && r.correction
                     .as_ref()

@@ -1,12 +1,14 @@
 //! Reversible wording corrections proposed by the agent. The recognized text
 //! stays in raw_text, so evidence quotes survive every correction.
-use super::{Meeting, Op, Reject, Status, conversation, fingerprint};
-use crate::store::{Correction, TranscriptTurn};
+use super::{Ledger, Meeting, Op, Reject, conversation, fingerprint};
+use crate::store::{Correction, Resegmentation, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_script::{Script, UnicodeScript};
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum TranscriptOp {
     Correct {
         turn_id: u64,
@@ -17,9 +19,17 @@ pub(super) enum TranscriptOp {
         #[serde(default)]
         vocabulary: Option<bool>,
     },
-    /// Reserved for the reversible speaker overlay. The payload is not
-    /// inspected until that operation is enabled.
-    Resegment {},
+    Resegment {
+        turn_ids: Vec<u64>,
+        rows: Vec<OutputRow>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OutputRow {
+    turn_id: u64,
+    text: String,
 }
 
 pub(super) fn key(id: u64) -> String {
@@ -33,6 +43,12 @@ pub(super) fn hash(row: &TranscriptTurn, line: &str) -> u64 {
         &row.raw_text,
         row.visible(),
         row.manual_edit.is_some(),
+        &row.resegment,
+        &row.dialogue,
+        &row.audio_file,
+        row.span,
+        row.private_audio,
+        row.mixed_voices,
         label,
     ))
 }
@@ -104,22 +120,271 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
     next
 }
 
-pub(super) fn apply(m: &Meeting, rows: &mut [TranscriptTurn], op: TranscriptOp) -> Op {
-    let TranscriptOp::Correct {
-        turn_id,
-        heard,
-        likely,
-        reason,
-        confidence,
-        vocabulary,
-    } = op
-    else {
-        return Err(Reject::new(
-            Status::Unsupported,
-            "resegment_not_enabled",
-            "Speaker boundaries cannot be changed yet.",
+// Compare the full Unicode stream, including marks and symbols. Only spacing
+// and sentence punctuation at a cut can vary. A separator next to a number
+// belongs to that number even when the caption ends there.
+#[derive(Default)]
+struct Wording {
+    body: String,
+    gaps: std::collections::BTreeMap<usize, String>,
+    cuts: Vec<usize>,
+}
+
+impl Wording {
+    fn sentence_punctuation(c: char) -> bool {
+        matches!(
+            c,
+            '.' | ',' | ':' | ';' | '?' | '!' | '…' | '。' | '，' | '！' | '？'
+        )
+    }
+
+    fn from_rows<'a>(rows: impl Iterator<Item = &'a str>) -> Self {
+        let mut out = Self::default();
+        for text in rows.filter(|s| !s.is_empty()) {
+            let mut chars = text.nfd().flat_map(char::to_lowercase).nfd().peekable();
+            let mut digit = false;
+            while let Some(c) = chars.next() {
+                if c.is_whitespace()
+                    || Self::sentence_punctuation(c)
+                        && !digit
+                        && !chars.peek().is_some_and(|c| c.is_numeric())
+                {
+                    out.gaps.entry(out.body.len()).or_default().push(c);
+                } else {
+                    out.body.push(c);
+                }
+                digit = c.is_numeric();
+            }
+            out.cuts.push(out.body.len());
+        }
+        out
+    }
+
+    // At a moved cut the other version must still have a word boundary.
+    // Numeric punctuation remains in body, so check both sides of it too.
+    fn allows_cut(&self, at: usize) -> bool {
+        if self.cuts.contains(&at)
+            || self
+                .gaps
+                .get(&at)
+                .is_some_and(|s| s.contains(char::is_whitespace))
+        {
+            return true;
+        }
+        let (left, right) = self.body.split_at(at);
+        let mut before = left.chars().rev().filter(|&c| !is_combining_mark(c));
+        let mut after = right.chars();
+        let (Some(a), Some(b)) = (before.next(), after.next()) else {
+            return true;
+        };
+        if is_combining_mark(b)
+            || a.is_numeric()
+                && Self::sentence_punctuation(b)
+                && after.next().is_some_and(char::is_numeric)
+            || b.is_numeric()
+                && Self::sentence_punctuation(a)
+                && before.next().is_some_and(char::is_numeric)
+        {
+            return false;
+        }
+        if a.is_numeric() && b.is_numeric() {
+            return false;
+        }
+        let spaceless = |c: char| {
+            matches!(
+                c.script(),
+                Script::Han
+                    | Script::Hiragana
+                    | Script::Katakana
+                    | Script::Thai
+                    | Script::Lao
+                    | Script::Khmer
+                    | Script::Myanmar
+            )
+        };
+        !a.is_alphanumeric() || !b.is_alphanumeric() || spaceless(a) || spaceless(b)
+    }
+
+    fn conserved(mut self, mut other: Self) -> bool {
+        if self.body != other.body
+            || !self.cuts.iter().all(|&at| other.allows_cut(at))
+            || !other.cuts.iter().all(|&at| self.allows_cut(at))
+        {
+            return false;
+        }
+        for at in self.cuts.iter().chain(&other.cuts) {
+            self.gaps.remove(at);
+            other.gaps.remove(at);
+        }
+        self.gaps == other.gaps
+    }
+}
+
+fn resegment(
+    m: &Meeting,
+    rows: &mut [TranscriptTurn],
+    ids: &[u64],
+    output: Vec<OutputRow>,
+    ledger: &Ledger,
+    base: u64,
+) -> Op {
+    if !(2..=4).contains(&ids.len()) || output.is_empty() || output.len() > ids.len() {
+        return Err(Reject::invalid(
+            "row_count",
+            "Supply 2-4 turn_ids and their new rows.",
         ));
+    }
+    for &id in ids {
+        ledger.fresh(&key(id), base)?;
+    }
+    let start = rows
+        .iter()
+        .position(|r| r.turn_id == ids[0])
+        .ok_or_else(|| Reject::invalid("unknown_turn", ""))?;
+    let targets: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(_, r)| !r.hidden())
+        .take(ids.len())
+        .map(|(i, _)| i)
+        .collect();
+    if !targets
+        .iter()
+        .map(|&i| rows[i].turn_id)
+        .eq(ids.iter().copied())
+    {
+        return Err(Reject::invalid(
+            "not_adjacent",
+            "Use adjacent visible turns in transcript order.",
+        ));
+    }
+    // Include the provenance of any earlier joins. Otherwise editing one
+    // surviving caption would orphan its hidden source or split an Undo.
+    let mut group = std::collections::BTreeSet::new();
+    for &i in &targets {
+        group.insert(rows[i].turn_id);
+        if let Some(s) = &rows[i].resegment {
+            group.extend(&s.group);
+        }
+    }
+    let members: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| group.contains(&r.turn_id))
+        .map(|(i, _)| i)
+        .collect();
+    if members.len() != group.len() {
+        return Err(Reject::invalid("missing_source", ""));
+    }
+    let lines: Vec<_> = m.transcript.lines().collect();
+    let mut origin = None;
+    for &i in &members {
+        let row = &rows[i];
+        ledger.fresh(&key(row.turn_id), base)?;
+        let line = lines
+            .get(i)
+            .ok_or_else(|| Reject::invalid("unknown_turn", ""))?;
+        if row.private_audio || crate::live::muted_line(line) {
+            return Err(Reject::locked("muted_turn", ""));
+        }
+        if row.manual_edit.is_some() {
+            return Err(Reject::locked("manual_edit", ""));
+        }
+        if !row.dialogue.is_empty() {
+            return Err(Reject::locked("dialogue", ""));
+        }
+        let speaker = crate::desktop::actions::split_line(line).1;
+        if row.mixed_voices || crate::live::unattributed(speaker) {
+            return Err(Reject::locked(
+                "unattributed",
+                "Wait for a single speaker label.",
+            ));
+        }
+        let span = row
+            .span
+            .filter(|s| s.start < s.end && s.source <= 1)
+            .ok_or_else(|| Reject::invalid("missing_span", ""))?;
+        let here = (row.audio_file.as_str(), span.source, speaker);
+        if speaker.is_empty()
+            || row.audio_file.is_empty()
+            || origin.replace(here).is_some_and(|prior| prior != here)
+        {
+            return Err(Reject::invalid(
+                "different_source",
+                "Use one speaker, channel and recording.",
+            ));
+        }
+    }
+    let mut text = vec![String::new(); ids.len()];
+    let mut remaining = ids.iter().copied().enumerate();
+    for part in output {
+        let Some((at, _)) = remaining.find(|&(_, id)| id == part.turn_id) else {
+            return Err(Reject::invalid(
+                "output_order",
+                "Use each input ID at most once in transcript order.",
+            ));
+        };
+        if part.text.chars().any(char::is_control) {
+            return Err(Reject::invalid("single_line", ""));
+        }
+        text[at] = part.text.trim().to_owned();
+    }
+    if text.iter().all(String::is_empty)
+        || !Wording::from_rows(targets.iter().map(|&i| rows[i].visible()))
+            .conserved(Wording::from_rows(text.iter().map(String::as_str)))
+    {
+        return Err(Reject::invalid(
+            "wording_changed",
+            "Keep all words in order. Use correct for wording changes.",
+        ));
+    }
+    if !m.writable {
+        return Err(Reject::locked("saving", "Captions are being saved."));
+    }
+    let group: Vec<_> = members.iter().map(|&i| rows[i].turn_id).collect();
+    let mut result = Vec::new();
+    for i in members {
+        let row = &mut rows[i];
+        let next = if let Some(at) = targets.iter().position(|&j| j == i) {
+            result.push(json!({"turn_id":row.turn_id,"text":text[at]}));
+            std::mem::take(&mut text[at])
+        } else {
+            row.visible().to_owned()
+        };
+        // The first join can replace a cited audio review. Later joins
+        // can replace a cited presentation of the same physical row.
+        row.remember_evidence();
+        row.resegment = Some(Resegmentation {
+            group: group.clone(),
+            text: next,
+        });
+    }
+    Ok(json!({"rows":result}))
+}
+
+pub(super) fn apply(
+    m: &Meeting,
+    rows: &mut [TranscriptTurn],
+    op: TranscriptOp,
+    ledger: &Ledger,
+    base: u64,
+) -> Op {
+    let (turn_id, heard, likely, reason, confidence, vocabulary) = match op {
+        TranscriptOp::Resegment {
+            turn_ids,
+            rows: output,
+        } => return resegment(m, rows, &turn_ids, output, ledger, base),
+        TranscriptOp::Correct {
+            turn_id,
+            heard,
+            likely,
+            reason,
+            confidence,
+            vocabulary,
+        } => (turn_id, heard, likely, reason, confidence, vocabulary),
     };
+    ledger.fresh(&key(turn_id), base)?;
     let at = rows
         .iter()
         .position(|r| r.turn_id == turn_id)
@@ -157,7 +422,7 @@ pub(super) fn apply(m: &Meeting, rows: &mut [TranscriptTurn], op: TranscriptOp) 
     // The first correction shares every rule with batch analysis. A second one
     // is checked against the wording currently on screen.
     let current = TranscriptTurn::new(turn_id, row.visible());
-    let first = row.correction.is_none();
+    let first = row.correction.is_none() && row.resegment.is_none();
     let source = if first { row } else { &current };
     let data = json!({"corrections":[{"turn_id":turn_id,"heard":heard,"likely":likely,
         "reason":reason,"confidence":confidence,"vocabulary":vocabulary.unwrap_or(false)}]});
@@ -169,7 +434,16 @@ pub(super) fn apply(m: &Meeting, rows: &mut [TranscriptTurn], op: TranscriptOp) 
                 "Replace whole words with 1-6 different words on one line and give a reason.",
             )
         })?;
-    let next = if first {
+    let next = if let Some(segment) = &row.resegment {
+        let mut next = row.clone();
+        next.remember_segment();
+        next.resegment = Some(Resegmentation {
+            group: segment.group.clone(),
+            text: update.display_text,
+        });
+        next.correction_terms = update.correction_terms;
+        next
+    } else if first {
         update
     } else {
         let edit = update
@@ -181,7 +455,7 @@ pub(super) fn apply(m: &Meeting, rows: &mut [TranscriptTurn], op: TranscriptOp) 
     if !m.writable {
         return Err(Reject::locked("saving", "Captions are being saved."));
     }
-    let text = next.display_text.clone();
+    let text = next.visible().to_owned();
     rows[at] = next;
     Ok(json!({"turn_id":turn_id,"text":text}) as Value)
 }

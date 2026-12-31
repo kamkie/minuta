@@ -162,13 +162,13 @@ impl Desktop {
         }
         // Ranking state follows the cards, so a failed save can be retried.
         self.session.hint_run = run;
-        if !out.corrections.is_empty() {
+        if !out.transcript_changes.is_empty() {
             let ids = out
-                .corrections
+                .transcript_changes
                 .iter()
                 .map(|r| r.turn_id)
                 .collect::<std::collections::BTreeSet<_>>();
-            if let Err(error) = self.apply_wording(out.corrections, true, cx) {
+            if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
             }
             // The note already reflects the agent's own corrections.
