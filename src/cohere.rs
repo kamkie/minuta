@@ -238,7 +238,9 @@ impl Reading {
                 && last as usize * 24 <= pause
                 && pcm.len() == 8 * SECOND
                 && pcm[pause..edge + SECOND / 20]
-                    .chunks_exact(SECOND / 20)
+                    .as_chunks::<{ SECOND / 20 }>()
+                    .0
+                    .iter()
                     .all(|packet| live::rms(packet) <= 115.))
             .then_some((self.text.len(), edge));
         };
@@ -1045,7 +1047,12 @@ mod tests {
             ] {
                 let feed = Feed::default();
                 let (tx, mut rx) = mpsc::channel(161);
-                for (i, packet) in onset_audio().chunks_exact(SECOND / 20).enumerate() {
+                for (i, packet) in onset_audio()
+                    .as_chunks::<{ SECOND / 20 }>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     tx.try_send(Packet {
                         source: 1,
                         ms: i as u64 * 50,
