@@ -424,7 +424,7 @@ struct State {
     session: Option<Session>,
     // Clips the current thread holds. A replacement needs them again.
     heard: BTreeSet<u64>,
-    // Speech of earlier recordings, reviewed by the audio lane or processed
+    // Speech of earlier recordings, reviewed by the audio lane or answered
     // without attached audio. Its clips stay out of every thread of this
     // recording, whatever mode the user picks later.
     excluded: BTreeSet<u64>,
@@ -1683,9 +1683,19 @@ impl Agent {
         let empty = Value::Null;
         let delta = extra.delta.as_ref().unwrap_or(&empty);
         let all = spoken(delta.get("document"));
+        // The board cursor moves on after a skipped turn. This does not.
+        let last = extra.turns.last().and_then(|t| t["index"].as_u64());
+        let Outstanding {
+            late,
+            edited,
+            mut fresh,
+        } = self.watch.lock().outstanding(&all, last);
+        // Skipped captions can be older than the recent ones in the batch.
+        let mut audible = extra.turns.clone();
+        audible.extend(late.iter().map(|t| (*t).clone()));
         let (wav, mut map) = if state.effective.audio == AgentAudio::Single {
             let known = state.heard.union(&state.excluded).copied().collect();
-            prepare_clips(app, dir, id, &extra.turns, &known, pending).await?
+            prepare_clips(app, dir, id, &audible, &known, pending).await?
         } else {
             Default::default()
         };
@@ -1708,13 +1718,6 @@ impl Agent {
                 "The same meeting continues. Minuta starts a new live note. Build it from the transcript so far, whose wording replaces what this thread holds, because captions may have been corrected between the recordings.",
             );
         }
-        // The board cursor moves on after a skipped turn. This does not.
-        let last = extra.turns.last().and_then(|t| t["index"].as_u64());
-        let Outstanding {
-            late,
-            edited,
-            mut fresh,
-        } = self.watch.lock().outstanding(&all, last);
         section_of(&mut message, "Still to cover", LATE, &late);
         section_of(&mut message, "Corrected captions", EDITED, &edited);
         let mut cited = late;
@@ -1776,7 +1779,7 @@ impl Agent {
         if !map.is_empty() {
             // A clip may arrive in a later batch than its caption.
             for clip in &mut map {
-                if let Some(turn) = extra.turns.iter().find(|t| t["turn_id"] == clip["turn_id"]) {
+                if let Some(turn) = audible.iter().find(|t| t["turn_id"] == clip["turn_id"]) {
                     clip["time"] = turn["time"].clone();
                     clip["text"] = turn.get("display_text").unwrap_or(&turn["text"]).clone();
                 }
@@ -1921,9 +1924,6 @@ impl Agent {
             watched.shown.extend(&asked);
             (asked, watched.cancelled)
         };
-        if state.effective.audio != AgentAudio::Single {
-            state.excluded.extend(asked.keys());
-        }
         let (turn, reply) = match ended {
             Ended::Reply(turn, reply) if !cancelled => (turn, reply),
             _ => return Ok(false),
@@ -1942,6 +1942,10 @@ impl Agent {
             }
         };
         let own = applied.inspect_err(|_| self.bill(mode, charge))?;
+        // Speech that no update answered still needs its clips.
+        if state.effective.audio != AgentAudio::Single {
+            state.excluded.extend(asked.keys());
+        }
         let mut watched = self.watch.lock();
         watched.covered.extend(asked);
         // The agent knows the wording it chose itself.
