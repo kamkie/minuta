@@ -7,6 +7,7 @@ mod astra_review;
 mod billing;
 mod board;
 mod chat_account;
+mod citations;
 mod conversation;
 mod delta;
 mod devices;

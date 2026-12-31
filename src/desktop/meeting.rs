@@ -598,8 +598,8 @@ impl Desktop {
             .session
             .selected
             .and_then(|i| self.topics.topics.get(i))
-            .and_then(|t| t.fields.get("evidence")?["turn_id"].as_u64())
-            .and_then(|id| store::TranscriptTurn::presentation_index(&turns, id));
+            .and_then(|t| t.fields.get("evidence"))
+            .and_then(|v| citations::Citations::new(&turns).proof(v));
         let local_draft = self.meter["local_draft"] == true;
         let stable =
             [0, 1].map(|i: usize| self.meter["stable"][i].as_u64().unwrap_or_default() as usize);

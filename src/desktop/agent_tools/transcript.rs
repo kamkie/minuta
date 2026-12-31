@@ -294,6 +294,39 @@ impl Wording {
     }
 }
 
+/// Locate the first word of a physical quote across a moved cut. Reuse
+/// the same conservation check as resegment, including Unicode and numbers.
+pub(in crate::desktop) fn moved_quote(
+    group: &[&TranscriptTurn],
+    source: &TranscriptTurn,
+    quote: &str,
+) -> Option<u64> {
+    let text = &source.display_text;
+    let start = text.find(quote)?;
+    if start != text.rfind(quote)? {
+        return None;
+    }
+    let before = Wording::from_rows(group.iter().map(|r| r.display_text.as_str()));
+    let visible = group.iter().filter(|r| !r.visible().is_empty());
+    let after = Wording::from_rows(visible.clone().map(|r| r.visible()));
+    let prefix = group
+        .iter()
+        .take_while(|r| r.turn_id != source.turn_id)
+        .map(|r| r.display_text.as_str())
+        .chain([&text[..start]]);
+    let offset = Wording::from_rows(prefix).body.len();
+    let words = Wording::from_rows([quote].into_iter()).body;
+    if words.is_empty() || !before.body.get(offset..)?.starts_with(&words) {
+        return None;
+    }
+    let target = visible
+        .zip(&after.cuts)
+        .find(|(_, end)| offset < **end)?
+        .0
+        .turn_id;
+    before.conserved(after).then_some(target)
+}
+
 fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a str) -> &'a str {
     if row.attributes(old)
         && let Some(edit) = &row.attribution

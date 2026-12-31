@@ -903,8 +903,7 @@ impl Desktop {
                     if let Some(n) = item
                         .fields
                         .get("evidence")
-                        .and_then(|v| v["turn_id"].as_u64())
-                        .and_then(|id| store::TranscriptTurn::presentation_index(&self.turns, id))
+                        .and_then(|v| citations::Citations::new(&self.turns).proof(v))
                     {
                         self.reveal_evidence(n);
                     }

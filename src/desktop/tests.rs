@@ -2262,6 +2262,135 @@ fn topic_without_summary_keeps_observations_visible(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn timeline_citations_split_one_source_and_combine_visible_history(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 960.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            let mut rows = vec![
+                crate::store::TranscriptTurn::new(8, "Review Friday. Ship"),
+                crate::store::TranscriptTurn::new(3, "on Monday."),
+            ];
+            let mut lines = vec![];
+            for (i, text) in ["Review Friday.", "Ship on Monday."]
+                .into_iter()
+                .enumerate()
+            {
+                rows[i].resegment = Some(crate::store::Resegmentation {
+                    group: vec![8, 3],
+                    text: text.into(),
+                });
+                lines.push(format!("[00:0{i}] Ada · {text}"));
+            }
+            for i in 10..60 {
+                rows.push(crate::store::TranscriptTurn::new(i, "Next item"));
+                lines.push(format!("[00:{i}] Ada · Next item"));
+            }
+            v.update_captions(lines.join("\n"), rows, cx);
+            v.topics = serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Release","id":"plan","status":"open",
+                "related":[{"kind":"decision","turn_id":8,"text":"Ship date","quote":"Ship"}],
+                "timeline":[{"turn_id":8,"quote":"Review Friday."},{"turn_id":8,"quote":"Ship"},
+                            {"turn_id":3,"quote":"on Monday."}]
+            }]}))
+            .unwrap();
+            v.click(A::Follow, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("TopicHistory(0)", cx);
+        w.render_frame(cx);
+        let first = "topic-0/proof-1/TurnEvidence(8)";
+        let second = "topic-0/fact-0/TurnEvidence(3)";
+        assert_eq!(w.find(first).label(), Some("Show in transcript 00:00"));
+        assert_eq!(w.find(second).label(), Some("Show in transcript 00:01"));
+        assert!(w.find(first).bounds().top() < w.find(second).bounds().top());
+        assert_eq!(w.find_all(r#"TopicQuote("plan", 3)"#).len(), 1);
+        w.click(r#"TopicQuote("plan", 3)"#, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("quote-0-3").len(), 1);
+        assert!(w.find_all(("caption-body", 1usize)).is_empty());
+        w.click(second, cx);
+        for _ in 0..3 {
+            w.render_frame(cx);
+        }
+        let panel = w.find("live-transcript").bounds();
+        let row = w.find(("caption-body", 1usize)).bounds();
+        assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+    });
+}
+
+fn citation_history_sample(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
+    use crate::store::{Resegmentation, TranscriptTurn};
+    v.recording = true;
+    v.begin_session();
+    v.sidebar = false;
+    v.prefs.analysis = true;
+    v.ui.no_hints = true;
+    let mut rows = vec![];
+    let mut lines = vec![];
+    for (id, before, after) in [
+        (1, "Ship Fridy", "Ship Fridy after lunch"),
+        (2, "after lunch", ""),
+        (3, "Yes.", "Yes. Agreed."),
+        (4, "Agreed. Ship", "Ship it. Agreed."),
+        (5, "it. Agreed.", ""),
+    ] {
+        let mut row = TranscriptTurn::new(id, before);
+        row.resegment = Some(Resegmentation {
+            group: if id <= 2 { vec![1, 2] } else { vec![3, 4, 5] },
+            text: after.into(),
+        });
+        if id == 1 {
+            row.edit_wording("Ship Friday after lunch".into());
+        }
+        lines.push(format!("[00:0{id}] Ada · {}", row.visible()));
+        rows.push(row);
+    }
+    v.update_captions(lines.join("\n"), rows, cx);
+    v.topics = serde_json::from_value(serde_json::json!({"topics":[{
+        "title":"Release plan","id":"plan","status":"open",
+        "evidence":{"turn_id":4,"quote":"Agreed."},
+        "timeline":[{"turn_id":1,"quote":"Ship Fridy"},
+            {"turn_id":4,"quote":"Agreed.","revisions":["Review pending","Review complete"]}]
+    }]}))
+    .unwrap();
+    v.session.topic_history.insert("plan".into());
+    v.session.expanded_quotes.insert(("plan".into(), 1));
+    cx.notify();
+}
+
+#[gpui_kit::test]
+fn timeline_citations_show_revisions_without_an_ambiguous_jump(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 1080.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, citation_history_sample);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("topic-0/proof-2/TurnEvidence(1)").label(),
+            Some("Show in transcript 00:01")
+        );
+        assert_eq!(w.find_all("quote-0-1").len(), 1);
+        assert_eq!(
+            w.find("topic-0/revisions-0").label(),
+            Some("Review pending · Review complete")
+        );
+        for id in [3, 4] {
+            assert!(
+                w.find_all(format!(r#"TopicQuote("plan", {id})"#))
+                    .is_empty()
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     cx.simulate_window_resize(f.handle, size(px(1400.), px(1280.)));
