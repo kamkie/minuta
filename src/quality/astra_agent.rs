@@ -1299,14 +1299,11 @@ impl Agent {
             // for the next batch, which marks them as corrections.
             let all = spoken(delta.get("document"));
             let asked = |t: &Value| state.asked.iter().any(|a| a["turn_id"] == t["turn_id"]);
-            let shown = |t: &Value| {
-                t["turn_id"]
-                    .as_u64()
-                    .is_some_and(|id| state.shown.contains_key(&id))
-            };
-            let turns = all
+            let turns = state
+                .outstanding(&all, None)
+                .fresh
                 .into_iter()
-                .filter(|t| !asked(t) && !shown(t))
+                .filter(|t| !asked(t))
                 .collect::<Vec<_>>();
             let mut message = String::new();
             let words = request["voice_request"].as_str().unwrap_or_default();

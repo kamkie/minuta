@@ -1774,6 +1774,78 @@ fn hear_salmon(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
 }
 
 #[gpui_kit::test]
+fn replacement_steer_only_adds_new_speech_and_leaves_edits_for_the_next_batch(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, context, .. }, agent) = record_with_persistence(cx, AgentAudio::Off, false);
+    let mut old = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
+    let script = f.rt.spawn(async move {
+        old.temporary_or_resume(false).await;
+        old.begin("first").await;
+        old.answer("first", &update(json!({})), 100).await;
+        assert!(old.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        let p = next.begin("seed").await;
+        assert!(message(&p).contains("40 trays of salmn"));
+        next.answer("seed", &update(json!({})), 100).await;
+        next.begin("live").await;
+        let request = next.receive().await.unwrap();
+        assert_eq!(request["method"], "turn/steer");
+        let p = &request["params"];
+        assert!(message(p).contains("The van arrives at noon"));
+        assert_eq!(
+            state(p)["captions"],
+            json!([[5, "00:13"], [6, "00:14"]]),
+            "{}",
+            message(p)
+        );
+        next.send(json!({"id":request["id"],"result":{"turnId":"live"}}))
+            .await;
+        next.answer("live", &update(json!({})), 200).await;
+        let p = next.begin("corrected").await;
+        assert!(message(&p).contains("### Corrected captions"));
+        assert!(message(&p).contains("40 trays of salmon"));
+        assert!(!message(&p).contains("van arrives"));
+        next.answer("corrected", &update(json!({})), 300).await;
+        assert!(next.receive().await.is_none());
+    });
+    spin(&f);
+    f.rt.block_on(agent.replace_on_reconnect(client));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        v.click(A::AgentSearch("live".into()), w, cx)
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:12] Ada · Order confirmed", 40_000, cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:13] Ben · Who drives?", 40_000, cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, |_| agent.running());
+    act(&f, cx, |v, w, cx| {
+        hear_salmon(v, cx);
+        say(v, LATER, 40_000, cx);
+        v.click(A::Hint, w, cx);
+        v.preempt_agent(w, cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:20] Ada · Thanks", 60_000, cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn agent_steering_never_hides_a_correction_made_meanwhile(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
