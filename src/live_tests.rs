@@ -3084,20 +3084,21 @@ async fn leveled_after(
 /// How far this computer falls behind. Real answers do not depend on it, but the
 /// provider here often shares one thread with a dozen recordings.
 struct Load(
-    // The longest delay so far, and when the task should run again.
-    std::sync::Arc<std::sync::Mutex<(Duration, std::time::Instant)>>,
+    // All delays so far, and when the task should run again.
+    std::sync::Arc<std::sync::Mutex<(Vec<Duration>, std::time::Instant)>>,
     tokio::task::JoinHandle<()>,
 );
 impl Load {
     fn measure() -> Self {
         let now = std::time::Instant::now();
-        let state = std::sync::Arc::new(std::sync::Mutex::new((Duration::ZERO, now)));
+        let state = std::sync::Arc::new(std::sync::Mutex::new((vec![], now)));
         let shared = state.clone();
         let task = tokio::spawn(async move {
             loop {
                 {
                     let mut state = shared.lock().unwrap();
-                    state.0 = state.0.max(state.1.elapsed());
+                    let late = state.1.elapsed();
+                    state.0.push(late);
                     state.1 = std::time::Instant::now() + Duration::from_millis(50);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3106,9 +3107,21 @@ impl Load {
         Self(state, task)
     }
     fn stop(self) -> Duration {
+        self.stop_after(0)
+    }
+    /// The test itself blocked the thread once for this many ms. Only what exceeds
+    /// that, and every other delay, comes from the computer.
+    fn stop_after(self, hang: u64) -> Duration {
         self.1.abort();
-        let state = self.0.lock().unwrap();
-        state.0.max(state.1.elapsed())
+        let mut state = self.0.lock().unwrap();
+        let late = state.1.elapsed();
+        state.0.push(late);
+        state.0.sort();
+        let longest = state.0.pop().unwrap_or_default();
+        let other = state.0.pop().unwrap_or_default();
+        longest
+            .saturating_sub(Duration::from_millis(hang))
+            .max(other)
     }
 }
 
@@ -3458,18 +3471,20 @@ struct Pace {
     pause: Option<(u64, u64)>,
     /// The writer sends nothing between these times.
     stall: Option<(u64, u64)>,
+    /// How long the recognizer hangs, once.
+    hang: u64,
 }
 
 /// A whole recording with the real Teams thread at its real pace. The script lists
-/// how long each reading takes and its value. Also tells how far the computer fell
-/// behind.
+/// how long each reading takes and its value. Also tells how late packets and
+/// readings were, and how far the thread of the recognizer fell behind.
 async fn recorded_with_teams(
     script: &[(u64, Option<bool>)],
     speech: (u64, u64),
     end: u64,
     early: bool,
     pace: Pace,
-) -> (Vec<(bool, bool, bool)>, Duration) {
+) -> (Vec<(bool, bool, bool)>, Duration, Duration) {
     let load = Load::measure();
     let take = Take::new("gemini-transcribe-live-1");
     let (address, server) = leveled(0, true).await;
@@ -3531,7 +3546,7 @@ async fn recorded_with_teams(
         .unwrap()
         .unwrap();
     server.abort();
-    behind = behind.max(load.stop());
+    let load = load.stop_after(pace.hang);
     let rows = treated(&take, 3000);
     let c = take.feed.lock().unwrap();
     // On any computer, however slow, only readings on both sides make speech
@@ -3562,7 +3577,7 @@ async fn recorded_with_teams(
         })
     };
     for row in &rows {
-        let case = (script, speech, early, pace, &readings, behind);
+        let case = (script, speech, early, pace, &readings, behind, load);
         assert!(row.0 && row.1 || all(false), "{row:?} {case:?}");
         assert!(!row.2 || before.is_some() && all(true), "{row:?} {case:?}");
     }
@@ -3579,7 +3594,7 @@ async fn recorded_with_teams(
             .zip(&rows)
             .all(|(s, row)| s.private_audio == row.1)
     );
-    (rows, behind)
+    (rows, behind, load)
 }
 
 // A reading takes a while. It can begin before Stop and finish after it, and
@@ -3707,9 +3722,10 @@ async fn every_teams_reading_counts_even_if_it_finishes_after_stop() {
             let (name, script) = (name.clone(), script.clone());
             runs.push(async move {
                 let pace = Pace::default();
-                let (rows, behind) = recorded_with_teams(&script, speech, end, early, pace).await;
+                let (rows, behind, load) =
+                    recorded_with_teams(&script, speech, end, early, pace).await;
                 // On a busy computer the readings come at other times.
-                if behind < Duration::from_millis(100) {
+                if behind.max(load) < Duration::from_millis(100) {
                     let run = (name, speech, early, behind);
                     assert_eq!(rows, [treatment; 2], "{run:?}");
                 }
@@ -3762,7 +3778,7 @@ async fn late_packets_and_pauses_do_not_move_a_mute() {
             let pace = Pace {
                 lag,
                 pause,
-                stall: None,
+                ..Pace::default()
             };
             runs.push((script, speech, treatment, pace));
         }
@@ -3784,8 +3800,8 @@ async fn late_packets_and_pauses_do_not_move_a_mute() {
     }
     let runs = runs.into_iter().flat_map(|run| [(run, true), (run, false)]);
     let runs = runs.map(|((script, speech, treatment, pace), early)| async move {
-        let (rows, behind) = recorded_with_teams(script, speech, 3800, early, pace).await;
-        if behind < Duration::from_millis(100) {
+        let (rows, behind, load) = recorded_with_teams(script, speech, 3800, early, pace).await;
+        if behind.max(load) < Duration::from_millis(100) {
             let run = (script, speech, early, pace);
             assert_eq!(rows, [treatment; 2], "{run:?}");
         }
@@ -3796,6 +3812,7 @@ async fn late_packets_and_pauses_do_not_move_a_mute() {
 // Only the recognizer hangs. Packets and readings wait for it together.
 #[tokio::test]
 async fn a_stalled_recognizer_does_not_miss_a_mute() {
+    const HANG: u64 = 3800;
     let (on, muted) = (Some(false), Some(true));
     let unmute = vec![(0, muted), (0, muted), (0, muted), (0, on)];
     let mute = vec![(0, on), (0, on), (0, on), (0, muted)];
@@ -3809,10 +3826,14 @@ async fn a_stalled_recognizer_does_not_miss_a_mute() {
     ] {
         for early in [true, false] {
             runs.push(async move {
-                let pace = Pace::default();
-                let (rows, behind) = recorded_with_teams(script, speech, 5000, early, pace).await;
-                // The stall itself takes 3.8 s.
-                if behind < Duration::from_millis(3900) {
+                let pace = Pace {
+                    hang: HANG,
+                    ..Pace::default()
+                };
+                let (rows, behind, load) =
+                    recorded_with_teams(script, speech, 5000, early, pace).await;
+                // The hang does not delay packets and readings, only this thread.
+                if behind < Duration::from_millis(100) && load < Duration::from_millis(300) {
                     assert_eq!(rows, [treatment; 2], "{script:?} {speech:?} {early}");
                 }
             });
@@ -3821,7 +3842,7 @@ async fn a_stalled_recognizer_does_not_miss_a_mute() {
     let stall = async {
         tokio::time::sleep(Duration::from_millis(650)).await;
         // This blocks every task of the test. The other threads go on.
-        std::thread::sleep(Duration::from_millis(3800));
+        std::thread::sleep(Duration::from_millis(HANG));
     };
     tokio::join!(futures_util::future::join_all(runs), stall);
 }
@@ -4168,6 +4189,95 @@ fn saved_audio_is_excluded_from_the_start_of_the_first_muted_reading() {
     // The mute may have lasted until the open reading, and devices are not exact.
     c.read_mute(taken(arrived, Some(false)), &clock(3000, arrived));
     assert!(c.mute.touches(3000, 3050) && !c.mute.touches(3050, 3100));
+}
+
+// Every reading during a pause has the same place on the recording clock. A second
+// mute found there must not bring back audio that the first one excluded.
+#[test]
+fn a_second_mute_in_the_same_pause_keeps_earlier_audio_excluded() {
+    use crate::quality;
+    let muted = Some(true);
+    for between in [Some(Some(false)), Some(None), None] {
+        for resumed in [false, true] {
+            let case = format!("{between:?} {resumed}");
+            let zero = std::time::Instant::now() - Duration::from_secs(20);
+            let at = |ms| zero + Duration::from_millis(ms);
+            let clock = Clock::default();
+            clock.run(true, zero);
+            clock.run(false, at(2500));
+            let mut c = Captions::default();
+            c.mute.tracked = true;
+            let read = |c: &mut Captions, read, done, muted| {
+                let (read, done) = (at(read), at(done));
+                c.read_mute(Reading::Taken { read, done, muted }, &clock);
+            };
+            for ms in [0, 700, 1400] {
+                read(&mut c, ms, ms, Some(false));
+            }
+            // The mute is found just before the pause and confirmed during it.
+            read(&mut c, 2200, 2900, muted);
+            // Also when speech before it is transcribed again with its surroundings.
+            let excluded = |c: &Captions| {
+                [(1000, 1200), (2250, 2450)].iter().all(|&(start, end)| {
+                    let ranges = c.mute.exclusions(start, end);
+                    ranges.iter().any(|&(a, b)| a <= 2200 && b >= 2550)
+                })
+            };
+            assert!(excluded(&c), "{case}");
+            for ms in [3600, 5000] {
+                match between {
+                    Some(value) => read(&mut c, ms, ms, value),
+                    None => _ = c.read_mute(Reading::Stale, &clock),
+                }
+                assert!(excluded(&c), "{case} {ms}");
+                read(&mut c, ms + 700, ms + 700, muted);
+                assert!(excluded(&c), "{case} {ms}");
+            }
+            if resumed {
+                clock.run(true, at(6000));
+                read(&mut c, 6400, 6400, muted);
+                for ms in [7100, 7800, 8500] {
+                    read(&mut c, ms, ms, Some(false));
+                }
+                assert!(excluded(&c), "{case}");
+            }
+
+            // What a new transcription hears, while recording and after Stop.
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut wav =
+                hound::WavWriter::create(dir.join("audio.wav"), crate::audio::SPEC).unwrap();
+            for _ in 0..if resumed { 5000 } else { 2500 } * 24 {
+                wav.write_sample(3000_i16).unwrap();
+                wav.write_sample(0_i16).unwrap();
+            }
+            wav.finalize().unwrap();
+            let mut spans = vec![(1000, 1200, 3000), (2250, 2450, 0)];
+            if resumed {
+                spans.extend([(2600, 2800, 0), (4000, 4200, 3000)]);
+            }
+            for &(start, end, _) in &spans {
+                c.spans.insert((start, 0), (end, 200));
+                c.insert(start, 0, "words");
+            }
+            let rows = c.turns();
+            assert_eq!(rows.len(), spans.len(), "{case}");
+            quality::capture(dir, &c, "audio.wav", &config()).unwrap();
+            let feed = Feed::default();
+            *feed.lock().unwrap() = c;
+            for (i, (row, &(start, _, level))) in rows.iter().zip(&spans).enumerate() {
+                assert_eq!(row.private_audio, level == 0, "{case} {start}");
+                for active in [Some(("audio.wav".to_owned(), feed.clone())), None] {
+                    let live = active.is_some();
+                    let pcm =
+                        quality::Archive::selected_audio(dir, i, row, active, &mut String::new())
+                            .unwrap();
+                    assert_eq!(pcm.len(), 200 * 24);
+                    assert!(pcm.iter().all(|&s| s == level), "{case} {start} {live}");
+                }
+            }
+        }
+    }
 }
 
 // Room noise is sent on both sides of every mute and must not hide anything.
