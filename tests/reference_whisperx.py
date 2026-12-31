@@ -48,9 +48,59 @@ def timeline(s, activity):
                 sustained=sum(ms >= 320 for ms in durations.values()), voices=len(names) - 1)
 
 
-def eligibility(s, text, path):
+def filtered_runs(intervals):
+    """Mirror offline_activity on one speaker's half-open frame ranges."""
+    runs = []
+    for a, b in sorted(intervals):
+        if runs and a <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], b)
+        else:
+            runs.append([a, b])
+    last = None
+    for a, b in runs:
+        if b - a < 4:
+            continue
+        if last is not None and a - last <= 3:
+            a = last
+        yield a, b
+        last = b
+
+
+def offline_timelines(spans):
+    """Filter each recording track before slicing its activity into captions."""
+    sources = defaultdict(list)
+    for s in spans:
+        key = tuple(s[k] for k in ("meeting", "channel", "wav", "track", "origin_ms"))
+        sources[key].append(s)
+    results = {}
+    for rows in sources.values():
+        intervals = defaultdict(list)
+        for s in rows:
+            for a, b, name in s.get("offline_activity", s.get("activity", [])):
+                if not s["start_ms"] <= a < b <= s["end_ms"]:
+                    raise ValueError(f"{s['id']}: activity outside clip")
+                intervals[name].append((a // 80, (b + 79) // 80))
+        active = defaultdict(set)
+        for name, intervals_for_voice in intervals.items():
+            for a, b in filtered_runs(intervals_for_voice):
+                for i in range(a, b):
+                    active[i].add(name)
+        for s in rows:
+            start, end = s["start_ms"], s["end_ms"]
+            frames = [active.get(i, set()) for i in range(start // 80, (end + 79) // 80)]
+            names = [None] + sorted(set().union(*frames))
+            if len(names) > 9:
+                raise ValueError(f"{s['id']}: more than eight speakers")
+            ids = [names.index(next(iter(v))) if len(v) == 1 else (-1 if v else 0) for v in frames]
+            results[s["id"]] = dict(frames=ids, names=names, voices=len(names) - 1, shift=start % 80)
+    return results
+
+
+def eligibility(s, text, path, offline=None):
     live = timeline(s, s.get("activity", []))
-    data = live if path == "live" else timeline(s, s.get("offline_activity", s.get("activity", [])))
+    data = live
+    if path == "offline":
+        data = (offline if offline is not None else offline_timelines([s]))[s["id"]]
     if s["channel"] != "system":
         return "mic", data
     if not text.strip():
@@ -181,8 +231,8 @@ def trial(s, text, path, gate, data, lang, models, audio):
     return result
 
 
-def compare(s, text, path, selector, languages, decisions, models, audio, probe, delay):
-    gate, data = eligibility(s, text, path)
+def compare(s, text, path, selector, languages, decisions, models, audio, probe, delay, offline=None):
+    gate, data = eligibility(s, text, path, offline)
     eligible = gate in ("mixed", "prior")
     category = "eligible" if eligible else "unknown" if gate == "unknown" else "bypassed"
     deadline = s["end_ms"] + delay if path == "live" else None
@@ -263,6 +313,7 @@ def main():
     import numpy as np
     WORKER["resample"].__globals__["np"] = np
     models = Models()
+    offline = offline_timelines(spans)
     results = {"live": [], "offline": []}
     for i, s in enumerate(spans):
         key = s["id"]
@@ -270,7 +321,7 @@ def main():
         for path, rows in results.items():
             selector = choices.get(key, {}).get(path + "_selector")
             rows.append(compare(s, texts[key], path, selector, args.languages, decisions,
-                                models, audio, args.probe_bypassed, args.live_delay_ms))
+                                models, audio, args.probe_bypassed, args.live_delay_ms, offline))
         print(f"{i+1}/{len(spans)} {key}", flush=True)
     for path, rows in results.items():
         if any(r["text"] != texts[s["id"]] or r["manual_speaker"] != s.get("manual_speaker")

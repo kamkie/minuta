@@ -209,6 +209,28 @@ class Alignment(unittest.TestCase):
         self.assertEqual(gate(span(activity=[[0, 320, "A"], [320, 640, "B"]]),
                               "Tak tak", "live")[0], "mixed")
 
+    def test_live_requires_exclusive_milliseconds_even_with_duplicate_activity(self):
+        for boundary, expected in [(319, "not_mixed"), (320, "mixed")]:
+            s = span(activity=[[0, 480, "A"], [0, 450, "A"], [boundary, 800, "B"]])
+            gate, _ = wx.eligibility(s, "One two", "live")
+            self.assertEqual(gate, expected)
+            self.assertEqual(wx.bilingual.live_alignment(s, "One two"),
+                             "candidate" if expected == "mixed" else "bypass")
+
+    def test_offline_filters_runs_before_bridging_and_clipping(self):
+        s = span(end_ms=2400, activity=[[0, 1040, "A"], [1040, 1200, "B"], [1200, 2400, "A"]])
+        gate, data = wx.eligibility(s, "One two", "offline")
+        self.assertEqual((gate, data["frames"]), ("not_mixed", [1] * 30))
+        self.assertEqual(list(wx.filtered_runs([(0, 4), (7, 11), (12, 14), (15, 19)])),
+                         [(0, 4), (4, 11), (15, 19)])
+        prior = self.row | dict(offline_activity=[[0, 640, "A"], [640, 800, "B"]])
+        self.assertEqual(wx.eligibility(prior, "One two", "offline")[0], "prior")
+        following = span(id="b", start_ms=800, end_ms=960, activity=[[800, 960, "B"]])
+        for other, expected in [(following, "mixed"), (following | dict(track=1), "prior"),
+                                (following | dict(meeting="z"), "prior")]:
+            cache = wx.offline_timelines([prior, other])
+            self.assertEqual(wx.eligibility(prior, "One two", "offline", cache)[0], expected)
+
     def test_missing_model_then_same_frozen_words_succeed(self):
         for path in ("live", "offline"):
             result = self.compare(path)
