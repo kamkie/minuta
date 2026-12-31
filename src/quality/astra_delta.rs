@@ -529,6 +529,18 @@ impl Connection {
     // Each report covers one model response. Price them separately, because a
     // long turn must not look like one long-context request.
     fn meter(&mut self, event: &Event) {
+        #[cfg(test)]
+        if event.params["threadId"] == self.thread
+            && (event.method == "thread/compacted"
+                || event.method == "item/completed"
+                    && event.params["item"]["type"] == "contextCompaction")
+        {
+            let turn = event.params["turnId"].as_str().or(self.turn.as_deref());
+            self.shared.record(
+                json!({"event":"compaction","task":self.mode,"method":event.method,
+                "thread":self.thread,"turn":turn,"item":event.params["item"]["id"]}),
+            );
+        }
         let Some(usage) = event
             .usage_delta
             .as_ref()
@@ -560,14 +572,6 @@ impl Connection {
         self.meter(event);
         let p = &event.params;
         let ours = p["threadId"] == self.thread.as_str();
-        #[cfg(test)]
-        if ours
-            && (event.method == "thread/compacted"
-                || event.method == "item/completed" && p["item"]["type"] == "contextCompaction")
-        {
-            self.shared
-                .record(json!({"event":"compaction","task":self.mode,"method":event.method}));
-        }
         if !ours && !p["threadId"].is_null() {
             return Ok(false);
         }
@@ -747,7 +751,8 @@ impl Connection {
             .unwrap_or_else(|_| Err(astra_codex::deadline()));
         #[cfg(test)]
         self.shared
-            .record(json!({"event":"end","task":mode,"ok":result.is_ok(),"stopped":self.stopped}));
+            .record(json!({"event":"end","task":mode,"ok":result.is_ok(),"stopped":self.stopped,
+                "thread":self.thread,"turn":self.turn,"interrupted":self.stopped || result.is_err() && self.turn.is_some()}));
         result?;
         Ok(self
             .unbilled

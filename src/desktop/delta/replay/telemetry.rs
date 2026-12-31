@@ -80,6 +80,9 @@ impl Queue {
 #[derive(Default)]
 struct Billing {
     started: BTreeMap<(String, String), String>,
+    finished: BTreeSet<(String, String)>,
+    // Both thread/compacted and contextCompaction may describe one operation.
+    compactions: BTreeMap<(String, String), (String, BTreeSet<String>)>,
     metered: BTreeSet<(String, String)>,
     unpriced: BTreeSet<(String, String)>,
     failed_starts: usize,
@@ -94,6 +97,16 @@ impl Billing {
         }
         if event == Some("end") && e["ok"] == false {
             self.failed_ends += 1;
+        }
+        if event == Some("compaction") {
+            let key = (e["thread"].to_string(), e["turn"].to_string());
+            let (_, items) = self
+                .compactions
+                .entry(key)
+                .or_insert_with(|| (e["task"].as_str().unwrap().into(), BTreeSet::new()));
+            if let Some(item) = e["item"].as_str() {
+                items.insert(item.to_owned());
+            }
         }
         let (Some(thread), Some(turn)) = (e["thread"].as_str(), e["turn"].as_str()) else {
             return;
@@ -111,6 +124,9 @@ impl Billing {
                 }
                 self.metered.insert(key);
             }
+            Some("end") if e["interrupted"] == false && e["ok"] == true => {
+                self.finished.insert(key);
+            }
             _ => {}
         }
     }
@@ -126,8 +142,18 @@ impl Billing {
                 .or_default() += missing;
         }
         let mut unmetered = BTreeMap::<String, u64>::new();
+        let mut interrupted = BTreeMap::<String, u64>::new();
+        let mut compactions = BTreeMap::<String, usize>::new();
+        for (task, items) in self.compactions.into_values() {
+            *compactions.entry(task).or_default() += items.len().max(1);
+        }
         let mut absent = BTreeMap::<String, u64>::new();
         for (key, mode) in self.started {
+            // A cancelled editor future can end without an end event. Usage
+            // from an earlier response cannot settle the rest of that turn.
+            if !self.finished.contains(&key) {
+                *interrupted.entry(mode.clone()).or_default() += 1;
+            }
             let missing = !self.metered.contains(&key);
             if missing {
                 *unmetered.entry(mode.clone()).or_default() += 1;
@@ -143,7 +169,12 @@ impl Billing {
         }
         let missing = unknown.values().sum::<u64>();
         result["missing_costs"] = json!(missing);
-        result["cost_partial"] = json!(missing > 0);
+        // Token totals have no separately identifiable compaction charge.
+        // Keep uncertainty distinct from demonstrably missing usage.
+        result["cost_partial"] =
+            json!(missing > 0 || !interrupted.is_empty() || !compactions.is_empty());
+        result["interrupted_by_task"] = json!(interrupted);
+        result["compactions_by_task"] = json!(compactions);
         result["missing_costs_by_task"] = json!(unknown);
         result["unmetered_by_task"] = json!(unmetered);
         result["failed_starts"] = json!(self.failed_starts);
@@ -394,6 +425,41 @@ impl Trace {
             live.abs_diff(duration) <= 1000,
             "recording clock was off by over a second"
         );
+    }
+}
+
+#[test]
+fn partial_cost_risks_do_not_invent_missing_charges() {
+    for case in ["clean", "interrupted", "cancelled", "compact"] {
+        let mut billing = Billing::default();
+        let mut event =
+            json!({"event":"start","task":"corrections","thread":"editor","turn":"1","ack":true});
+        billing.record(&event);
+        event["event"] = json!("usage");
+        event["charge"] = json!({"usd":0.1});
+        billing.record(&event);
+        if case == "compact" {
+            event["event"] = json!("compaction");
+            billing.record(&event);
+            event["item"] = json!("c1");
+            billing.record(&event);
+        }
+        if case != "cancelled" {
+            event["event"] = json!("end");
+            event["ok"] = json!(true);
+            event["interrupted"] = json!(case == "interrupted");
+            billing.record(&event);
+        }
+        let mut report = json!({});
+        billing.report(&mut report);
+        assert_eq!(report["missing_costs"], 0);
+        assert_eq!(report["cost_partial"], case != "clean");
+        if case == "compact" {
+            assert_eq!(report["compactions_by_task"]["corrections"], 1);
+        }
+        if matches!(case, "cancelled" | "interrupted") {
+            assert_eq!(report["interrupted_by_task"]["corrections"], 1);
+        }
     }
 }
 
