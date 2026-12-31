@@ -959,6 +959,8 @@ struct Step {
     mode: &'static str,
     effort: Effort,
     input: Vec<Value>,
+    /// This turn carries the replacement thread's meeting background.
+    rebuilding: bool,
     /// An empty map clears the state of the previous turn.
     context: Option<BTreeMap<String, Context>>,
     limit: Duration,
@@ -1596,6 +1598,7 @@ impl Agent {
             mode,
             effort,
             input,
+            rebuilding,
             context,
             limit,
         } = step;
@@ -1658,6 +1661,11 @@ impl Agent {
             }
         };
         state.started = started;
+        // An acknowledged start delivers the input even if the answer
+        // times out or cannot be applied. A lost start still needs a retry.
+        if started && rebuilding {
+            state.rebuilding = false;
+        }
         result
     }
 
@@ -1758,6 +1766,7 @@ impl Agent {
                     mode: "memory",
                     effort: Effort::Low,
                     input: text(message.into()),
+                    rebuilding: false,
                     context: None,
                     limit: ORIENT_LIMIT,
                 },
@@ -1874,12 +1883,13 @@ impl Agent {
         let mut state = self.acquire(!followup).await;
         self.connect(&mut state, app, dir, id).await?;
         let mode = if followup { "followup" } else { "ask" };
-        let delta = if state.rebuilding {
+        let rebuilding = state.rebuilding;
+        let delta = if rebuilding {
             self.snapshot(&mut state, false).await?
         } else {
             Value::Null
         };
-        let turns = if state.rebuilding {
+        let turns = if rebuilding {
             let all = spoken(delta.get("document"));
             self.background(&mut message, &all);
             all
@@ -1924,6 +1934,7 @@ impl Agent {
                     mode,
                     effort: Effort::Low,
                     input,
+                    rebuilding,
                     context: Some(context),
                     limit: if followup { FINAL_LIMIT } else { LIVE_LIMIT },
                 },
@@ -1934,9 +1945,6 @@ impl Agent {
             state.close().await;
         }
         let (ended, charge) = result?;
-        if matches!(ended, Ended::Reply(..)) {
-            state.rebuilding = false;
-        }
         let mut reply = done(charge);
         reply.text = match ended {
             _ if self.watch.lock().answer_cancelled => {
@@ -2009,7 +2017,8 @@ impl Agent {
         };
         let delta = self.snapshot(&mut state, true).await?;
         let all = spoken(delta.get("document"));
-        if state.rebuilding {
+        let rebuilding = state.rebuilding;
+        if rebuilding {
             let mut message = input[0]["text"].as_str().unwrap_or_default().to_owned();
             self.background(&mut message, &all);
             input[0]["text"] = json!(message);
@@ -2037,6 +2046,7 @@ impl Agent {
                         mode: "voice",
                         effort: Effort::Low,
                         input,
+                        rebuilding,
                         context: Some(context),
                         limit: LIVE_LIMIT,
                     },
@@ -2073,7 +2083,6 @@ impl Agent {
             }
             self.apply(&mut state, &turn, &update, &delta["state"], true)
                 .await?;
-            state.rebuilding = false;
             Ok(Commanded {
                 heard,
                 answer: update["answer"].as_str().map(str::to_owned),
@@ -2110,8 +2119,9 @@ impl Agent {
         self.connect(&mut state, app, dir, id).await?;
         state.check_compaction();
         state.remember(request);
+        let rebuilding = state.rebuilding;
         let replacement;
-        let delta = if state.rebuilding {
+        let delta = if rebuilding {
             replacement = self.snapshot(&mut state, false).await?;
             &replacement
         } else {
@@ -2140,7 +2150,7 @@ impl Agent {
             .map(|t| (*t).clone())
             .collect::<Vec<_>>();
         let mut message = String::new();
-        if state.rebuilding {
+        if rebuilding {
             self.background(&mut message, &all);
         }
         let batch = extra
@@ -2285,15 +2295,12 @@ impl Agent {
                     mode: "memory",
                     effort: Effort::Low,
                     input,
+                    rebuilding,
                     context: Some(context),
                     limit: LIVE_LIMIT,
                 },
             )
             .await;
-        let rebuilding = state.rebuilding;
-        if state.started {
-            state.rebuilding = false;
-        }
         let compacted = state.check_compaction();
         let lost_review = compacted && !self.watch.lock().review_clips.is_empty();
         let (accepted, charge) = match result {
@@ -2631,8 +2638,9 @@ impl Agent {
         delta: &Value,
     ) -> Result<(), notes::Failure> {
         self.connect(state, app, dir, id).await?;
+        let rebuilding = state.rebuilding;
         let replacement;
-        let delta = if state.rebuilding {
+        let delta = if rebuilding {
             replacement = self.snapshot(state, false).await?;
             &replacement
         } else {
@@ -2649,7 +2657,7 @@ impl Agent {
             section(&mut message, "Previous reply", UNUSABLE_REPLY);
         }
         let all = spoken(delta.get("document"));
-        if state.rebuilding {
+        if rebuilding {
             self.background(&mut message, &all);
         }
         let Outstanding {
@@ -2682,6 +2690,7 @@ impl Agent {
                     mode: "final",
                     effort: Effort::Medium,
                     input: text(message),
+                    rebuilding,
                     context: Some(context),
                     limit: FINAL_LIMIT,
                 },
