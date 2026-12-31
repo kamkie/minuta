@@ -168,16 +168,27 @@ const CLICK_FRAMES: usize = 2;
 // One second of queued speech without an answer is worth a warning.
 const GAP_FRAMES: usize = 20;
 
-#[derive(Clone, Copy, PartialEq)]
-enum State {
-    Pending,
-    Answered,
-    Skipped,
+// How long faint sound waits for the mute sample that covers it.
+const HOLD_MS: u64 = 500;
+// Sounds closer together than this count as one range.
+const JOIN_MS: u64 = 500;
+const MAX_RANGES: usize = 32;
+
+/// A packet that has not been sent. Speech never waits, but faint sound does
+/// until it is known on which side of a mute it belongs.
+struct Held {
+    packet: Packet,
+    voiced: bool,
+    at: Instant,
 }
 
-/// One stretch of speech on the recording clock. Answers carry no offsets, and
-/// queued audio is sent much faster than it was spoken. The packet read last can
-/// therefore be far ahead of the words being answered.
+fn audible(p: &Packet) -> bool {
+    p.pcm.iter().any(|&s| s != 0)
+}
+
+/// One stretch of speech without an answer, on the recording clock. Answers carry
+/// no offsets, and queued audio is sent much faster than it was spoken. The packet
+/// read last can therefore be far ahead of the words being answered.
 struct Turn {
     start: u64,
     end: u64,
@@ -186,7 +197,6 @@ struct Turn {
     expires: Option<Instant>,
     /// Sent faster than spoken.
     queued: bool,
-    state: State,
 }
 
 #[derive(Default)]
@@ -195,15 +205,19 @@ struct Audio {
     active: bool,
     latest: u64,
     // Oldest first. Only the last one can still grow, while turn_frames > 0.
-    // Finished turns stay for the whole session. A late or additional answer
-    // may be theirs, and no delay rules that out.
     turns: VecDeque<Turn>,
+    // Latest expiry of the turns that were answered or given up.
+    closed: Option<Instant>,
+    // All microphone audio sent in this session except digital silence, however
+    // faint. A late or additional answer may be about any of it, and neither the
+    // speech detector nor a delay rules that out.
+    sent: Vec<(u64, u64)>,
+    // Sound below the speech threshold was sent. It can still get an answer.
+    faint: bool,
     // Where the audio began that the provider has not caught up with.
     since: u64,
-    // The microphone was muted or unmuted since the first speech was sent.
+    // The microphone was muted or unmuted since the first sound was sent.
     mute_changed: bool,
-    // Audio captured while muted was sent, even if no speech was detected in it.
-    muted: bool,
     // Voiced frames of queued speech given up without an answer.
     missed: usize,
     // The oldest pending turn has a preview and awaits its final.
@@ -242,11 +256,11 @@ impl Audio {
         // A quiet loopback still sends 50 ms packets. Accept 600 ms of low
         // energy, an actual pause, or the boundary before the next utterance.
         let boundary = !self.active || self.quiet_frames >= 12 || self.finalized;
+        if self.mute_changed && !stopping && (boundary || self.turn_frames == 0) {
+            return Instant::now();
+        }
         if stopping || !boundary {
             return limit;
-        }
-        if self.mute_changed {
-            return Instant::now();
         }
         if self.interim {
             return limit;
@@ -254,11 +268,36 @@ impl Audio {
         self.refresh_after.unwrap_or(limit).min(limit)
     }
 
+    /// Whether the next packet can be sent.
+    fn ready(&self, queue: &VecDeque<Held>, feed: &Feed, stopping: bool) -> bool {
+        let (Some(first), Some(last)) = (queue.front(), queue.back()) else {
+            return false;
+        };
+        let p = &first.packet;
+        p.source != 0
+            || stopping
+            || self.turn_frames > 0
+            || !audible(p)
+            || queue.iter().any(|h| h.voiced)
+            || last.packet.ms.saturating_sub(p.ms) >= HOLD_MS
+            || first.at.elapsed() >= Duration::from_millis(HOLD_MS)
+            || feed.lock().unwrap().mute.settled(p.ms + 50)
+    }
+
+    fn hears(&mut self, p: &Packet) -> bool {
+        self.detector.speech(&p.pcm, self.turn_frames > 0)
+    }
+
+    #[cfg(test)]
     fn push(&mut self, p: Packet) {
+        let voiced = self.hears(&p);
+        self.take(p, voiced);
+    }
+
+    fn take(&mut self, p: Packet, voiced: bool) {
         self.active = true;
         self.finalized = false;
         self.final_grace_frames = self.final_grace_frames.saturating_sub(1);
-        let voiced = self.detector.speech(&p.pcm, self.turn_frames > 0);
         self.quiet_frames = if voiced { 0 } else { self.quiet_frames + 1 };
         let length = p.pcm.len() as u64 / 24;
         let now = self.now();
@@ -284,10 +323,13 @@ impl Audio {
                     voiced: 0,
                     expires: None,
                     queued: false,
-                    state: State::Pending,
                 });
             }
             self.turn_frames += 1;
+        }
+        if p.source == 0 && audible(&p) {
+            self.faint |= self.turn_frames == 0;
+            self.expose(p.ms, p.ms + length);
         }
         if voiced && let Some(turn) = self.turns.back_mut() {
             turn.end = p.ms + length;
@@ -315,13 +357,26 @@ impl Audio {
         }
     }
 
-    // Gemini never says which speech it answers. Only a new session keeps muted
+    // Joining two ranges only adds possible sources, so the list stays short.
+    fn expose(&mut self, start: u64, end: u64) {
+        match self.sent.last_mut() {
+            Some(last) if start <= last.1 + JOIN_MS => last.1 = last.1.max(end),
+            _ => self.sent.push((start, end)),
+        }
+        if self.sent.len() > MAX_RANGES {
+            let gap = |i: &usize| self.sent[i + 1].0 - self.sent[*i].1;
+            if let Some(i) = (0..MAX_RANGES).min_by_key(gap) {
+                self.sent[i].1 = self.sent.remove(i + 1).1;
+            }
+        }
+    }
+
+    // Gemini never says which audio it answers. Only a new session keeps muted
     // and ordinary speech apart, whatever it answers and however late.
     fn follow_mute(&mut self, feed: &Feed, ms: u64) {
+        let owed = !self.turns.is_empty() || self.closed > Some(self.now());
         let c = feed.lock().unwrap();
-        let muted = c.mute.muted_at(ms);
-        self.mute_changed = self.muted && !muted || c.mute.divides(&self.speech(), ms);
-        self.muted |= muted;
+        self.mute_changed = c.mute.divides(&self.sent, ms, ms + 50, owed);
     }
 
     fn close(&mut self) {
@@ -337,49 +392,47 @@ impl Audio {
             .is_some_and(|t| t > now + Duration::from_millis(500))
     }
 
-    fn pending(&self) -> impl Iterator<Item = &Turn> {
-        self.turns.iter().filter(|t| t.state == State::Pending)
-    }
-
     /// Skip turns that will not be answered.
     fn settle(&mut self, now: Instant) {
         while !self.answering
-            && let Some(i) = self.turns.iter().position(|t| t.state == State::Pending)
-            && let Some(expires) = self.turns[i].expires
+            && let Some(turn) = self.turns.front()
+            && let Some(expires) = turn.expires
         {
-            let click = self.turns[i].voiced <= CLICK_FRAMES;
-            if now < expires && !(click && i + 1 < self.turns.len()) {
+            let click = turn.voiced <= CLICK_FRAMES;
+            if now < expires && !(click && self.turns.len() > 1) {
                 break;
             }
-            if self.turns[i].queued && !click {
-                self.missed += self.turns[i].voiced;
+            let (start, end) = (turn.start, turn.end);
+            if click {
+                // With no other sound around it, no words are behind it.
+                let short = 50 * CLICK_FRAMES as u64;
+                self.sent
+                    .retain(|&(a, b)| a < start || b > end || b - a > short);
+            } else if turn.queued {
+                self.missed += turn.voiced;
             }
-            self.turns[i].state = State::Skipped;
+            self.closed = self.closed.max(Some(expires));
+            self.turns.pop_front();
         }
-    }
-
-    /// All speech sent in this session, except clicks without an answer.
-    fn speech(&self) -> Vec<(u64, u64)> {
-        let click = |t: &Turn| t.state == State::Skipped && t.voiced <= CLICK_FRAMES;
-        let end = |t: &Turn| t.expires.map_or(self.latest + 50, |_| t.end);
-        let turns = self.turns.iter().filter(|t| !click(t));
-        turns.map(|t| (t.start, end(t))).collect()
     }
 
     /// Everything the next answer may contain. Only the end of the session rules
-    /// anything out. One live phrase with one answer leaves no choice.
-    fn doubt(&self, span: (u64, u64)) -> Option<live::Doubt> {
-        let mut ranges = self.speech();
-        if !ranges.contains(&span) {
-            ranges.push(span);
-        }
-        (ranges.len() > 1 || self.turns.iter().any(|t| t.queued)).then(|| ranges.into())
+    /// anything out.
+    fn doubt(&self) -> Option<live::Doubt> {
+        (!self.sent.is_empty()).then(|| self.sent.clone().into())
+    }
+
+    /// Where an answer without detected speech belongs. Digital silence has no words.
+    fn last_heard(&self) -> (u64, u64) {
+        let start = self.sent.last().map(|r| r.1.saturating_sub(50));
+        let start = start.map_or(self.latest, |ms| ms.min(self.latest));
+        (start, start + 50)
     }
 
     /// Locate the next answer.
     fn answered(&mut self, now: Instant) -> Option<(u64, u64)> {
         self.settle(now);
-        if let Some(turn) = self.pending().next() {
+        if let Some(turn) = self.turns.front() {
             // An open turn is answered up to the audio sent so far.
             let end = turn.expires.map_or(self.latest + 50, |_| turn.end);
             return Some((turn.start, end));
@@ -454,28 +507,28 @@ impl Audio {
                     self.turn_frames = 1;
                     self.quiet_frames = 0;
                 }
+                let (start, end) = self.last_heard();
                 self.turns.push_back(Turn {
-                    start: self.latest,
-                    end: self.latest + 50,
+                    start,
+                    end,
                     voiced: 0,
                     expires: (!open).then_some(now + GRACE),
                     queued: self.behind(now),
-                    state: State::Pending,
                 });
                 span = self.answered(now);
             }
-            self.answering |= self.interim && self.pending().next().is_some();
+            self.answering |= self.interim && !self.turns.is_empty();
             self.finalized = false;
-            let (start, end) = span.unwrap_or((self.latest, self.latest + 50));
+            let (start, end) = span.unwrap_or_else(|| self.last_heard());
             if source == 0 {
-                feed.lock().unwrap().gemini_doubt = self.doubt((start, end));
+                feed.lock().unwrap().gemini_doubt = self.doubt();
             }
             live::gemini_partial(feed, source, text, start, end);
         }
         if let Some(final_text) = content.get("inputTranscription") {
             let text = final_text["text"].as_str().unwrap_or_default();
             let found = self.answered(now);
-            let (start, end) = found.unwrap_or((self.latest, self.latest + 50));
+            let (start, end) = found.unwrap_or_else(|| self.last_heard());
             if found.is_none() && !text.trim().is_empty() {
                 // The provider heard speech below the local threshold.
                 self.turns.push_back(Turn {
@@ -484,19 +537,17 @@ impl Audio {
                     voiced: 0,
                     expires: Some(now + GRACE),
                     queued: self.behind(now),
-                    state: State::Pending,
                 });
             }
             let ms = live::gemini_timestamp(&feed.lock().unwrap(), source, start);
             if source == 0 {
-                feed.lock().unwrap().gemini_doubt = self.doubt((start, end));
+                feed.lock().unwrap().gemini_doubt = self.doubt();
             }
             let end = end.max(ms + 50);
             self.answering = false;
             let mut unheard = 0;
             let behind = self.behind(now);
-            let latest = self.latest + 50;
-            if let Some(turn) = self.turns.iter_mut().find(|t| t.state == State::Pending) {
+            if let Some(turn) = self.turns.pop_front() {
                 self.tail = turn
                     .expires
                     .filter(|_| behind)
@@ -504,10 +555,9 @@ impl Audio {
                 if turn.expires.is_none() {
                     // Any speech that follows is a turn of its own.
                     self.turn_frames = 0;
-                    turn.end = latest;
-                    turn.expires = Some(now + GRACE);
                 }
-                turn.state = State::Answered;
+                let expires = turn.expires.unwrap_or(now + GRACE);
+                self.closed = self.closed.max(Some(expires));
                 if turn.queued && turn.voiced > CLICK_FRAMES {
                     unheard = turn.voiced;
                 }
@@ -562,18 +612,24 @@ async fn drain(
     audio.end(ws, feed, source).await?;
     let now = audio.now();
     let mut quiet = now + Duration::from_secs(2);
-    if audio.mute_changed && !audio.pending().any(|t| t.voiced > CLICK_FRAMES) {
-        // Do not hold up what is said next. All speech has been answered.
+    if audio.mute_changed && !audio.turns.iter().any(|t| t.voiced > CLICK_FRAMES) {
+        // Do not hold up what is said next. All detected speech has been answered.
+        // Faint speech looks like room noise, so its answer gets a moment.
         let heard = audio.turns.iter().filter_map(|t| t.expires).max();
-        quiet = quiet.min(heard.unwrap_or(now).max(now));
+        let heard = heard.max(audio.closed).unwrap_or(now).max(now);
+        let faint = Duration::from_secs(u64::from(audio.faint));
+        quiet = quiet.min(heard.max(now + faint));
     }
     // Queued audio may have been sent moments ago. Give its answers more time,
     // within the limit after Stop.
-    let last = audio.pending().filter_map(|t| t.expires).max();
+    let last = audio.turns.iter().filter_map(|t| t.expires).max();
     let last = last.unwrap_or(now);
     let deadline = (now + Duration::from_secs(6)).max(last.min(now + Duration::from_secs(12)));
     loop {
-        let owed = audio.pending().any(|t| t.queued && t.voiced > CLICK_FRAMES);
+        let owed = audio
+            .turns
+            .iter()
+            .any(|t| t.queued && t.voiced > CLICK_FRAMES);
         let until = if audio.interim {
             deadline
         } else if owed {
@@ -607,7 +663,7 @@ async fn drain(
     }
     // A new session after a mute also gives up a long live phrase.
     let cut = |t: &&Turn| t.queued || audio.mute_changed && t.voiced >= GAP_FRAMES;
-    let owed: usize = audio.pending().filter(cut).map(|t| t.voiced).sum();
+    let owed: usize = audio.turns.iter().filter(cut).map(|t| t.voiced).sum();
     if audio.missed + owed >= GAP_FRAMES {
         live::unanswered(feed, source);
     }
@@ -624,6 +680,7 @@ pub async fn stream(
     mut settings: watch::Receiver<Settings>,
     dial: &live::Dial,
 ) -> LaneResult<()> {
+    let mut queue = VecDeque::<Held>::new();
     loop {
         let mut applied_hints = (!settings.has_changed().unwrap_or(false)).then(|| {
             let s = settings.borrow();
@@ -638,24 +695,37 @@ pub async fn stream(
         let period = Duration::from_secs(20);
         let mut heartbeat = tokio::time::interval_at(last_packet + period, period);
         let stopped = loop {
-            let deadline = audio.renew_at(renew, rx.is_closed());
+            let stopping = rx.is_closed();
+            let ready = audio.ready(&queue, feed, stopping);
+            if ready && source == 0 {
+                audio.follow_mute(feed, queue[0].packet.ms);
+            }
+            let deadline = audio.renew_at(renew, stopping);
             if deadline <= Instant::now() {
                 break false;
             }
+            if ready && let Some(next) = queue.pop_front() {
+                audio.take(next.packet, next.voiced);
+                if let Some(reason) = audio.boundary() {
+                    audio.end(&mut ws, feed, source).await?;
+                    crate::diagnostics::speech(dir, reason, source, audio.latest, audio.interim);
+                } else if audio.bytes.len() >= 3200 {
+                    audio.flush(&mut ws, feed, source).await?;
+                }
+                continue;
+            }
             tokio::select! {
                 packet = rx.recv() => {
-                    let Some(packet) = packet else { break true };
+                    let Some(packet) = packet else {
+                        if queue.is_empty() { break true }
+                        continue;
+                    };
                     last_packet = Instant::now();
-                    let ms = packet.ms;
-                    audio.push(packet);
-                    if source == 0 {
-                        audio.follow_mute(feed, ms);
-                    }
-                    if let Some(reason)=audio.boundary(){
-                        audio.end(&mut ws,feed,source).await?;
-                        crate::diagnostics::speech(dir,reason,source,audio.latest,audio.interim);
-                    } else if audio.bytes.len() >= 3200 { audio.flush(&mut ws,feed,source).await?; }
+                    let voiced = audio.hears(&packet);
+                    queue.push_back(Held { packet, voiced, at: last_packet });
                 }
+                // A mute sample may have settled the packets that wait.
+                _ = tokio::time::sleep(Duration::from_millis(50)), if !queue.is_empty() => {}
                 _ = sleep_until(last_packet + Duration::from_millis(650)), if audio.active => {
                     audio.end(&mut ws,feed,source).await?;
                 }
@@ -704,7 +774,7 @@ pub async fn stream(
             );
             return Err(e);
         }
-        if stopped || (rx.is_closed() && rx.is_empty()) {
+        if stopped || (rx.is_closed() && rx.is_empty() && queue.is_empty()) {
             return Ok(());
         }
         let s = settings.borrow_and_update().clone();
@@ -1074,6 +1144,32 @@ mod tests {
         assert_eq!(row(&feed, "public"), (false, false, false));
     }
 
+    // Two loud moments in a faint muted phrase do not make it a click.
+    #[test]
+    fn faint_words_around_a_click_remain_a_possible_source() {
+        let (feed, dir) = (Feed::default(), tempfile::tempdir().unwrap());
+        let mut a = Audio::default();
+        for ms in (0..2000).step_by(50) {
+            let level = match ms {
+                800 | 1150 => 3000,
+                850..1150 => 25,
+                _ => 0,
+            };
+            a.push(Packet {
+                source: 0,
+                ..packet(ms, level)
+            });
+            if a.boundary().is_some() {
+                a.pause();
+            }
+        }
+        assert_eq!(a.turns[0].voiced, 2);
+        mute(&feed, 0, 1800);
+        hear(&mut a, &[(5000, 6000)], 6400, false);
+        answer(&mut a, &feed, dir.path(), FINAL, "unsure");
+        assert_eq!(row(&feed, "unsure"), (true, true, false));
+    }
+
     // A preview rescued after the connection breaks is treated the same way.
     #[test]
     fn a_rescued_preview_of_queued_speech_stays_private() {
@@ -1147,14 +1243,13 @@ mod tests {
                 _ => {}
             }
         }
-        // After 600 ms of quiet, as for any other renewal.
-        assert_eq!(sessions, [4200, 7550]);
+        assert_eq!(sessions, [4200, 7500]);
         for (words, treated) in [
             ("open 2000", (false, false, false)),
             ("open 3800", (false, false, false)),
             ("aside 7350", (true, true, true)),
-            // Said after the last muted sample, so it is private at most.
-            ("aside 7450", (true, true, false)),
+            // Nothing but muted speech was sent by then.
+            ("aside 7450", (true, true, true)),
             ("close 9850", (false, false, false)),
             ("close 11300", (false, false, false)),
         ] {
@@ -1162,21 +1257,41 @@ mod tests {
         }
     }
 
-    // Speech below the local threshold leaves no trace until it is answered.
+    // Sound below the local threshold is no speech, but Gemini may answer it.
     #[test]
-    fn leaving_a_mute_opens_a_new_session_without_detected_speech() {
-        let feed = Feed::default();
+    fn faint_sound_on_the_other_side_of_a_mute_needs_a_new_session() {
+        for (level, divided) in [(8, true), (0, false)] {
+            let feed = Feed::default();
+            let mut a = Audio::default();
+            for ms in (1500..3500).step_by(50) {
+                a.push(Packet {
+                    source: 0,
+                    ..packet(ms, if ms < 3000 { level } else { 0 })
+                });
+            }
+            assert!(a.turns.is_empty());
+            mute(&feed, 1500, 3000);
+            a.follow_mute(&feed, 2500);
+            assert!(!a.mute_changed);
+            a.follow_mute(&feed, 3500);
+            assert_eq!(a.mute_changed, divided);
+        }
+    }
+
+    #[test]
+    fn the_audio_of_a_long_session_is_kept_in_a_few_ranges() {
         let mut a = Audio::default();
-        hear(&mut a, &[], 2000, false);
-        a.follow_mute(&feed, 1950);
-        assert!(!a.mute_changed);
-        mute(&feed, 1500, 3000);
-        hear(&mut a, &[], 2550, false);
-        a.follow_mute(&feed, 2500);
-        assert!(!a.mute_changed);
-        hear(&mut a, &[], 3550, false);
-        a.follow_mute(&feed, 3500);
-        assert!(a.mute_changed);
+        for ms in (0..540_000).step_by(1000) {
+            a.expose(ms, ms + 50);
+        }
+        assert_eq!(a.sent.len(), MAX_RANGES);
+        for ms in (0..540_000).step_by(1000) {
+            assert!(a.sent.iter().any(|&(x, y)| x <= ms && y >= ms + 50));
+        }
+        for ms in (540_000..1_080_000).step_by(50) {
+            a.expose(ms, ms + 50);
+        }
+        assert_eq!(a.sent.len(), MAX_RANGES);
     }
 
     // A pending preview must not keep both sides of a mute in one session.

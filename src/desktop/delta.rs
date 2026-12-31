@@ -4,7 +4,7 @@ use super::{
     agent_tools::{self, Engine, Meeting},
     *,
 };
-use crate::quality::{Listener, ToolCall, ToolSource};
+use crate::quality::{Listener, LiveInterruption, ToolCall, ToolSource};
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -20,7 +20,7 @@ pub(super) struct DeltaLive {
     // A board-only batch must not advance the saved draft's speech cursor.
     pub defer_note: bool,
     pub review_at: Option<u64>,
-    // Only newly deferred speech gives a refused review another turn.
+    // New speech allows one more review, whether due now or deferred.
     retry_available: bool,
     pub refreshing: bool,
     // Captions the current batch covers, including the agent's corrections.
@@ -43,14 +43,20 @@ impl DeltaLive {
         let deadline = updated.map(|last| last.saturating_add(NOTE_INTERVAL_MS));
         self.defer_note =
             !review && !self.engine.note.is_empty() && deadline.is_some_and(|at| now < at);
+        self.retry_available |= new_speech;
         if !self.defer_note {
             // A newer review takes the place of any scheduled one.
             self.review_at = None;
         } else if new_speech {
             self.review_at = deadline;
-            self.retry_available = true;
         }
         !self.defer_note
+    }
+
+    fn retry_review(&mut self, now: u64) {
+        if std::mem::take(&mut self.retry_available) {
+            self.review_at = Some(now.saturating_add(NOTE_INTERVAL_MS));
+        }
     }
 }
 
@@ -284,10 +290,9 @@ impl Desktop {
                     rows.iter().all(|row| live.any(|now| same_words(row, now)))
                 })
         };
-        let recording = writable
-            && self.recording
+        let live = writable && self.recording && !self.session.finishing;
+        let recording = live
             && !self.paused
-            && !self.session.finishing
             && (command || self.agent().is_none() || call.tool != "hint" || current());
         let mut meeting = Meeting {
             topics: &mut topics,
@@ -405,8 +410,9 @@ impl Desktop {
                     // The turn succeeded. Keep accepted edits and let the next
                     // review use the receipt instead of replaying operations.
                     delta.defer_note = true;
-                    if std::mem::take(&mut delta.retry_available) && recording {
-                        delta.review_at = Some(ms.saturating_add(NOTE_INTERVAL_MS));
+                    // The recording clock resumes with the meeting.
+                    if live {
+                        delta.retry_review(ms);
                     }
                 }
             }
@@ -425,9 +431,9 @@ impl Desktop {
     /// The batch is complete. Accept the note as covering its captions unless
     /// somebody else changed them meanwhile.
     pub(super) fn finish_delta(&mut self, snapshot: &str, rows: &[TranscriptTurn]) {
-        let skipped = self
+        let interruption = self
             .agent()
-            .is_some_and(crate::quality::Agent::take_skipped);
+            .and_then(crate::quality::Agent::take_interruption);
         let answered = self.agent().map(crate::quality::Agent::covered);
         let now = self.ms();
         let end = rows.len();
@@ -440,16 +446,30 @@ impl Desktop {
         let delivered = &covered[..end.min(covered.len())];
         delta.engine.deliver(&lines.join("\n"), delivered);
         let ids = delivered.iter().map(|r| r.turn_id);
-        // A successful review can also return an empty note_ops array.
-        if skipped || !delta.defer_note {
-            delta.retry_available = false;
-        }
-        if skipped {
-            // A timed review would immediately bring skipped speech back
-            // during silence. Wait for the next update or Stop instead.
-            delta.review_at = None;
+        if let Some(reason) = interruption {
+            match reason {
+                LiveInterruption::Skipped => {
+                    delta.review_at = None;
+                    delta.retry_available = false;
+                }
+                LiveInterruption::NoReply => {
+                    // A timed-out board turn keeps the existing deadline.
+                    // A timed-out review uses the same budget as a refusal.
+                    if !delta.defer_note
+                        && self.recording
+                        && !self.session.stopping
+                        && !self.session.finishing
+                    {
+                        delta.retry_review(now);
+                    }
+                }
+            }
             delta.skipped.extend(ids);
             return;
+        }
+        // A successful review can also return an empty note_ops array.
+        if !delta.defer_note {
+            delta.retry_available = false;
         }
         // A concurrent audio edit can invalidate the note snapshot even
         // though the main lane has finished processing these physical turns.

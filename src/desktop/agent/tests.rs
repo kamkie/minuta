@@ -5210,12 +5210,84 @@ fn deferred_note_catches_up_once_during_silence(cx: &mut gpui_kit::TestAppContex
 }
 
 #[gpui_kit::test]
+fn unanswered_board_turn_keeps_its_review_deadline(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("first").await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        for turn in ["board", "review", "retry"] {
+            let p = server.begin(turn).await;
+            assert_eq!(state(&p)["note_due"], turn != "board");
+            if turn != "board" {
+                assert!(message(&p).contains("### Still to cover"));
+                assert!(message(&p).contains("The van arrives at noon"));
+            }
+            // No final message produces the same outcome as a settled timeout.
+            server.finish(turn, "completed").await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    defer_note(&f, cx);
+    for ms in [69_999, 70_000, 119_999, 120_000, 170_000, 600_000] {
+        silent_tick(&f, cx, ms, matches!(ms, 70_000 | 120_000));
+        f.until(cx, idle);
+    }
+    act(&f, cx, |v, _, _| {
+        assert_eq!(v.session.drafts.updated_ms, Some(20_000));
+        assert!(v.session.retry_analysis_at.is_none());
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn refused_immediate_note_retries_once(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("first").await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        for turn in ["due", "retry"] {
+            let p = server.begin(turn).await;
+            assert_eq!(state(&p)["note_due"], true);
+            assert_eq!(message(&p).contains("Working note review"), turn == "retry");
+            let missing = json!({"op":"remove_section","layer":"note","section_id":"missing"});
+            server
+                .answer(turn, &update(json!({"note_ops":[missing]})), 200)
+                .await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| say(v, LATER, 80_000, cx));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    for ms in [129_999, 130_000, 180_000, 600_000] {
+        silent_tick(&f, cx, ms, ms == 130_000);
+        f.until(cx, idle);
+    }
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn refused_deferred_note_gets_one_more_review(cx: &mut gpui_kit::TestAppContext) {
-    for case in ["retry", "partial", "speech", "skip", "stop"] {
+    for case in ["retry", "pause", "partial", "speech", "skip", "stop"] {
         let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
         let mut server = attach(&f, &agent, context.path());
+        let (release, wait) = tokio::sync::oneshot::channel();
         let script = f.rt.spawn(async move {
             begin_deferred_review(&mut server).await;
+            wait.await.unwrap();
             let missing = json!({"op":"remove_section","layer":"note","section_id":"missing"});
             let mut ops = json!([missing]);
             if case == "partial" {
@@ -5259,6 +5331,10 @@ fn refused_deferred_note_gets_one_more_review(cx: &mut gpui_kit::TestAppContext)
         });
         defer_note(&f, cx);
         silent_tick(&f, cx, 70_000, true);
+        if case == "pause" {
+            act(&f, cx, |v, _, _| v.paused = true);
+        }
+        release.send(()).unwrap();
         f.until(cx, idle);
         act(&f, cx, |v, _, _| {
             assert_eq!(v.session.drafts.updated_ms, Some(20_000));
@@ -5284,6 +5360,10 @@ fn refused_deferred_note_gets_one_more_review(cx: &mut gpui_kit::TestAppContext)
                 update_now(&f, cx);
             } else {
                 silent_tick(&f, cx, 119_999, false);
+                if case == "pause" {
+                    silent_tick(&f, cx, 120_000, false);
+                    act(&f, cx, |v, _, _| v.paused = false);
+                }
                 silent_tick(&f, cx, 120_000, true);
             }
             if case == "skip" {
