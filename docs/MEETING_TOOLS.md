@@ -182,7 +182,7 @@ With **On device**, analysis enabled and GPT-6.3 Astra selected for final notes,
 
 Older profiles retain these modes until you select a new assistant.
 
-- **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Find it below Topics in Live notes. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
+- **Live drafts · text** updates the note periodically. Every four minutes Astra updates a working draft from completed speech, leaving the newest 30 seconds for later corrections. Expand **Working note** or **Details** below Topics in Live notes to read it. Terra or your selected live analysis model keeps updating the board. Draft requests use the notes account and appear as **Astra drafts** in Metrics.
 - **Live drafts + audio via Codex** adds an optional audio pass. Every 20 seconds the Codex account on this computer can send settled microphone and computer clips and vocabulary to OpenAI. This account can differ from the notes account. Completed corrections enter the transcript. Unchecked speech, including the last few seconds, keeps its local wording.
 
 ### Astra Agent
@@ -202,7 +202,7 @@ Meetings without a saved thread use the profile's question model after Stop. If 
 
 During the recording Live notes show what Astra is doing. **Skip** stops the current step and discards its result. Its captions are covered by the next update. A manual hint request joins the running step when Codex allows it, otherwise it goes next.
 
-At Stop Minuta saves the note. For persistent sessions it also tells the thread where the meeting files are. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
+At Stop Minuta saves the note. For persistent sessions it also leaves a message in the thread that says where the meeting files are. This uses no quota. **Open in Codex** continues the conversation in Codex Desktop, and **Copy thread ID** copies its ID. From then on Codex asks before it runs something that needs approval. If you edited or cleared the note during the recording, your version stays and the new note is saved next to it. The thread learns about both.
 
 Resuming the recording with persistence enabled continues the saved thread. Minuta sends it the current transcript once, so it learns about corrections made in between. If the thread is open in another app, Minuta keeps the link and asks you to close it there. Minuta starts a new thread only when the old one no longer exists.
 

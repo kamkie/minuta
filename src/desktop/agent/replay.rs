@@ -162,6 +162,8 @@ fn agent_replay_hands_over_a_thread_and_leaves_the_source(cx: &mut gpui_kit::Tes
                             "markdown":format!("- {heard} items"),"after_section_id":null}
                     ]}))
                 } else {
+                    // Only the orientation. The handover runs no turn.
+                    assert!(text.starts_with("### Meeting starting"), "{text}");
                     tokio::time::sleep(ORIENTATION).await;
                     "Ready.".into()
                 };

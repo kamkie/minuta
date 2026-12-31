@@ -1465,6 +1465,247 @@ fn delta_resegment_checks_every_revision_and_composes_with_correct() {
 }
 
 #[test]
+fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
+    for (before, after) in [
+        (
+            [
+                "While the service sector has gained more than one million, Germany, the industrial heart of Europe, is following the same path as all the world's wealthiest.",
+                "Countries deindustrialization. I mean, even China is deindustrializing.",
+            ],
+            [
+                "While the service sector has gained more than one million.",
+                "Germany, the industrial heart of Europe, is following the same path as all the world's wealthiest countries. Deindustrialization. I mean, even China is deindustrializing.",
+            ],
+        ),
+        (["我们去。超市", "买米"], ["我们去超市。", "买米"]),
+        (["我们去。超市买", "米"], ["我们", "去超市。买米"]),
+        (["我用Rust。写代码", "吧"], ["我用Rust写代码。", "吧"]),
+        (["Use .NET", "now"], ["Use", ".NET now."]),
+        (["Open .env.", "Then stop"], ["Open", ".env then. Stop"]),
+        (
+            ["visit 例子.com. It", "works"],
+            ["visit", "例子.com it. Works"],
+        ),
+    ] {
+        let mut live = aligned(&before);
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &after);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(statuses(&reply), ["ok"], "{before:?} -> {after:?}: {reply}");
+        assert_eq!([live.rows[0].visible(), live.rows[1].visible()], after);
+    }
+    // Punctuation inside a word or number is wording. So is a swapped word.
+    for (before, after) in [
+        ("see example.com now", "see example com now"),
+        ("see example.com now", "see examplecom now"),
+        ("costs 1.5 now", "costs 1. 5 now"),
+        ("in 20. The", "in 20 the"),
+        ("now here", "here now"),
+        ("gained one, million", "gained onemillion"),
+        ("Use .NET", "Use NET"),
+        ("Open .env", "Open env"),
+        (".NET works", "NET works"),
+        ("visit 例子.com", "visit 例子com"),
+        ("visit example.ไทย", "visit exampleไทย"),
+        ("visit 例子.中国", "visit 例子中国"),
+        ("visit 例子:com", "visit 例子com"),
+    ] {
+        let mut live = aligned(&[before, "end"]);
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &[&format!("{after} end")]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(
+            reply["results"][0]["code"], "wording_changed",
+            "{before} -> {after}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn delta_resegment_keeps_a_leading_dot_at_a_cut() {
+    for (before, after) in [
+        (["Use", ".NET"], ["Use NET", ""]),
+        (["Use", ".NET"], ["Use.NET", ""]),
+        (["Use .NET", "now"], ["Use", "NET now"]),
+        (["example.com", "now"], ["example", ".com now"]),
+        (["visit 例子.com", "now"], ["visit 例子.", "com now"]),
+    ] {
+        let mut live = aligned(&before);
+        let rev = live.rev("transcript_rev");
+        let op = boundary(&[1, 2], &after);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(
+            reply["results"][0]["code"], "wording_changed",
+            "{before:?} -> {after:?}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn delta_mixed_turns_keep_their_named_speaker() {
+    // Both rows change from Ada to Ben, with and without settling on one voice.
+    for mixed in [true, false] {
+        let mut live = aligned(&["We leave", "on Fryday"]);
+        live.rows[0].mixed_voices = true;
+        live.rows[1].mixed_voices = true;
+        let rev = live.rev("transcript_rev");
+        live.transcript = live.transcript.replace("Ada", "Ben");
+        for row in &mut live.rows {
+            row.mixed_voices = mixed;
+        }
+        let rows = live.rows.clone();
+        let fix = json!({"op":"correct","turn_id":2,"heard":"Fryday","likely":"Friday",
+            "reason":"Spelling","confidence":0.99});
+        let join = boundary(&[1, 2], &["We leave on Fryday"]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix, join]}));
+        assert_eq!(statuses(&reply), ["stale", "stale"], "{mixed}: {reply}");
+        assert_eq!(live.rows, rows);
+    }
+}
+
+#[test]
+fn delta_correct_and_resegment_share_one_call() {
+    for (before, heard, likely, after) in [
+        (
+            [
+                "That is the question. We'll see in.",
+                "inflation, which will start to rise.",
+            ],
+            "We'll see in.",
+            "We'll see",
+            [
+                "That is the question.",
+                "We'll see inflation, which will start to rise.",
+            ],
+        ),
+        (
+            ["We'll see in.", "inflation, which will start to rise."],
+            "We'll see in.",
+            "We'll see",
+            ["", "We'll see inflation, which will start to rise."],
+        ),
+        (
+            ["Will we see prices like those in 20?", "2022 again?"],
+            "in 20?",
+            "in",
+            ["Will we see prices like those in 2022 again?", ""],
+        ),
+    ] {
+        // The speakers can also settle while the agent prepares this call.
+        for settles in [false, true] {
+            let mut live = aligned(&before);
+            let named = live.transcript.clone();
+            if settles {
+                live.transcript = named.replace("Ada", "Rozmówcy");
+            }
+            let rev = live.rev("transcript_rev");
+            live.transcript = named;
+            let fix = json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,
+                "reason":"Repeated at the split","confidence":0.99});
+            let reply = live.call(
+                spec::TRANSCRIPT,
+                json!({"base_rev":rev,"ops":[fix, boundary(&[1, 2], &after)]}),
+            );
+            assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+            assert_eq!([live.rows[0].visible(), live.rows[1].visible()], after);
+            assert_eq!(live.rows[0].raw_text, before[0]);
+            assert_eq!(live.rows[0].correction.as_ref().unwrap().source, "memory");
+        }
+    }
+}
+
+#[test]
+fn delta_resegment_survives_a_first_speaker_label() {
+    let start = |labels: [&str; 2]| {
+        let mut live = aligned(&["We leave", "on Friday"]);
+        live.transcript = format!(
+            "[00:00] {} · We leave\n[00:01] {} · on Friday",
+            labels[0], labels[1]
+        );
+        live
+    };
+    let label = |live: &mut Live, names: [&str; 2]| {
+        live.transcript = start(names).transcript;
+    };
+    let join = |live: &mut Live, rev: u64| {
+        let op = boundary(&[1, 2], &["We leave on Friday"]);
+        live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}))
+    };
+    let voice = "Speaker 1 (?)";
+    for before in [["Rozmówcy"; 2], ["Others"; 2], [voice, "Rozmówcy"]] {
+        let mut live = start(before);
+        let rev = live.rev("transcript_rev");
+        label(&mut live, [voice; 2]);
+        // The agent can still see that something moved.
+        assert_eq!(live.rev("transcript_rev"), rev + 1);
+        let reply = join(&mut live, rev);
+        assert_eq!(statuses(&reply), ["ok"], "{before:?}: {reply}");
+        assert_eq!(live.rows[0].visible(), "We leave on Friday");
+    }
+    // Mixed speech that settles on one voice behaves the same.
+    let mut live = start(["Rozmówcy"; 2]);
+    live.rows[0].mixed_voices = true;
+    let rev = live.rev("transcript_rev");
+    live.rows[0].mixed_voices = false;
+    label(&mut live, [voice; 2]);
+    assert_eq!(statuses(&join(&mut live, rev)), ["ok"]);
+
+    let other = "Speaker 2 (?)";
+    for (case, before, after, code) in [
+        (
+            "diverged",
+            ["Rozmówcy"; 2],
+            [voice, other],
+            "different_source",
+        ),
+        (
+            "partial",
+            ["Rozmówcy"; 2],
+            [voice, "Rozmówcy"],
+            "unattributed",
+        ),
+        ("renamed", [voice; 2], [other; 2], "target_changed"),
+        ("text", ["Rozmówcy"; 2], [voice; 2], "target_changed"),
+        ("edit", ["Rozmówcy"; 2], [voice; 2], "target_changed"),
+        ("dialogue", ["Rozmówcy"; 2], [voice; 2], "target_changed"),
+    ] {
+        let mut live = start(before);
+        let rev = live.rev("transcript_rev");
+        label(&mut live, after);
+        match case {
+            "text" => {
+                live.rows[1] = TranscriptTurn {
+                    raw_text: "on Monday".into(),
+                    display_text: "on Monday".into(),
+                    ..live.rows[1].clone()
+                }
+            }
+            "edit" => live.rows[1].manual_edit = Some("on Friday".into()),
+            "dialogue" => live.rows[1].dialogue.push(crate::store::SpeakerPart {
+                start: 0,
+                speaker: voice.into(),
+                text: "on Friday".into(),
+            }),
+            _ => {}
+        }
+        let rows = live.rows.clone();
+        let reply = join(&mut live, rev);
+        assert_eq!(reply["results"][0]["code"], code, "{case}: {reply}");
+        assert_eq!(live.rows, rows, "{case}");
+        // Astra Agent has no get_state tool.
+        assert!(!reply.to_string().contains("get_state"), "{reply}");
+    }
+    // A name that changed twice is no longer a first attribution.
+    let mut live = start(["Rozmówcy"; 2]);
+    let rev = live.rev("transcript_rev");
+    for name in [voice, other] {
+        label(&mut live, [name; 2]);
+        live.header();
+    }
+    assert_eq!(statuses(&join(&mut live, rev)), ["stale"]);
+}
+
+#[test]
 fn delta_first_join_keeps_citations_of_reviewed_audio() {
     for source in ["repair", "reinterpret", "proofread"] {
         let mut live = aligned(&["Three volts", "was measured"]);

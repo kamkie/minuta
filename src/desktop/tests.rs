@@ -2691,6 +2691,130 @@ fn live_interleaved_turns(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    cx.simulate_window_resize(f.handle, size(px(1400.), px(1280.)));
+    let (note, details) = ("ToggleNotes(Working)", "ToggleNotes(Details)");
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = true;
+            v.prefs.final_notes = true;
+            v.session.mode = Some(super::Mode::Device);
+            v.set("final_model", "gpt-6.3-astra", w, cx);
+            v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
+            v.click(A::AstraNotes("live".into()), w, cx);
+            v.recording = true;
+            v.sidebar = false;
+            v.begin_session();
+            // Leave room for both layers in the panel.
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.click(A::ToggleNotes(super::NotesSection::Topics), w, cx);
+            v.session.drafts.ready = Some(crate::notes::Draft {
+                speech: String::new(),
+                text: format!(
+                    "## TL;DR\n\nAda brings rice.\n\n{}\n\n### Food\n\nRice is ordered.\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
+                    crate::store::NOTE_MARKER,
+                    crate::store::DETAIL_MARKER
+                ),
+            });
+            cx.notify();
+        });
+        let shown = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            w.render_frame(cx);
+            assert_eq!(w.find_all(note).len(), 1);
+            assert_eq!(w.find_all(details).len(), 1);
+            [
+                w.find_all("working-note").len(),
+                w.find_all("working-details").len(),
+            ]
+        };
+        assert_eq!(shown(w, cx), [0, 0]);
+        assert_eq!(w.find(note).label(), Some("Working note"));
+        assert_eq!(w.find(details).label(), Some("Details"));
+        for (bar, expected) in [
+            (details, [0, 1]),
+            (note, [1, 1]),
+            (details, [1, 0]),
+            (note, [0, 0]),
+        ] {
+            w.click(bar, cx);
+            assert_eq!(shown(w, cx), expected, "{bar}");
+        }
+        // A note without evidence has no Details bar.
+        entity.update(cx, |v, cx| {
+            v.session.drafts.ready.as_mut().unwrap().text = "## TL;DR\n\nAda brings rice.".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all(note).len(), 1);
+        assert!(w.find_all(details).is_empty());
+        // Evidence alone shows no empty note bar, even during an update.
+        entity.update(cx, |v, cx| {
+            v.session.drafts.ready.as_mut().unwrap().text = format!(
+                "{}\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
+                crate::store::NOTE_MARKER,
+                crate::store::DETAIL_MARKER
+            );
+            cx.notify();
+        });
+        for writing in [false, true] {
+            entity.update(cx, |v, cx| {
+                v.session.drafts.writing = writing;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all(note).is_empty());
+            assert_eq!(w.find_all(details).len(), 1);
+        }
+        w.click(details, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn split_turn_menu_sits_below_the_dialogue(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.begin_session();
+            let mut rows = crate::store::TranscriptTurn::legacy("Who pays? We do.\nAgreed");
+            rows[0].dialogue = [(0, "Others", "Who pays? "), (2000, "Ada", "We do.")]
+                .map(|(start, speaker, text)| crate::store::SpeakerPart {
+                    start,
+                    speaker: speaker.into(),
+                    text: text.into(),
+                })
+                .into();
+            v.update_captions(
+                "[00:00] Rozmówcy · Who pays? We do.\n[00:04] Ada · Agreed".into(),
+                rows,
+                cx,
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let split = w.find(("speaker", 0usize));
+        assert_eq!(split.label(), Some("Edit whole turn"));
+        let (menu, plain) = (split.bounds(), w.find(("speaker", 1usize)).bounds());
+        let row = entity.read(cx).list.bounds_for_item(0).unwrap();
+        // Two lines of dialogue come first, and the menu leaves no gap
+        // in the speaker column.
+        assert!(menu.top() >= row.top() + px(44.), "{menu:?} in {row:?}");
+        assert!(menu.bottom() <= row.bottom() && plain.top() >= row.bottom());
+        w.click(("speaker", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).editing, Some(0));
+        assert!(entity.read(cx).session.turn_menu.is_some());
+        assert_eq!(w.find("Speaker").label(), Some("Save whole turn"));
+        assert_eq!(w.find(("speaker", 0usize)).bounds(), menu);
+    });
+}
+
+#[gpui_kit::test]
 fn joined_caption_renders_once_live_and_saved(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {

@@ -914,8 +914,11 @@ impl Desktop {
                 ));
             }
             let dialogue = turns.get(i).and_then(|row| row.dialogue_text(line, "\n"));
-            if !speaker.is_empty() && (dialogue.is_none() || editable) {
-                let name = if dialogue.is_some() {
+            // A split turn names its speakers in the text, so its menu goes below.
+            let split = dialogue.is_some();
+            let mut edit_whole = None;
+            if !speaker.is_empty() && (!split || editable) {
+                let name = if split {
                     t("Edit whole turn").to_owned()
                 } else if speaker == "Ja" {
                     local_name.clone()
@@ -927,15 +930,19 @@ impl Desktop {
                 } else {
                     lang.speaker(speaker).to_owned()
                 };
-                let person = div()
-                    .text_color(if live::local(speaker) {
-                        c.primary
-                    } else {
-                        c.foreground
-                    })
-                    .font_weight(FontWeight::BOLD)
-                    .truncate()
-                    .child(name.clone());
+                let person = if split {
+                    div().text_xs().text_color(c.muted_foreground)
+                } else {
+                    div()
+                        .text_color(if live::local(speaker) {
+                            c.primary
+                        } else {
+                            c.foreground
+                        })
+                        .font_weight(FontWeight::BOLD)
+                }
+                .truncate()
+                .child(name.clone());
                 if let Some(turn) = turns.get(i).filter(|_| editable) {
                     let id = turn.turn_id;
                     let view = weak.clone();
@@ -947,49 +954,52 @@ impl Desktop {
                         .px_0()
                         .max_w(px(width * 0.35))
                         .accessibility_label(name)
-                        .child(person.underline());
-                    r = r.child(
-                        gpui_kit::component::popover::Popover::new(format!(
-                            "speaker-menu-{generation}-{id}"
-                        ))
-                        .trigger(trigger)
-                        .open(open_turn == Some(id))
-                        .on_open_change(move |open, w, cx| {
-                            let _ = view.update(cx, |v, cx| {
-                                if v.generation == generation {
-                                    if *open && v.turns.get(i).is_some_and(|r| r.turn_id == id) {
-                                        v.click(A::Edit(i), w, cx);
-                                    } else if !*open
-                                        && v.session.turn_menu == Some(id)
-                                        && v.editing == Some(i)
-                                    {
-                                        v.clear_turn_menu();
-                                        cx.notify();
-                                        // Both triggers see this mouse-down. Resume scrolling
-                                        // only after any replacement has taken over.
-                                        if v.session.resume_tail {
-                                            let view = cx.entity().downgrade();
-                                            cx.defer(move |cx| {
-                                                let _ = view.update(cx, |v, cx| {
-                                                    if v.generation == generation
-                                                        && v.session.turn_menu.is_none()
-                                                    {
-                                                        v.resume_turn_scroll();
-                                                        cx.notify();
-                                                    }
-                                                });
+                        .child(if split { person } else { person.underline() });
+                    let menu = gpui_kit::component::popover::Popover::new(format!(
+                        "speaker-menu-{generation}-{id}"
+                    ))
+                    .trigger(trigger)
+                    .open(open_turn == Some(id))
+                    .on_open_change(move |open, w, cx| {
+                        let _ = view.update(cx, |v, cx| {
+                            if v.generation == generation {
+                                if *open && v.turns.get(i).is_some_and(|r| r.turn_id == id) {
+                                    v.click(A::Edit(i), w, cx);
+                                } else if !*open
+                                    && v.session.turn_menu == Some(id)
+                                    && v.editing == Some(i)
+                                {
+                                    v.clear_turn_menu();
+                                    cx.notify();
+                                    // Both triggers see this mouse-down. Resume scrolling
+                                    // only after any replacement has taken over.
+                                    if v.session.resume_tail {
+                                        let view = cx.entity().downgrade();
+                                        cx.defer(move |cx| {
+                                            let _ = view.update(cx, |v, cx| {
+                                                if v.generation == generation
+                                                    && v.session.turn_menu.is_none()
+                                                {
+                                                    v.resume_turn_scroll();
+                                                    cx.notify();
+                                                }
                                             });
-                                        }
+                                        });
                                     }
                                 }
-                            });
-                        })
-                        .content(move |_, w, cx| {
-                            content
-                                .update(cx, |v, cx| v.turn_menu(w, cx))
-                                .unwrap_or_else(|_| div())
-                        }),
-                    );
+                            }
+                        });
+                    })
+                    .content(move |_, w, cx| {
+                        content
+                            .update(cx, |v, cx| v.turn_menu(w, cx))
+                            .unwrap_or_else(|_| div())
+                    });
+                    if split {
+                        edit_whole = Some(row().child(menu));
+                    } else {
+                        r = r.child(menu);
+                    }
                 } else {
                     r = r.child(person.max_w(relative(0.35)));
                 }
@@ -999,10 +1009,14 @@ impl Desktop {
                 .unwrap_or_else(|| lang.caption(text).into_owned());
             slot.child(
                 r.child(
-                    div().min_w_0().flex_1().child(
-                        SelectableText::with_handle(("caption", i), selection.clone(), body)
-                            .document_order(i as u64),
-                    ),
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            SelectableText::with_handle(("caption", i), selection.clone(), body)
+                                .document_order(i as u64),
+                        )
+                        .children(edit_whole),
                 ),
             )
             .into_any_element()

@@ -133,6 +133,8 @@ pub(super) fn t(key: &str) -> &str {
         "Role" => "Rola",
         "Focus" => "Główny temat",
         "My notes" => "Moje notatki",
+        "Working note" => "Notatka robocza",
+        "Details" => "Szczegóły",
         "Questions" => "Pytania",
         "Hint" => "Podpowiedź",
         "Live notes" => "Notatka na żywo",

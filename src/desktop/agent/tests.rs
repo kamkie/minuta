@@ -80,6 +80,23 @@ impl Peer {
         p
     }
 
+    /// Accept the closing message, which must not start a turn.
+    async fn handover(&mut self) -> String {
+        let p = self.respond("thread/inject_items", json!({})).await;
+        assert_eq!(p["threadId"], "a");
+        assert_eq!(p["items"].as_array().unwrap().len(), 1, "{p}");
+        let item = &p["items"][0];
+        assert_eq!(
+            (&item["type"], &item["role"]),
+            (&json!("message"), &json!("developer"))
+        );
+        assert_eq!(item["content"][0]["type"], "input_text");
+        let text = item["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("### Meeting finished\n"), "{text}");
+        assert!(text.contains("readable Markdown, not JSON"), "{text}");
+        text.to_owned()
+    }
+
     pub(super) async fn begin(&mut self, id: &str) -> Value {
         let p = self.respond("turn/start", json!({"turn":{"id":id}})).await;
         assert_eq!(p["threadId"], "a");
@@ -302,11 +319,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
         // The note was already current, so Stop goes straight to the handover.
         let p = server.respond("thread/name/set", json!({})).await;
         assert_eq!(p["name"], "Minuta · Review");
-        let p = server.begin("t3").await;
-        assert!(p.get("outputSchema").is_none());
-        assert_eq!(p["additionalContext"], json!({}));
-        let text = message(&p);
-        assert!(text.starts_with("### Meeting finished"));
+        let text = server.handover().await;
         let transcript = store::transcript_path(&folder).unwrap();
         for path in [
             folder.join("Minuta.md"),
@@ -317,7 +330,6 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
             let path = path.display().to_string();
             assert!(text.contains(&path), "{path} is missing: {text}");
         }
-        server.answer("t3", "The salmon is ordered.", 400).await;
         let p = server.respond("thread/settings/update", json!({})).await;
         assert_eq!(p, json!({"threadId":"a","approvalPolicy":"on-request"}));
         // Closing stdin releases the thread. Nothing deletes it.
@@ -365,13 +377,12 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
     );
     let note = std::fs::read_to_string(dir.join("summary.md")).unwrap();
     assert!(note.contains("40 trays of salmon"));
-    // Three live turns are live analysis. The closing one belongs to the note.
+    // Three live turns are live analysis. The handover costs nothing.
     let costs = json!(crate::costs::Report::load(&dir).unwrap());
-    let input = |mode: &str| {
-        let tasks = costs["tasks"].as_array().unwrap();
-        tasks.iter().find(|t| t["mode"] == mode).unwrap()["input"].clone()
-    };
-    assert_eq!((input("memory"), input("final")), (json!(300), json!(100)));
+    let tasks = costs["tasks"].as_array().unwrap();
+    let find = |mode: &str| tasks.iter().find(|t| t["mode"] == mode);
+    assert_eq!(find("memory").unwrap()["input"], 300);
+    assert!(find("final").is_none(), "{costs}");
 }
 
 #[gpui_kit::test]
@@ -510,20 +521,14 @@ fn agent_skipped_turn_keeps_its_captions_for_the_next_update(cx: &mut gpui_kit::
             .answer("t2", &text_update(json!({"note_ops":note})), 200)
             .await;
         server.respond("thread/name/set", json!({})).await;
-        server.begin("t3").await;
-        // A failed closing message still leaves a usable thread.
-        server.finish("t3", "failed").await;
-        loop {
-            let request = server.receive().await.unwrap();
-            assert_ne!(request["method"], "thread/delete");
-            if request["method"] == "thread/settings/update" {
-                assert_eq!(request["params"]["approvalPolicy"], "on-request");
-            }
-            server.send(json!({"id":request["id"],"result":{}})).await;
-            if request["method"] == "thread/settings/update" {
-                break;
-            }
-        }
+        // A refused closing message still leaves a usable thread.
+        let request = server.receive().await.unwrap();
+        assert_eq!(request["method"], "thread/inject_items");
+        server
+            .send(json!({"id":request["id"],"error":{"code":-32600,"message":"no"}}))
+            .await;
+        let p = server.respond("thread/settings/update", json!({})).await;
+        assert_eq!(p["approvalPolicy"], "on-request");
         while server.receive().await.is_some() {}
     });
     spin(&f);
@@ -558,6 +563,15 @@ fn agent_skipped_turn_keeps_its_captions_for_the_next_update(cx: &mut gpui_kit::
     });
     stop(&f, cx);
     f.rt.block_on(script).unwrap();
+    act(&f, cx, |v, _, _| {
+        assert!(
+            v.message
+                .starts_with("The note is saved. The Codex thread was not fully prepared."),
+            "{}",
+            v.message
+        );
+        assert_eq!(v.session.codex_thread.as_ref().unwrap().id, "a");
+    });
     let note = std::fs::read_to_string(dir.join("summary.md")).unwrap();
     assert!(note.contains("The salmon is ordered."));
 }
@@ -1262,9 +1276,7 @@ fn agent_skipped_captions_return_with_the_next_speech(cx: &mut gpui_kit::TestApp
         server.answer("t2", &update(json!({"board_ops":fact,"note_ops":complete_note(),"transcript_ops":[]})), 200).await;
         // Everything is covered, so Stop asks for no further update.
         server.respond("thread/name/set", json!({})).await;
-        let p = server.begin("t3").await;
-        assert!(message(&p).starts_with("### Meeting finished"), "{}", message(&p));
-        server.answer("t3", "Done.", 300).await;
+        server.handover().await;
         server.respond("thread/settings/update", json!({})).await;
         while server.receive().await.is_some() {}
     });
@@ -1460,8 +1472,7 @@ fn agent_stop_revokes_an_audio_lane_that_takes_too_long(cx: &mut gpui_kit::TestA
             .answer("t1", &update(json!({"note_ops":complete_note()})), 100)
             .await;
         server.respond("thread/name/set", json!({})).await;
-        server.begin("t2").await;
-        server.answer("t2", "Done.", 200).await;
+        server.handover().await;
         server.respond("thread/settings/update", json!({})).await;
         while server.receive().await.is_some() {}
     });
@@ -1666,8 +1677,7 @@ fn agent_handover_names_both_notes_after_a_conflict(cx: &mut gpui_kit::TestAppCo
                 )
                 .await;
             server.respond("thread/name/set", json!({})).await;
-            let p = server.begin("t2").await;
-            let text = message(&p);
+            let text = server.handover().await;
             for (name, label) in [
                 ("summary.md", " (the user's own version"),
                 ("summary.generated-1.md", " (the note from this recording"),
@@ -1675,7 +1685,6 @@ fn agent_handover_names_both_notes_after_a_conflict(cx: &mut gpui_kit::TestAppCo
                 let line = format!("- `{}`{label}", folder.join(name).display());
                 assert!(text.contains(&line), "{line} is missing: {text}");
             }
-            server.answer("t2", "Done.", 200).await;
             server.respond("thread/settings/update", json!({})).await;
             while server.receive().await.is_some() {}
         });
@@ -1690,6 +1699,39 @@ fn agent_handover_names_both_notes_after_a_conflict(cx: &mut gpui_kit::TestAppCo
         let generated = std::fs::read_to_string(dir.join("summary.generated-1.md")).unwrap();
         assert!(generated.contains("40 trays."));
     }
+}
+
+#[gpui_kit::test]
+fn agent_handover_needs_no_quota(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    std::fs::write(dir.join("summary.md"), "Earlier note").unwrap();
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("t1").await;
+        server
+            .send(
+                json!({"method":"turn/completed","params":{"threadId":"a","turn":{
+                "id":"t1","status":"failed",
+                "error":{"codexErrorInfo":"usageLimitExceeded","message":"limit"}}}}),
+            )
+            .await;
+        server.respond("thread/name/set", json!({})).await;
+        server.handover().await;
+        server.respond("thread/settings/update", json!({})).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    let mut app = None;
+    act(&f, cx, |v, _, _| app = Some(v.backend.clone()));
+    let link =
+        f.rt.block_on(agent.hand_off(&app.unwrap(), &dir, ID, "Review"))
+            .map_err(|e| e.message())
+            .unwrap();
+    assert_eq!(link.unwrap().id, "a");
+    f.rt.block_on(script).unwrap();
 }
 
 /// Stop saves the copy of the meeting it took when the recording started,
@@ -1776,8 +1818,7 @@ fn agent_skipping_the_final_update_keeps_the_note(cx: &mut gpui_kit::TestAppCont
             server.finish("t2", "interrupted").await;
             // No second attempt.
             server.respond("thread/name/set", json!({})).await;
-            server.begin("t3").await;
-            server.answer("t3", "Done.", 300).await;
+            server.handover().await;
             server.respond("thread/settings/update", json!({})).await;
             while server.receive().await.is_some() {}
         });
@@ -2534,9 +2575,7 @@ fn single_session_audio_filters_and_deduplicates_clips_with_or_without_history(
             server.answer("refresh",&text_update(json!({})),300).await;
             if persist {
                 server.respond("thread/name/set",json!({})).await;
-                let p=server.begin("closing").await;
-                assert!(message(&p).starts_with("### Meeting finished"));
-                server.answer("closing","Done.",400).await;
+                server.handover().await;
                 let p=server.respond("thread/settings/update",json!({})).await;
                 assert_eq!(p["approvalPolicy"],"on-request");
             }
