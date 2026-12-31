@@ -116,8 +116,11 @@ class PolicyTests(unittest.TestCase):
             result = compare(spans, cache, mode)
             switch, reply = result["predictions"][-2:]
             self.assertEqual(result["first_predictions"][-2]["detected_ms"], 3520)
+            self.assertFalse(result["first_predictions"][-2]["strong"])
             self.assertEqual(switch, dict(id="switch", language="en", detected_ms=6020,
-                                          strong=True, reason="span"))
+                                          strong=False, reason="span"))
+            self.assertEqual(policy.direct_pair(switch), policy.abstain("switch", "not_strong"))
+            self.assertIsNone(policy.direct_pair(dict(switch, strong=True))["language"])
             if mode == "exchange":
                 self.assertEqual((reply["language"], reply["reason"]), ("en", "exchange"))
         cache["observations"][-2]["status"] = "stale"

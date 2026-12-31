@@ -36,7 +36,7 @@ For the synthetic pilot's downstream stress test, reproduce the selected tuning 
 python -I -B tests/language_policy.py $fixture _scratch/lid/tiny.json _scratch/lid/tiny-stress --strong 0.65 --mass 0.35 --margin 0.10 --exchange-ms 5000
 ```
 
-`direct.json` retains only strong final PL/EN winners from the full, unmasked distribution. The threshold applies before any language restriction. All other rows abstain, including context-only calls. Mixed and ambiguous audio can still receive a confident prediction. The replay skips annotated silence, so it cannot establish automatic silence rejection.
+`direct.json` retains only unconflicted strong final PL/EN winners from the full, unmasked distribution. The threshold applies before any language restriction. A close final resolved by evidence from earlier windows (`reason: span`) can supply observational exchange context but has `strong: false` and abstains in this export. The paired classifier report grades each final window in isolation, before the policy's conflict checks. Mixed and ambiguous audio can still receive a confident prediction. The replay skips annotated silence, so it cannot establish automatic silence rejection.
 
 Freeze the chosen parameters and recording split before running the detector with `--split eval`. For example, to repeat the initial settings:
 

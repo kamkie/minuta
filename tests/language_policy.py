@@ -87,7 +87,8 @@ def abstain(key, reason):
 
 def direct_pair(row):
     """Keep the original global winner and arrival time only for strong PL/EN evidence."""
-    if row["language"] is None or (row["strong"] and row["language"] in detectors.PAIR):
+    if row["language"] is None or (row["reason"] == "direct" and row["strong"]
+                                   and row["language"] in detectors.PAIR):
         return row
     return abstain(row["id"], "outside_pair" if row["language"] not in detectors.PAIR else "not_strong")
 
@@ -199,11 +200,11 @@ def meeting_decisions(spans, grouped, mode, thresholds):
         if len(evidence[key]) > 1 or (reason == "span" and latest_clear[key] != code):
             decision.update(conflict=True, reason="conflict")
         elif code:
-            decision.update(language=code, detected_ms=ready, strong=reason in ("direct", "span"))
+            decision.update(language=code, detected_ms=ready, strong=row["final"] and reason == "direct")
             first.setdefault(key, decision)
         if row["final"]:
             final[key] = decision
-            if decision["strong"]:
+            if decision["reason"] in ("direct", "span"):
                 context.add(span, code)
             elif decision.get("conflict") or (reason == "raw" and context.recent
                                                and code != context.recent[1]):
