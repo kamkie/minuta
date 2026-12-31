@@ -1,4 +1,4 @@
-use crate::{audio::Packet, store::Result};
+use crate::{audio::Packet, store::Result, teams::Reading};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,8 @@ pub fn local(name: &str) -> bool {
 #[derive(Default)]
 pub struct MuteHistory {
     pub state: Option<bool>,
+    /// Teams is being read. Audio without a reading is then of unknown origin.
+    pub tracked: bool,
     read: Option<std::time::Instant>,
     // Where the last sample was taken on the recording clock.
     sampled: u64,
@@ -67,7 +69,7 @@ pub struct MuteHistory {
     pending: BTreeMap<u64, String>,
     doubts: BTreeMap<u64, Doubt>,
     // From the last muted sample until it was known that the mute had ended or
-    // that the signal was lost.
+    // that the signal was lost. Also other audio that no sample ever covered.
     unclear: Vec<(u64, u64)>,
 }
 /// All microphone audio that one caption may have come from, for a provider that
@@ -124,12 +126,12 @@ impl MuteHistory {
     /// Whether a sample shows how the microphone was set up to this point, or
     /// none is expected. The clock of a sample is the start of the last packet.
     pub(crate) fn settled(&self, end: u64) -> bool {
-        self.state.is_none() || self.sampled.saturating_add(50) >= end
+        self.state.is_none() && !self.tracked || self.sampled.saturating_add(50) >= end
     }
     /// Whether this audio should not share a Gemini session with the audio already
     /// sent. A later answer could not be told apart. Audio from the moment a mute
-    /// ended may be either. It stays with the muted audio unless a command may still
-    /// be `owed` an answer.
+    /// began or ended may be either. It stays with the audio before it, unless speech
+    /// there is still `owed` an answer.
     pub(crate) fn divides(&self, sent: &[(u64, u64)], start: u64, end: u64, owed: bool) -> bool {
         let muted = |a, b| self.inside(a, b) || self.awaits(a, b);
         let exposed = |a, b| self.touches(a, b) || self.awaits(a, b);
@@ -138,8 +140,8 @@ impl MuteHistory {
         } else if muted(start, end) {
             !sent.iter().all(|&(a, b)| muted(a, b))
         } else if exposed(start, end) {
-            sent.iter().all(|&(a, b)| muted(a, b) && owed)
-                || !sent.iter().any(|&(a, b)| exposed(a, b))
+            owed && (sent.iter().all(|&(a, b)| muted(a, b))
+                || !sent.iter().any(|&(a, b)| exposed(a, b)))
         } else {
             sent.iter().any(|&(a, b)| exposed(a, b))
         }
@@ -149,8 +151,10 @@ impl MuteHistory {
     fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
         let Some((at, muted)) = sample else {
             self.lose(ms);
-            self.state = None;
-            self.read = None;
+            if self.state == Some(false) || self.state.is_none() && self.tracked {
+                self.unknown(ms.saturating_add(50));
+            }
+            self.forget(ms);
             return;
         };
         if self.read == Some(at) {
@@ -160,6 +164,10 @@ impl MuteHistory {
         // observation must never shorten already confirmed coverage.
         let ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
         if muted {
+            // The mute began somewhere between the two readings.
+            if self.state == Some(false) || self.state.is_none() && self.tracked {
+                self.unknown(ms);
+            }
             if self.state == Some(true)
                 && self.read.is_some_and(|prev| {
                     at.saturating_duration_since(prev) <= Duration::from_millis(2000)
@@ -178,7 +186,33 @@ impl MuteHistory {
         }
         self.state = Some(muted);
         self.read = Some(at);
-        self.sampled = ms;
+        self.sampled = self.sampled.max(ms);
+    }
+    /// Teams was read, but it shows no mute button. Nothing is known from here on,
+    /// so speech is ordinary again.
+    fn unreadable(&mut self, ms: u64) {
+        self.lose(ms);
+        if self.state == Some(false) {
+            self.unknown(ms);
+        }
+        self.forget(ms);
+    }
+    fn forget(&mut self, ms: u64) {
+        self.state = None;
+        self.read = None;
+        self.sampled = self.sampled.max(ms);
+    }
+    // No sample covers the audio since the last one.
+    fn unknown(&mut self, end: u64) {
+        let start = match self.sampled {
+            0 => 0,
+            ms => ms.saturating_add(50),
+        };
+        match self.unclear.last_mut() {
+            _ if start >= end => {}
+            Some(last) if last.1 >= start => last.1 = last.1.max(end),
+            _ => self.unclear.push((start, end)),
+        }
     }
     fn lose(&mut self, ms: u64) {
         if self.state == Some(true)
@@ -857,6 +891,40 @@ impl Captions {
         sample: Option<(std::time::Instant, bool)>,
     ) -> bool {
         self.mute.observe(ms, sample);
+        self.settle_mute(ms)
+    }
+    /// Apply a reading of the Teams microphone to the audio up to `stamp`.
+    fn read_mute(&mut self, reading: Reading, stamp: u64, arrived: std::time::Instant) -> bool {
+        match reading {
+            Reading::Waiting => false,
+            Reading::Stale => self.observe_mute(stamp, None),
+            Reading::Taken(at, muted) => {
+                let ms = sampled_at(stamp, arrived, at);
+                if let Some(muted) = muted {
+                    return self.observe_mute(ms, Some((at, muted)));
+                }
+                self.mute.unreadable(ms);
+                self.settle_mute(ms)
+            }
+        }
+    }
+    /// Close the evidence after Stop with a reading taken after the last packet.
+    /// Speech that is still not covered stays private.
+    fn finish_mute(
+        &mut self,
+        last: Option<Reading>,
+        stamp: u64,
+        arrived: std::time::Instant,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(reading) = last {
+            changed = self.read_mute(reading, stamp, arrived);
+        }
+        changed |= self.observe_mute(stamp, None);
+        self.mute.tracked = false;
+        changed
+    }
+    fn settle_mute(&mut self, ms: u64) -> bool {
         let mut changed = false;
         for (start, line) in std::mem::take(&mut self.mute.pending) {
             if self.awaiting_mute(start) {
@@ -2232,6 +2300,7 @@ pub async fn run(
     let mut checked = Instant::now();
     let mut stamp = 0u64;
     let mut arrived = std::time::Instant::now();
+    feed.lock().unwrap().mute.tracked = teams.voice && reader.is_some();
     let offline = crate::cohere::local(&settings.borrow().model);
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
@@ -2364,11 +2433,7 @@ pub async fn run(
                 vec![]
             };
             let mut c = feed.lock().unwrap();
-            let updated = teams.voice && {
-                let sample = reader.microphone();
-                let ms = sample.map_or(stamp, |(at, _)| sampled_at(stamp, arrived, at));
-                c.observe_mute(ms, sample)
-            };
+            let updated = teams.voice && c.read_mute(reader.reading(), stamp, arrived);
             if c.panel_update(rows, stamp) || updated {
                 c.checkpoint(&dir);
             }
@@ -2421,14 +2486,27 @@ pub async fn run(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    {
-        let mut c = feed.lock().unwrap();
-        if c.observe_mute(stamp, None) {
-            c.checkpoint(&dir);
-        }
-    }
     drop(shutdown);
     drop(senders);
+    // Teams is read about once a second. Wait for a reading that covers the end.
+    let finish_mute = async {
+        let limit = std::time::Instant::now() + Duration::from_secs(2);
+        let last = loop {
+            let reader = reader.as_ref().filter(|_| teams.voice);
+            match reader.map(|r| r.reading()) {
+                Some(Reading::Taken(at, muted)) if at >= arrived => {
+                    break Some(Reading::Taken(at, muted));
+                }
+                Some(_) if std::time::Instant::now() < limit => {}
+                _ => break None,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut c = feed.lock().unwrap();
+        if c.finish_mute(last, stamp, arrived) {
+            c.checkpoint(&dir);
+        }
+    };
     let finish_voices = async {
         if let Some(worker) = voices {
             worker.finish(&feed, &dir).await;
@@ -2436,7 +2514,7 @@ pub async fn run(
     };
     // A local model may still be loading. A remote lane may still be connecting.
     let limit = Duration::from_secs(if offline { 60 } else { 15 });
-    tokio::join!(drain(jobs, limit, &feed), finish_voices);
+    tokio::join!(drain(jobs, limit, &feed), finish_voices, finish_mute);
 }
 
 // Let the lanes read what was recorded before Stop, within a limit. Lanes that
