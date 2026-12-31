@@ -2713,7 +2713,16 @@ impl Desktop {
         } else {
             self.session.socket.invalidate(reason);
         }
-        self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
+        let previous_mode = reason == "transient_error"
+            && self
+                .session
+                .drafts
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.previous_audio_request == Some(sent.tag.request_id));
+        if !previous_mode {
+            self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
+        }
         self.session.retry_analysis_at = None;
         if !self.recording || self.session.finishing {
             return false;
@@ -2725,6 +2734,9 @@ impl Desktop {
         let speech = sent.first < sent.cursor.len()
             || self.agent().is_some_and(crate::quality::Agent::draining);
         let (delay, wait_for_speech) = match misses {
+            // Restore the old request's intent below without spending a
+            // retry or delaying the first update in the new mode.
+            _ if previous_mode => (0, false),
             1 => (5, false),
             2 => (10, false),
             _ if !recoverable => return false,

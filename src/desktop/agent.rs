@@ -44,6 +44,8 @@ struct Editor {
 #[derive(Default)]
 pub(super) struct AgentLive {
     staging: bool,
+    // At most one memory request can still be running in the old mode.
+    pub(super) previous_audio_request: Option<u64>,
     // After repeated transport failures, a timer alone cannot spend more
     // quota on the same captions. The next eligible turn can wake the queue.
     pub(super) retry_after_turn: Option<u64>,
@@ -949,6 +951,8 @@ impl Desktop {
                     && let Some(agent) = &mut self.session.drafts.agent
                 {
                     self.session.analysis_misses = 0;
+                    agent.previous_audio_request =
+                        self.session.active.get("memory").map(|tag| tag.request_id);
                     agent.retry_after_turn = None;
                     // Retry pending work immediately in the new mode.
                     if let Some(at) = &mut self.session.retry_analysis_at {

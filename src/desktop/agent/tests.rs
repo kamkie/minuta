@@ -3760,20 +3760,15 @@ fn backlog(dir: &Path) -> (Vec<String>, Vec<TranscriptTurn>) {
     (lines, rows)
 }
 
-#[gpui_kit::test]
-fn snapshot_timeout_while_the_view_is_busy_is_transient(cx: &mut gpui_kit::TestAppContext) {
-    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
-    let mut server = attach(&f, &agent, context.path());
-    f.rt.block_on(server.persist());
-    spin(&f);
+fn expire_snapshot(f: &Fixture, cx: &mut gpui_kit::TestAppContext, agent: &Agent, dir: &Path) {
     // Let Tokio reach the deadline without polling the view.
-    act(&f, cx, |v, _, _| {
+    act(f, cx, |v, _, _| {
         let err = f.rt.block_on(async {
             tokio::time::pause();
             let result = agent
                 .command(
                     &v.backend,
-                    &dir,
+                    dir,
                     ID,
                     crate::quality::Command {
                         words: "Review lunch.".into(),
@@ -3790,8 +3785,155 @@ fn snapshot_timeout_while_the_view_is_busy_is_transient(cx: &mut gpui_kit::TestA
             err.message()
         );
     });
+}
+
+#[gpui_kit::test]
+fn snapshot_timeout_while_the_view_is_busy_is_transient(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    f.rt.block_on(server.persist());
+    spin(&f);
+    expire_snapshot(&f, cx, &agent, &dir);
     end(&f, cx, agent);
     assert!(f.rt.block_on(server.receive()).is_none());
+}
+
+#[gpui_kit::test]
+fn resumed_replacement_gets_background_once_after_snapshot_timeout(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    resume_unseeded_thread(cx, false);
+}
+
+#[gpui_kit::test]
+fn resumed_replacement_gets_background_once_after_lost_start(cx: &mut gpui_kit::TestAppContext) {
+    resume_unseeded_thread(cx, true);
+}
+
+fn resume_unseeded_thread(cx: &mut gpui_kit::TestAppContext, lose_start: bool) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut old = attach(&f, &agent, context.path());
+    let first = f.rt.spawn(async move {
+        old.persist().await;
+        old.begin("first").await;
+        old.answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        assert!(old.receive().await.is_none());
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    let reconnect = |search: &str, cx: &mut gpui_kit::TestAppContext| {
+        let (client, stream) = duplex(1 << 20);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        act(&f, cx, |v, w, cx| {
+            v.click(A::AgentSearch(search.into()), w, cx)
+        });
+        peer(stream)
+    };
+    let mut replacement = reconnect("live", cx);
+    let created = f.rt.spawn(async move {
+        replacement
+            .respond("config/read", json!({"config":{}}))
+            .await;
+        let req = replacement.receive().await.unwrap();
+        assert_eq!(req["method"], "thread/resume");
+        assert_eq!(req["params"]["threadId"], "a");
+        let error = json!({"code":-32600,"message":"no rollout found for thread id a"});
+        replacement
+            .send(json!({"id":req["id"],"error":error}))
+            .await;
+        replacement
+            .respond("config/read", json!({"config":{}}))
+            .await;
+        let req = replacement.receive().await.unwrap();
+        assert_eq!(req["method"], "thread/start");
+        let mut result = started(&req["params"]["cwd"]);
+        result["thread"]["id"] = json!("b");
+        replacement
+            .send(json!({"id":req["id"],"result":result}))
+            .await;
+        replacement
+            .respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
+            .await;
+        replacement.respond("thread/name/set", json!({})).await;
+        replacement
+    });
+    f.until(cx, idle);
+    f.rt.block_on(first).unwrap();
+    let mut replacement = f.rt.block_on(created).unwrap();
+    let mut previous = if lose_start {
+        let lost = f.rt.spawn(async move {
+            let req = replacement.receive().await.unwrap();
+            assert_eq!(req["method"], "turn/start");
+            assert!(message(&req["params"]).contains("Meeting background"));
+            // Drop this transport before it acknowledges the turn.
+        });
+        act(&f, cx, |v, w, cx| v.click(A::Summary, w, cx));
+        f.until(cx, idle);
+        f.rt.block_on(lost).unwrap();
+        act(&f, cx, |v, _, _| {
+            assert!(v.session.retry_analysis_at.is_some(), "{}", v.message)
+        });
+        None
+    } else {
+        expire_snapshot(&f, cx, &agent, &dir);
+        Some(replacement)
+    };
+    for (search, line, background) in [
+        ("cached", LATER, true),
+        ("live", "[00:20] Ada · Good", false),
+    ] {
+        let mut resumed = reconnect(search, cx);
+        let script = f.rt.spawn(async move {
+            resumed.respond("config/read", json!({"config":{}})).await;
+            let req = resumed.receive().await.unwrap();
+            assert_eq!(req["method"], "thread/resume");
+            assert_eq!(req["params"]["threadId"], "b");
+            let mut result = started(&req["params"]["cwd"]);
+            result["thread"]["id"] = json!("b");
+            resumed.send(json!({"id":req["id"],"result":result})).await;
+            resumed
+                .respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
+                .await;
+            let p = resumed
+                .respond("turn/start", json!({"turn":{"id":"next"}}))
+                .await;
+            assert_eq!(p["threadId"], "b");
+            resumed
+                .send(
+                    json!({"method":"item/completed","params":{"threadId":"b","turnId":"next",
+                "item":{"type":"agentMessage","phase":"final_answer","text":update(json!({}))}}}),
+                )
+                .await;
+            resumed
+                .send(json!({"method":"turn/completed","params":{"threadId":"b",
+                "turn":{"id":"next","status":"completed","error":null}}}))
+                .await;
+            (resumed, p)
+        });
+        f.until(cx, idle);
+        if let Some(mut old) = previous {
+            assert!(f.rt.block_on(old.receive()).is_none());
+        }
+        act(&f, cx, |v, _, cx| say(v, line, 60_000, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+        let (server, p) = f.rt.block_on(script).unwrap();
+        previous = Some(server);
+        assert_eq!(
+            message(&p).contains("Meeting background"),
+            background,
+            "{}",
+            message(&p)
+        );
+        assert_eq!(message(&p).contains("40 trays of salmn"), background);
+        assert!(message(&p).contains(line));
+        assert_eq!(state(&p)["captions"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(agent.covered().len(), 5);
+    end(&f, cx, agent);
+    assert!(f.rt.block_on(previous.unwrap().receive()).is_none());
 }
 
 #[gpui_kit::test]
@@ -4467,12 +4609,28 @@ fn adaptive_previews_the_hint_before_board_and_coalesces_busy_arrivals(
 
 #[gpui_kit::test]
 fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_kit::TestAppContext) {
-    for (mode, misses) in [("off", 4), ("ephemeral", 5)] {
+    // Switch with an update still in flight, or with a pending retry.
+    for (mode, misses) in [("off", 0), ("ephemeral", 0), ("off", 4), ("ephemeral", 5)] {
         let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
         capture(&dir);
         let mut server = attach(&f, &agent, context.path());
+        let (blocked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
         let script = f.rt.spawn(async move {
             server.persist().await;
+            if misses == 0 {
+                let request = server.receive().await.unwrap();
+                assert_eq!(request["method"], "turn/start");
+                assert_eq!(clips(&request["params"]), [1, 2, 3]);
+                blocked.send(()).unwrap();
+                wait.await.unwrap();
+                server
+                    .send(
+                        json!({"id":request["id"],"error":{"code":-32001,"message":"offline",
+                    "data":{"codexErrorInfo":"serverOverloaded"}}}),
+                    )
+                    .await;
+            }
             for _ in 0..misses {
                 let p = server.refuse_update("serverOverloaded").await;
                 assert_eq!(clips(&p), [1, 2, 3]);
@@ -4489,26 +4647,36 @@ fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_ki
         });
         spin(&f);
         update_now(&f, cx);
-        f.until(cx, idle);
-        for _ in 1..misses {
-            act(&f, cx, |v, _, _| {
-                v.session.retry_analysis_at = Some(std::time::Instant::now())
+        if misses == 0 {
+            f.rt.block_on(ready).unwrap();
+            act(&f, cx, |v, w, cx| {
+                assert!(v.streams.contains_key("memory"));
+                v.click(A::AgentAudio(mode.into()), w, cx);
+                assert_ne!(v.prefs.agent_audio, AgentAudio::Single);
             });
-            silent_tick(&f, cx, 40_000, true);
+            release.send(()).unwrap();
+        } else {
             f.until(cx, idle);
+            for _ in 1..misses {
+                act(&f, cx, |v, _, _| {
+                    v.session.retry_analysis_at = Some(std::time::Instant::now())
+                });
+                silent_tick(&f, cx, 40_000, true);
+                f.until(cx, idle);
+            }
+            act(&f, cx, |v, w, cx| {
+                let at = v.session.retry_analysis_at.unwrap();
+                v.click(A::AgentAudio("single".into()), w, cx);
+                assert_eq!(v.session.retry_analysis_at, Some(at));
+                assert_eq!(v.session.analysis_misses, misses);
+                let live = v.session.drafts.agent.as_ref().unwrap();
+                assert_eq!(live.retry_after_turn, (misses == 5).then_some(3));
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, w, cx| {
+                v.click(A::AgentAudio(mode.into()), w, cx)
+            });
         }
-        act(&f, cx, |v, w, cx| {
-            let at = v.session.retry_analysis_at.unwrap();
-            v.click(A::AgentAudio("single".into()), w, cx);
-            assert_eq!(v.session.retry_analysis_at, Some(at));
-            assert_eq!(v.session.analysis_misses, misses);
-            let live = v.session.drafts.agent.as_ref().unwrap();
-            assert_eq!(live.retry_after_turn, (misses == 5).then_some(3));
-        });
-        f.until(cx, idle);
-        act(&f, cx, |v, w, cx| {
-            v.click(A::AgentAudio(mode.into()), w, cx)
-        });
         f.until(cx, idle);
         act(&f, cx, |v, _, _| {
             assert_eq!(v.session.analysis_misses, 0);
@@ -4537,6 +4705,7 @@ fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_ki
             f.until(cx, idle);
             act(&f, cx, |v, _, cx| {
                 assert_eq!(v.hint_status(cx), "Retrying");
+                assert_eq!(v.session.analysis_misses, if delay == 5 { 1 } else { 2 });
                 assert!(
                     v.session.retry_analysis_at.unwrap() >= before + Duration::from_secs(delay)
                 );
@@ -6001,6 +6170,60 @@ fn live_answer_can_be_stopped_without_using_audio_drain_time(cx: &mut gpui_kit::
     assert_eq!(task(&dir, "ask")["input"], 100);
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn self_anchored_last_detail_keeps_the_draft_current_at_stop(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) =
+        record_with_persistence(cx, AgentAudio::Single, false);
+    let (lines, rows) = backlog(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.temporary_or_resume(false).await;
+        server
+            .speech("first", &(1..=18).filter(|id| *id != 4).collect::<Vec<_>>())
+            .await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        let p = server.speech("last", &[19, 20, 21, 22, 23, 24]).await;
+        assert_eq!(state(&p)["note_due"], true);
+        let mut ops = complete_note();
+        ops[0]["markdown"] = json!("All orders confirmed.");
+        ops[1]["markdown"] = json!("Ada confirmed the orders.");
+        ops[2]["after_section_id"] = json!("order");
+        ops[2]["markdown"] = json!("00:11 · Ada confirmed order 24.");
+        server
+            .answer("last", &update(json!({"note_ops":ops})), 200)
+            .await;
+        assert!(
+            server.receive().await.is_none(),
+            "unexpected final reconciliation"
+        );
+    });
+    spin(&f);
+    for (count, ms) in [(18, 20_000), (24, 75_000)] {
+        act(&f, cx, |v, _, cx| {
+            v.update_captions(lines[..count].join("\n"), rows[..count].to_vec(), cx);
+            v.meter["ms"] = json!(ms);
+        });
+        update_now(&f, cx);
+        f.until(cx, idle);
+    }
+    act(&f, cx, |v, _, _| {
+        let draft = v.session.drafts.ready.as_ref().unwrap();
+        assert!(draft.speech.contains("Order 24"), "{}", draft.speech);
+        assert_eq!(v.session.drafts.updated_ms, Some(75_000));
+    });
+    assert_eq!(agent.listened().len(), 23); // One of the 24 clips is private.
+    stop(&f, cx);
+    f.rt.block_on(script).unwrap();
+    let summary = store::document(&dir).unwrap().summary;
+    let (overview, details) = store::note_parts(&summary);
+    let (tldr, note) = store::note_layers(overview);
+    assert!(tldr.contains("All orders confirmed."));
+    assert!(note.contains("Ada confirmed the orders."));
+    assert!(details.contains("00:11 · Ada confirmed order 24."));
 }
 
 #[gpui_kit::test]
