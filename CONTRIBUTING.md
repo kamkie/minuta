@@ -12,6 +12,10 @@ For a design discussion, start with the [product goals](docs/PRODUCT_INTENT.md) 
 
 **Never add regexes, phrase blocklists, or language-specific word/stop-word lists operating on spoken conversation content in Rust.** Natural-language classification belongs exclusively in LLM prompts and structured JSON schemas. Rust may enforce only language-agnostic structural invariants such as schema types, recent turn IDs, exact nonempty quotes, lengths, rates and Unicode script families. Parsing document formats, timecodes and model IDs is structural. The Windows test suite runs `conversation_content_is_model_classified` to guard this boundary.
 
+## Meeting note layers
+
+After Stop, Astra Live and Astra Agent must produce three Markdown layers in order. Start with an executive paragraph under `## TL;DR`, then `<!-- minuta:note -->` with a concise thematic overview, then `<!-- minuta:details -->` with additional timestamped evidence grouped by topic and speaker. Use `###` for section headings. Verify the prompts and round-trip the saved note through `store::note_parts` and `store::note_layers` in tests so both Overview and Details contain their own material.
+
 ## Submit a pull request
 
 Describe the user-visible change and how you tested it. For UI changes, show the affected view with sample meeting content. Include regression coverage for any behavior that changes. Commit changes to Cargo.lock with dependency updates.

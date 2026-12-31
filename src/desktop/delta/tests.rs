@@ -28,7 +28,7 @@ const WAIT: Duration = Duration::from_secs(10);
 const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
 [00:09] Ada · Ben brings the rice on Friday";
-const NOTE: &str = "## TL;DR\n\nThe salmon is ordered.\n\n<!-- minuta:note -->\n\n## Order\n\n- 40 trays of salmon";
+const NOTE: &str = "## TL;DR\n\nThe salmon is ordered.\n\n<!-- minuta:note -->\n\n### Order\n\n- 40 trays of salmon";
 
 pub(in crate::desktop) struct Peer {
     pub(in crate::desktop) stream: BufReader<DuplexStream>,
@@ -591,7 +591,12 @@ async fn delta_stop_reconciles_the_unseen_tail_through_the_note_tool() {
     });
     let stream = crate::ReplyStream::new(std::sync::mpsc::channel().0);
     let (reply, ()) = tokio::join!(
-        crate::assist(&app, crate::desktop::tests::ID.into(), request, stream),
+        crate::assist(
+            &app,
+            crate::desktop::tests::ID.into(),
+            &mut request,
+            &stream
+        ),
         server
     );
     let reply = reply.unwrap_or_else(|e| panic!("{}", e.message()));
@@ -1138,9 +1143,14 @@ async fn save_final(s: &Session, summary: &str) -> crate::AssistReply {
         text: format!("TITLE: Party\n{summary}"),
     });
     let stream = crate::ReplyStream::new(std::sync::mpsc::channel().0);
-    crate::assist(&s.app, crate::desktop::tests::ID.into(), request, stream)
-        .await
-        .unwrap_or_else(|e| panic!("{}", e.message()))
+    crate::assist(
+        &s.app,
+        crate::desktop::tests::ID.into(),
+        &mut request,
+        &stream,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.message()))
 }
 
 #[tokio::test]

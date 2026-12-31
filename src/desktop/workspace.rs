@@ -106,6 +106,7 @@ pub(super) struct MeetingSession {
     pub drafts: drafts::Drafts,
     pub codex_thread: Option<store::CodexThread>,
     pub handing_off: bool,
+    pub followup_unavailable: bool,
     pub rolling_audio: bool,
     pub audio_checks: crate::quality::AudioChecks,
     pub verification: crate::quality::Background,

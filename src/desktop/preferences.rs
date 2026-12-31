@@ -13,10 +13,7 @@ impl Desktop {
         let key = format!("{:?}", choice(String::new()));
         let enabled = match choice(String::new()) {
             A::Delay(_) => self.delay_enabled(cx),
-            A::AgentSearch(_) | A::AgentAudio(_) => self.idle(),
-            A::AstraAfterStop(_) | A::AstraNotes(_) => {
-                self.idle() && !self.prefs.account.is_empty()
-            }
+            A::AstraAfterStop(_) => self.idle() && !self.prefs.account.is_empty(),
             A::MeetingMode(_) => self.idle() && !self.session.private_meeting,
             A::Profile(_) | A::Speech(_) | A::KeyAccount(_) => self.idle(),
             _ => true,
@@ -400,28 +397,6 @@ impl Desktop {
                 }),
             );
         }
-        if self.analysis_enabled() {
-            d = d
-            .child(t("Topics & Hints cadence"))
-            .child(self.menu(
-                A::Cadence,
-                &self.prefs.cadence,
-                vec![
-                    ("fast", t("Fast").into()),
-                    ("balanced", t("Balanced").into()),
-                    ("economy", t("Economy").into()),
-                ],
-                cx,
-            ))
-            .child(self.small(if self.mode()==Mode::Device {
-                tr("While listening, group updates every 8, 16 or 32 seconds. Questions and your own speech take priority.","W trybie słuchania łącz aktualizacje co 8, 16 lub 32 sekundy. Pytania i własna mowa mają priorytet.")
-            } else { t("Fast analyzes completed turns immediately.") }))
-            .child(t("Compact OpenAI context at"))
-            .child(self.menu(A::CompactAt, &self.prefs.compact_at.to_string(),
-                ["32000","64000","96000","128000","192000","272000"].into_iter()
-                    .map(|n|(n,format!("{}k {}",&n[..n.len()-3],t("tokens")))).collect(),cx))
-            .child(self.small(t("After this many input tokens, the next update starts from the meeting board and recent speech.")));
-        }
         if !crate::cohere::local(&speech) {
             let info = &self.prices["audio"][&speech];
             let mut labels = vec![];
@@ -453,85 +428,6 @@ impl Desktop {
         if speech.starts_with("gpt-") && speech.contains("-live") {
             d=d.child(t("Latency")).child(self.menu(A::Delay,&self.get("delay",cx),[("minimal","Minimal"),("low","Low"),("medium","Medium"),("high","High · more context"),("xhigh","Highest")].map(|(k,v)|(k,t(v).into())).to_vec(),cx))
           .child(self.small(t("Minimal displays captions sooner. Higher latency gives the model more context.")));
-        }
-        d = d.child(self.field("context", t("Meeting context")));
-        if self.recording {
-            let reason = t(
-                "Speaker settings are locked while recording or paused. Stop recording to change them.",
-            );
-            d = d.child(
-                div()
-                    .id("speaker-settings-locked")
-                    .test_support()
-                    .aria_label(reason)
-                    .text_xs()
-                    .line_height(px(18.))
-                    .rounded_md()
-                    .bg(c.secondary)
-                    .p_2()
-                    .child(reason),
-            );
-        }
-        let installed = self.accounts["voices"] == true;
-        d = d
-            .when(!self.private_meeting(),|d|d.child(self.toggle(Flag::VoiceCommands,t("Voice commands when muted in Teams"),p.voice_commands,cx)))
-            .child(self.toggle(Flag::Teams, t("Speaker names from the Teams transcript"), p.teams, cx))
-            .child(self.small(t("Open the transcript in Teams to match names to speech.")))
-            .child(self.check(
-                A::Toggle(Flag::Voices),
-                t(if self.accounts["nemotron"]==true {"Local speakers · Nemotron 3 + WhisperX"} else if installed {"Local speaker detection · pyannote"} else {"Local speaker detection"}).into(),
-                p.voices && installed,
-                !self.recording && installed,
-                cx,
-            ))
-            .child(self.small(if self.accounts["nemotron"]==true && matches!(self.mode(),Mode::Device|Mode::Private) {
-                tr("Keep live speaker labels at Stop. Refine them later in Quality.","Po zatrzymaniu zachowaj oznaczenia mówców na żywo. Możesz je dopracować w zakładce Jakość.")
-            } else {t(if self.accounts["nemotron"]==true {
-                "Labels computer audio live and separates speakers within each turn after Stop. Teams names and manual edits take priority."
-            } else if installed {
-                "Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."
-            } else {
-                "Run speakers.ps1 to install local speaker detection, then restart Minuta."
-            })}))
-            .child(self.check(A::Pair, t("One-on-one").into(), self.ui.pair, self.idle(), cx));
-        if self.ui.pair {
-            d = d.child(self.field("pair", t("Remote speaker")));
-        }
-        if self.private_meeting() {
-            return d;
-        }
-        if self.astra_notes(cx) {
-            let mode = self.draft_mode();
-            d=d.child(tr("Astra meeting notes","Notatki ze spotkania z Astrą"))
-                .child(self.menu(A::AstraNotes,mode,vec![
-                    ("after",tr("After Stop","Po zatrzymaniu").into()),
-                    ("session",tr("Astra Live · one session","Astra Live · jedna sesja").into()),
-                    ("agent",tr("Astra Agent · Experimental","Astra Agent · eksperymentalny").into()),
-                    ("live",tr("Live drafts · text","Szkice na żywo · tekst").into()),
-                    ("audio",tr("Live drafts + audio via Codex","Szkice na żywo + audio przez Codex").into())
-                ],cx))
-                .child(self.small(match mode {
-                    "session"=>tr("Codex sends speech clips to OpenAI using its ChatGPT login. One Astra thread corrects captions and updates hints, topics and the meeting note as you speak. Stop saves the last update.","Codex wysyła fragmenty mowy do OpenAI przez swoje konto ChatGPT. W jednej sesji Astra poprawia napisy i aktualizuje podpowiedzi, tematy i notatkę. Stop zapisuje ostatnią aktualizację."),
-                    "agent"=>tr("One Codex thread follows the meeting, can read a folder you choose and updates hints, topics and the note. After Stop you can continue it in Codex Desktop.","Jeden wątek Codex śledzi spotkanie, może czytać wybrany folder i aktualizuje podpowiedzi, tematy i notatkę. Po zatrzymaniu możesz kontynuować go w Codex Desktop."),
-                    "after"=>tr("Astra writes the note after Stop. Speaker labels can finish in parallel.","Astra przygotuje notatkę po zatrzymaniu. Mówcy mogą być rozpoznawani równolegle."),
-                    "audio"=>tr("Every 20 seconds, Codex sends settled recordings to OpenAI using its ChatGPT login. Astra drafts from text every 4 minutes using the notes account.","Co 20 sekund Codex wysyła zakończone wypowiedzi do OpenAI przez swoje konto ChatGPT. Co 4 minuty Astra tworzy szkic z tekstu przez konto notatek."),
-                    _=>tr("Astra updates the draft from text every 4 minutes. Extra requests use your notes plan or API key. Speaker labels can finish after the note.","Co 4 minuty Astra aktualizuje szkic z tekstu. Dodatkowe zapytania korzystają z planu lub klucza API dla notatek. Oznaczenia mówców mogą być gotowe później.")
-                }));
-            if mode == "agent" {
-                d = d.child(self.agent_settings(cx));
-            }
-            if mode == "session" {
-                d = d
-                    .child(self.toggle(
-                        Flag::AstraDelta,
-                        t("Update only what changed (experimental)"),
-                        self.delta_live(),
-                        cx,
-                    ))
-                    .child(self.small(t(
-                        "Astra edits individual captions, topics, hints and note sections. When off, each update rewrites the whole note.",
-                    )));
-            }
         }
         if self.mode() == Mode::Custom {
             use crate::quality::AstraBackend;
@@ -594,111 +490,254 @@ impl Desktop {
             )).child(self.small(t("Selected audio goes to gpt-transcribe during and after recording. Automatic analysis also proofreads the transcript. Additional usage applies.")));
             }
         }
+        if !self.private_meeting() {
+            d = d.child(self.assistant_settings(cx));
+        }
         d = d
-            .child(heading(t("Meeting analysis"), c.muted_foreground).mt_3())
+            .child(self.field("context", t("Meeting context")))
+            .child(heading(t("Speakers"), c.muted_foreground).mt_3());
+        if self.recording {
+            let reason = t(
+                "Speaker settings are locked while recording or paused. Stop recording to change them.",
+            );
+            d = d.child(
+                div()
+                    .id("speaker-settings-locked")
+                    .test_support()
+                    .aria_label(reason)
+                    .text_xs()
+                    .line_height(px(18.))
+                    .rounded_md()
+                    .bg(c.secondary)
+                    .p_2()
+                    .child(reason),
+            );
+        }
+        let installed = self.accounts["voices"] == true;
+        d = d
+            .when(!self.private_meeting(),|d|d.child(self.toggle(Flag::VoiceCommands,t("Voice commands when muted in Teams"),p.voice_commands,cx)))
+            .child(self.toggle(Flag::Teams, t("Speaker names from the Teams transcript"), p.teams, cx))
+            .child(self.small(t("Open the transcript in Teams to match names to speech.")))
+            .child(self.check(
+                A::Toggle(Flag::Voices),
+                t(if self.accounts["nemotron"]==true {"Local speakers · Nemotron 3 + WhisperX"} else if installed {"Local speaker detection · pyannote"} else {"Local speaker detection"}).into(),
+                p.voices && installed,
+                !self.recording && installed,
+                cx,
+            ))
+            .child(self.small(if self.accounts["nemotron"]==true && matches!(self.mode(),Mode::Device|Mode::Private) {
+                tr("Keep live speaker labels at Stop. Refine them later in Quality.","Po zatrzymaniu zachowaj oznaczenia mówców na żywo. Możesz je dopracować w zakładce Jakość.")
+            } else {t(if self.accounts["nemotron"]==true {
+                "Labels computer audio live and separates speakers within each turn after Stop. Teams names and manual edits take priority."
+            } else if installed {
+                "Numbers voices in computer audio after a few seconds. Teams names and manual edits take priority."
+            } else {
+                "Run speakers.ps1 to install local speaker detection, then restart Minuta."
+            })}))
+            .child(self.check(A::Pair, t("One-on-one").into(), self.ui.pair, self.idle(), cx));
+        if self.ui.pair {
+            d = d.child(self.field("pair", t("Remote speaker")));
+        }
+        if !self.private_meeting()
+            && let Some(reason) = self.needs(cx)
+        {
+            d = d.child(self.small(reason));
+        }
+        d
+    }
+
+    pub(super) fn segments(
+        &self,
+        action: fn(String) -> A,
+        current: &str,
+        choices: [(&str, &'static str); 3],
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        row()
+            .gap_1()
+            .flex_wrap()
+            .children(choices.into_iter().map(|(key, label)| {
+                self.control(action(key.into()), label, current == key, enabled, cx)
+                    .label(label)
+            }))
+    }
+
+    pub(super) fn uses_model(&self, id: &str, cx: &App) -> bool {
+        if id == "speech" || !self.astra_notes(cx) {
+            return true;
+        }
+        if id == "memory_model" && self.prefs.voice_commands {
+            return true;
+        }
+        match self.draft_mode() {
+            "agent" => {
+                id == "ask_model"
+                    && (!self.prefs.agent_persist
+                        || self.id.is_some() && !self.recording && !self.agent_questions())
+            }
+            "session" => id == "ask_model",
+            _ => true,
+        }
+    }
+
+    fn assistant_settings(&self, cx: &Context<Self>) -> Div {
+        let mut d = column()
+            .gap_2()
+            .flex_shrink_0()
+            .child(heading(t("Assistant"), cx.theme().colors.muted_foreground).mt_3())
             .child(self.toggle(
                 Flag::Analysis,
                 t("Hints, questions and summaries"),
                 self.analysis_enabled(),
                 cx,
             ));
-        if self.analysis_enabled() {
-            for (id, title) in [
-                ("memory_model", "Live analysis · Topics and Hints"),
-                ("ask_model", "Questions during and after meetings"),
-                ("final_model", "Final note"),
-            ] {
-                if id == "memory_model" && self.agent_mode(cx) {
-                    d = d.child(self.small(tr(
-                        "Topics and hints · Astra Agent via Codex",
-                        "Tematy i podpowiedzi · Astra Agent przez Codex",
-                    )));
-                    continue;
-                }
-                if id == "memory_model" && self.astra_notes(cx) && self.draft_mode() == "session" {
-                    d = d.child(self.small(tr(
-                        "Topics and hints · Astra Live via Codex",
-                        "Tematy i podpowiedzi · Astra Live przez Codex",
-                    )));
-                    continue;
-                }
-                let value = self.get(id, cx);
-                let label = if value.is_empty() {
-                    t("Choose a model").to_owned()
-                } else {
-                    format!(
-                        "{} · {value}",
-                        if self.uses_plan() && brand(&value) == "OpenAI" {
-                            t("ChatGPT plan")
-                        } else {
-                            brand(&value)
-                        }
-                    )
-                };
-                let mut header = row().mt_2().justify_between().child(
-                    div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t(title)),
-                );
-                let mut controls = row().gap_2().child(
-                    div().flex_1().min_w_0().child(
-                        self.control(A::Picker(id), label.clone(), false, true, cx)
-                            .w_full()
-                            .dropdown_caret(true)
-                            .child(div().min_w_0().truncate().child(label)),
-                    ),
-                );
-                let levels = crate::notes::effort::levels(&value);
-                if !levels.is_empty() {
-                    let mode = id.trim_end_matches("_model");
-                    let name = |level: &str| match level {
-                        "none" => t("None"),
-                        "minimal" => t("Minimal"),
-                        "low" => t("Low"),
-                        "medium" => t("Medium"),
-                        "high" => t("High"),
-                        "xhigh" => t("Very high"),
-                        "max" => t("Maximum"),
-                        _ => t("Default"),
-                    };
-                    let auto = crate::notes::effort::automatic(&value, mode);
-                    let mut options = vec![(
-                        "auto",
-                        auto.map_or_else(
-                            || t("Default").into(),
-                            |v| format!("{} · {}", t("Auto"), name(v)),
-                        ),
-                    )];
-                    if auto.is_some() {
-                        options.push(("default", t("Default").into()));
-                    }
-                    options.extend(levels.iter().map(|&v| (v, name(v).to_owned())));
-                    let selected = self.prefs.effort(id, &value);
-                    let current = if options.iter().any(|(k, _)| *k == selected) {
-                        selected
-                    } else {
-                        "auto"
-                    };
-                    header = header.child(self.small(t("Effort")));
-                    controls = controls.child(div().w(px(144.)).child(self.menu(
-                        |level| A::Effort(id, level),
-                        current,
-                        options,
-                        cx,
-                    )));
-                }
-                d = d.child(header).child(controls);
-                if id == "memory_model" {
-                    d=d.child(self.small(t("One request updates Topics, Hints and live notes. Edit their prompts in Prompts.")));
-                }
+        if !self.analysis_enabled() {
+            return d;
+        }
+        if self.astra_notes(cx) {
+            let mode = self.draft_mode();
+            d = d.child(self.segments(
+                A::AstraNotes,
+                mode,
+                [
+                    ("after", t("After Stop")),
+                    ("session", "Astra Live"),
+                    ("agent", "Astra Agent"),
+                ],
+                self.idle() && !self.prefs.account.is_empty(),
+                cx,
+            ));
+            let description = t(match mode {
+                "session" => "One temporary audio session for captions, topics, hints and notes.",
+                "agent" => "Codex follows the meeting with folder context, web search and Q&A.",
+                "live" => "Saved mode · Live drafts from text",
+                "audio" => "Saved mode · Live drafts with Codex audio",
+                _ => "Terra tracks topics and hints live. Astra writes the note after Stop.",
+            });
+            d = d.child(
+                self.small(description)
+                    .id("assistant-mode-description")
+                    .test_support()
+                    .aria_label(description),
+            );
+            if mode == "agent" {
+                d = d.child(self.agent_settings(cx));
+            } else if mode == "session" {
+                d = d.child(self.toggle(
+                    Flag::AstraDelta,
+                    t("Delta updates + resegment"),
+                    self.delta_live(),
+                    cx,
+                ));
             }
         }
-        if let Some(reason) = self.needs(cx) {
-            d = d.child(self.small(reason));
+        d = d.child(t("Topics & Hints cadence")).child(self.segments(
+            A::Cadence,
+            &self.prefs.cadence,
+            [
+                ("fast", t("Fast")),
+                ("balanced", t("Balanced")),
+                ("economy", t("Economy")),
+            ],
+            true,
+            cx,
+        ));
+        let live = self.astra_notes(cx) && matches!(self.draft_mode(), "session" | "agent");
+        if !live {
+            d = d.child(t("Compact OpenAI context at"))
+            .child(self.menu(A::CompactAt, &self.prefs.compact_at.to_string(),
+                ["32000","64000","96000","128000","192000","272000"].into_iter()
+                    .map(|n|(n,format!("{}k {}",&n[..n.len()-3],t("tokens")))).collect(),cx))
+            .child(self.small(t("After this many input tokens, the next update starts from the meeting board and recent speech.")));
+        }
+        for (id, title) in [
+            ("memory_model", "Live analysis · Topics and Hints"),
+            ("ask_model", "Questions during and after meetings"),
+            ("final_model", "Final note"),
+        ] {
+            if !self.uses_model(id, cx) {
+                continue;
+            }
+            let title = match id {
+                "ask_model" if self.agent_mode(cx) => "Questions after Stop · fallback model",
+                "memory_model" if live => "Voice commands",
+                _ => title,
+            };
+            let value = self.get(id, cx);
+            let label = if value.is_empty() {
+                t("Choose a model").to_owned()
+            } else {
+                format!(
+                    "{} · {value}",
+                    if self.uses_plan() && brand(&value) == "OpenAI" {
+                        t("ChatGPT plan")
+                    } else {
+                        brand(&value)
+                    }
+                )
+            };
+            let mut header = row().mt_2().justify_between().child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t(title)),
+            );
+            let mut controls = row().gap_2().child(
+                div().flex_1().min_w_0().child(
+                    self.control(A::Picker(id), label.clone(), false, true, cx)
+                        .w_full()
+                        .dropdown_caret(true)
+                        .child(div().min_w_0().truncate().child(label)),
+                ),
+            );
+            let levels = crate::notes::effort::levels(&value);
+            if !levels.is_empty() {
+                let mode = id.trim_end_matches("_model");
+                let name = |level: &str| match level {
+                    "none" => t("None"),
+                    "minimal" => t("Minimal"),
+                    "low" => t("Low"),
+                    "medium" => t("Medium"),
+                    "high" => t("High"),
+                    "xhigh" => t("Very high"),
+                    "max" => t("Maximum"),
+                    _ => t("Default"),
+                };
+                let auto = crate::notes::effort::automatic(&value, mode);
+                let mut options = vec![(
+                    "auto",
+                    auto.map_or_else(
+                        || t("Default").into(),
+                        |v| format!("{} · {}", t("Auto"), name(v)),
+                    ),
+                )];
+                if auto.is_some() {
+                    options.push(("default", t("Default").into()));
+                }
+                options.extend(levels.iter().map(|&v| (v, name(v).to_owned())));
+                let selected = self.prefs.effort(id, &value);
+                let current = if options.iter().any(|(k, _)| *k == selected) {
+                    selected
+                } else {
+                    "auto"
+                };
+                header = header.child(self.small(t("Effort")));
+                controls = controls.child(div().w(px(144.)).child(self.menu(
+                    |level| A::Effort(id, level),
+                    current,
+                    options,
+                    cx,
+                )));
+            }
+            d = d.child(header).child(controls);
+            if id == "memory_model" && !live {
+                d=d.child(self.small(t("One request updates Topics, Hints and live notes. Edit their prompts in Prompts.")));
+            }
         }
         d
     }
+
     pub(super) fn terms(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().gap_2().flex_shrink_0();

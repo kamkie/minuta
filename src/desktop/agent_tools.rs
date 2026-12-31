@@ -570,7 +570,8 @@ impl Engine {
         out.note = accepted(&results) > 0;
         self.notes.observe(self.note.items());
         let mut reply = Self::receipt(results, self.notes.rev);
-        reply["section_ids"] = json!(self.note.section_ids());
+        reply["section_ids"] = json!(self.note.section_ids(note::Layer::Note));
+        reply["detail_section_ids"] = json!(self.note.section_ids(note::Layer::Details));
         reply
     }
 

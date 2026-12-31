@@ -1453,11 +1453,17 @@ pub fn note_layers(overview: &str) -> (&str, &str) {
 pub fn export_overview(dir: &Path, text: &str) -> Result<std::path::PathBuf> {
     use std::io::Write;
     let (overview, _) = note_parts(text);
-    if overview.is_empty() {
+    let overview = overview.replace(NOTE_MARKER, "");
+    if overview
+        .trim()
+        .trim_start_matches("## TL;DR")
+        .trim()
+        .is_empty()
+    {
         return Err(crate::i18n::tr("No summary.", "Brak podsumowania.").into());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(message)?;
-    writeln!(tmp, "{}", overview.replace(NOTE_MARKER, "")).map_err(message)?;
+    writeln!(tmp, "{overview}").map_err(message)?;
     let path = dir.join(format!(
         "Note-{}.md",
         chrono::Local::now().format("%Y%m%d-%H%M%S-%f")

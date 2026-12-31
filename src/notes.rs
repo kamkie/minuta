@@ -154,7 +154,7 @@ impl Extra {
     }
 }
 
-fn validate_jpeg(data: &str) -> Result<(), String> {
+pub(crate) fn validate_jpeg(data: &str) -> Result<(), String> {
     let size_error = crate::i18n::tr(
         "Image exceeds the 4 MiB limit.",
         "Obraz przekracza limit 4 MiB.",
@@ -486,7 +486,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         }
         "final" | "digest" => {
             let stage = if mode == "final" {
-                "Przygotuj notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów). Ułóż notatkę w trzech warstwach. Zacznij dokładnie od nagłówka ## TL;DR. W jednym akapicie na 30 sekund (około 55–75 słów) podaj najważniejszy wynik i jego znaczenie. W osobnym wierszu wstaw dokładnie <!-- minuta:note -->. Pod nim napisz zwięzłą, samodzielnie użyteczną notatkę dla osoby wracającej do sprawy jutro. Wybierz 3–5 najważniejszych konkretów pod krótkimi nagłówkami tematycznymi. Połącz ustalenie z powodem lub skutkiem, pokaż co się zmieniło, co zadziałało, co pozostaje otwarte i jaki jest następny krok. Dodaj liczby, przykłady, uzgodnionych właścicieli i terminy tam, gdzie padły. Odróżnij propozycje od ustaleń. Dla typowego spotkania celuj w 120–200 słów, dla krótkiego odpowiednio mniej. Każdy punkt ma wnosić coś ponad TL;DR. Następnie w osobnym wierszu wstaw dokładnie <!-- minuta:details --> i rozwiń tematy z istotnym uzasadnieniem, rozbieżnościami i czasami. Każdy punkt opisz w jednym miejscu. Szczegóły mają wnosić nowe informacje i zależeć od długości rozmowy. Rozróżnij wykonanie testu od jego wyniku. Ja to znacznik lokalnego mówcy. Użyj context.self_name lub formy bezosobowej. Minuta dodaje obliczone koszty, diagnostykę i transkrypcję po wygenerowaniu notatki."
+                "Przygotuj notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów). Ułóż notatkę w trzech warstwach. Zacznij dokładnie od nagłówka ## TL;DR. W jednym akapicie na 30 sekund (około 55–75 słów) podaj najważniejszy wynik i jego znaczenie. W osobnym wierszu wstaw dokładnie <!-- minuta:note -->. Pod nim napisz zwięzłą, samodzielnie użyteczną notatkę dla osoby wracającej do sprawy jutro. Wybierz 3–5 najważniejszych konkretów pod krótkimi nagłówkami tematycznymi ###. Połącz ustalenie z powodem lub skutkiem, pokaż co się zmieniło, co zadziałało, co pozostaje otwarte i jaki jest następny krok. Dodaj liczby, przykłady, uzgodnionych właścicieli i terminy tam, gdzie padły. Odróżnij propozycje od ustaleń. Dla typowego spotkania celuj w 120–200 słów, dla krótkiego odpowiednio mniej. Każdy punkt ma wnosić coś ponad TL;DR. Następnie w osobnym wierszu wstaw dokładnie <!-- minuta:details --> i rozwiń tematy pod nagłówkami ### z istotnym uzasadnieniem, rozbieżnościami, mówcami i czasami. Każdy punkt opisz w jednym miejscu. Szczegóły mają wnosić nowe informacje i zależeć od długości rozmowy. Rozróżnij wykonanie testu od jego wyniku. Ja to znacznik lokalnego mówcy. Użyj context.self_name lub formy bezosobowej. Minuta dodaje obliczone koszty, diagnostykę i transkrypcję po wygenerowaniu notatki."
             } else {
                 "Opracowujesz fragment długiego spotkania. Zaktualizuj roboczy skrót previous, zachowując kluczowe szczegóły wszystkich części, mówców, czasy, liczby i korekty potrzebne do wykonania instrukcji końcowej. Zwróć sam skrót do dalszej syntezy."
             };
@@ -1550,6 +1550,26 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn all_meeting_note_prompts_require_three_layers() {
+        let body = request_body(
+            "gpt-6.3-astra",
+            "final",
+            "",
+            "",
+            "words",
+            "",
+            &Extra::default(),
+        )
+        .unwrap();
+        let instructions = body["instructions"].as_str().unwrap();
+        for guide in std::iter::once(instructions).chain(crate::quality::LIVE_NOTE_GUIDES) {
+            let (_, rest) = guide.split_once("## TL;DR").unwrap();
+            let (_, rest) = rest.split_once(crate::store::NOTE_MARKER).unwrap();
+            assert!(rest.contains(crate::store::DETAIL_MARKER), "{guide}");
+        }
+    }
 
     #[test]
     fn meeting_session_direction_is_live_context_not_final_material() {

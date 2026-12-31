@@ -16,6 +16,7 @@ pub(super) enum Flag {
     UseQa,
     AutoRepair,
     AstraDelta,
+    AgentPersist,
     Listen,
     Final,
 }
@@ -52,6 +53,7 @@ pub(super) enum UiAction {
     AgentSearch(String),
     AgentAudio(String),
     SkipTurn,
+    StopAnswer,
     OpenThread,
     CopyThread,
     Add(usize),
@@ -2015,6 +2017,7 @@ impl Desktop {
             | A::AgentFolderClear
             | A::AgentSearch(_)
             | A::AgentAudio(_)
+            | A::StopAnswer
             | A::SkipTurn
             | A::OpenThread
             | A::CopyThread => self.agent_command(action, idle, w, cx)?,
@@ -2728,6 +2731,7 @@ impl Desktop {
             Flag::Metrics => &mut self.prefs.metrics,
             Flag::UseQa => &mut self.prefs.use_qa,
             Flag::AutoRepair if idle => &mut self.prefs.auto_repair,
+            Flag::AgentPersist if idle && !self.private_meeting() => &mut self.prefs.agent_persist,
             Flag::AstraDelta if idle => &mut self.prefs.astra_live_delta,
             Flag::Listen => &mut self.prefs.listen,
             Flag::Final => &mut self.prefs.final_notes,
