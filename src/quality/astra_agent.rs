@@ -670,25 +670,27 @@ fn versions(turns: &[&Value]) -> Versions {
         .collect()
 }
 
-// Only wording corrections keep the same physical turns and speakers. A
-// resegmentation or attribution still needs the board's original ordering.
-fn correct_before_board(update: &Value) -> bool {
+// A joined row uses its visible text as evidence. Keep the whole batch in
+// its original order if any such edit could invalidate a sibling quote.
+fn correct_before_board(update: &Value, delta: &Value) -> bool {
     let (Some(edits), Some(board)) = (
         update["transcript_ops"].as_array(),
         update["board_ops"].as_array(),
     ) else {
         return false;
     };
-    edits.iter().all(|edit| edit["op"] == "correct")
-        && board.iter().any(|op| {
-            op["op"] == "update_question"
-                && op["state"] != "open"
-                && op["answer_quote"].is_string()
-                && op["answer_turn_id"].is_u64()
-                && edits
-                    .iter()
-                    .any(|edit| edit["turn_id"] == op["answer_turn_id"])
-        })
+    let joined = delta["joined"].as_array();
+    edits.iter().all(|edit| {
+        edit["op"] == "correct" && !joined.is_some_and(|ids| ids.contains(&edit["turn_id"]))
+    }) && board.iter().any(|op| {
+        op["op"] == "update_question"
+            && op["state"] != "open"
+            && op["answer_quote"].is_string()
+            && op["answer_turn_id"].is_u64()
+            && edits
+                .iter()
+                .any(|edit| edit["turn_id"] == op["answer_turn_id"])
+    })
 }
 
 const LATE: &str = "These captions have no update yet. Cover them now without further research.\n";
@@ -1794,7 +1796,7 @@ impl Agent {
         state: &mut State,
         turn: &str,
         update: &Value,
-        base: &Value,
+        delta: &Value,
         command: bool,
     ) -> Result<Versions, notes::Failure> {
         self.watch.doing(Some(Activity::Applying));
@@ -1809,6 +1811,7 @@ impl Agent {
         let thread = connection.thread.clone();
         let mut results = Map::new();
         let mut own = Versions::new();
+        let base = &delta["state"];
         // Hints may name board topics. Notes may cite accepted corrections.
         let mut fields = [
             ("command_ops", "private_command", "board_rev"),
@@ -1817,7 +1820,7 @@ impl Agent {
             ("transcript_ops", "transcript_patch", "transcript_rev"),
             ("note_ops", "note_patch", "note_rev"),
         ];
-        let early = !command && !separate && correct_before_board(update);
+        let early = !command && !separate && correct_before_board(update, delta);
         if early {
             fields[1..=3].rotate_right(1);
         }
@@ -2214,8 +2217,7 @@ impl Agent {
                 return Err(silent());
             }
             self.watch.lock().command_sources = versions(&all);
-            self.apply(&mut state, &turn, &update, &delta["state"], true)
-                .await?;
+            self.apply(&mut state, &turn, &update, &delta, true).await?;
             Ok(Commanded {
                 heard,
                 answer: update["answer"].as_str().map(str::to_owned),
@@ -2441,13 +2443,7 @@ impl Agent {
             Ok((ended, charge)) => {
                 state.seeded = true;
                 let accepted = self
-                    .accept(
-                        &mut state,
-                        ended,
-                        &delta["state"],
-                        "memory",
-                        charge.as_ref(),
-                    )
+                    .accept(&mut state, ended, delta, "memory", charge.as_ref())
                     .await;
                 (accepted, charge)
             }
@@ -2590,7 +2586,7 @@ impl Agent {
         &self,
         state: &mut State,
         ended: Ended,
-        base: &Value,
+        delta: &Value,
         mode: &'static str,
         charge: Option<&Charge>,
     ) -> Result<bool, notes::Failure> {
@@ -2622,7 +2618,7 @@ impl Agent {
         };
         let collect = parsed.as_ref().is_some_and(|v| v["collect"] == true);
         let applied = match parsed {
-            Some(update) => self.apply(state, &turn, &update, base, false).await,
+            Some(update) => self.apply(state, &turn, &update, delta, false).await,
             None => {
                 #[cfg(test)]
                 self.shared.record(
@@ -2832,7 +2828,7 @@ impl Agent {
             .await?;
         state.check_compaction();
         if !self
-            .accept(state, ended, &delta["state"], "final", charge.as_ref())
+            .accept(state, ended, delta, "final", charge.as_ref())
             .await?
         {
             self.bill("final", charge.as_ref());

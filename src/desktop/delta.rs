@@ -211,7 +211,15 @@ impl Desktop {
         self.session.drafts.delta = Some(delta);
         Some(if agent {
             // Stays local. The session knows which captions its thread lacks.
-            json!({"state":state,"document":assistant::agent_turns(&self.transcript, &self.turns)})
+            // A wording edit on a joined caption also changes its evidence.
+            // This local metadata controls application order, not the prompt.
+            let joined = self
+                .turns
+                .iter()
+                .filter(|row| row.resegment.is_some())
+                .map(|row| row.turn_id)
+                .collect::<Vec<_>>();
+            json!({"state":state,"document":assistant::agent_turns(&self.transcript, &self.turns),"joined":joined})
         } else {
             json!({"state":state,"edited_turns":edited})
         })

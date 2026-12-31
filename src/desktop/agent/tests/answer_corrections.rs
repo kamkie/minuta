@@ -1,6 +1,106 @@
 use super::*;
 use crate::store::AnswerState;
 
+fn delivery_fields(source: u64, quote: &str) -> Value {
+    let mut fields = card("Confirm the pickup time", json!([source]));
+    fields["hint_ops"][0]["topic_id"] = json!("new-1");
+    fields["board_ops"] = json!([
+        {"op":"create_topic","title":"Dinner","ref":"new-1","summary":null},
+        {"op":"open_question","topic_id":"new-1","text":"Who brings the rice?","intent":"delivery","turn_ids":[2],"ref":"new-2","known":null,"gaps":null},
+        {"op":"update_question","question_id":"new-2","state":"answered","answer":"Beth","answer_turn_id":source,"answer_quote":quote,"known":null,"gaps":null,"speaker_independent":null},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Collect rice on Friday.","turn_id":3,"quote":"rice on Friday","replaces_entry_id":null,"owner":null,"deadline":null}
+    ]);
+    fields["transcript_ops"] = json!([
+        {"op":"correct","turn_id":source,"heard":"Ben","likely":"Beth","reason":"Audio","confidence":1.0,"vocabulary":null}
+    ]);
+    fields
+}
+
+#[gpui_kit::test]
+fn joined_answer_keeps_the_quote_sent_to_the_agent(cx: &mut gpui_kit::TestAppContext) {
+    check_joined_quotes(cx, 4);
+}
+
+#[gpui_kit::test]
+fn joined_fact_and_resolution_survive_a_separate_answer_correction(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    check_joined_quotes(cx, 3);
+}
+
+fn check_joined_quotes(cx: &mut gpui_kit::TestAppContext, source: u64) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("join").await;
+        let mut first = card("Who should confirm the delivery?", json!([2]));
+        first["board_ops"] = json!([]);
+        first["transcript_ops"] = json!([{"op":"resegment","turn_ids":[4,5],
+                "rows":[{"turn_id":4,"text":"Ben brings the rice"}]}]);
+        server.answer("join", &update(first), 100).await;
+        let next = server.begin("answer").await;
+        let prior = &state(&next)["last_results"];
+        assert_eq!(prior["transcript_ops"][0]["status"], "ok", "{prior}");
+        assert!(prior["hint_ops"][0]["hint_id"].is_string(), "{prior}");
+        let mut fields = delivery_fields(source, "Ben brings the rice");
+        if source == 3 {
+            let mut other = fields["transcript_ops"][0].clone();
+            other["turn_id"] = json!(4);
+            fields["transcript_ops"].as_array_mut().unwrap().push(other);
+        }
+        fields["board_ops"][3]["turn_id"] = json!(4);
+        fields["board_ops"][3]["quote"] = json!("Ben brings the rice");
+        fields["hint_ops"] = json!([{"op":"resolve","hint_id":prior["hint_ops"][0]["hint_id"],
+                "turn_id":4,"quote":"Ben brings the rice","resolution":"answered"}]);
+        server.answer("answer", &update(fields), 200).await;
+        let p = server.begin("verify").await;
+        let results = &state(&p)["last_results"];
+        for field in ["board_ops", "hint_ops", "transcript_ops"] {
+            let ops = results[field].as_array().unwrap();
+            assert!(
+                !ops.is_empty() && ops.iter().all(|op| op["status"] == "ok"),
+                "{source} {results}"
+            );
+        }
+        server.answer("verify", &update(json!({})), 300).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:14] Ada · Ben brings", 40_000, cx);
+        say(v, "[00:16] Ada · the rice", 40_000, cx);
+        let mut rows = (*v.turns).clone();
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.audio_file = "audio.flac".into();
+            let start = i as u64 * 2000;
+            row.span = Some(store::TurnSpan {
+                start,
+                end: start + 1500,
+                source: 1,
+            });
+        }
+        store::save_turns(&dir, &rows).unwrap();
+        v.update_captions(v.transcript.clone(), rows, cx);
+    });
+    update_hint(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        assert!(v.turns[4].hidden());
+        say(v, "[00:18] Ada · Also bring trays", 50_000, cx);
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        assert_eq!(v.turns[3].visible(), "Beth brings the rice");
+        say(v, "[00:20] Ada · And glasses", 60_000, cx);
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
 #[gpui_kit::test]
 fn answers_use_saved_corrections_without_losing_sibling_operations(
     cx: &mut gpui_kit::TestAppContext,
@@ -22,21 +122,17 @@ fn answers_use_saved_corrections_without_losing_sibling_operations(
         let script = f.rt.spawn(async move {
             server.temporary_or_resume(false).await;
             server.speech("dinner", &[1,2,3]).await;
-            let mut fields = card("Confirm the pickup time", json!([3]));
-            fields["hint_ops"][0]["topic_id"]=json!("new-1");
-            fields["board_ops"]=json!([
-                {"op":"create_topic","title":"Dinner","ref":"new-1","summary":null},
-                {"op":"open_question","topic_id":"new-1","text":"Who brings the rice?","intent":"delivery","turn_ids":[2],"ref":"new-2","known":null,"gaps":null},
-                {"op":"update_question","question_id":"new-2","state":"answered","answer":"Beth","answer_turn_id":3,"answer_quote":quote,"known":null,"gaps":null,"speaker_independent":null},
-                {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Collect rice on Friday.","turn_id":3,"quote":"rice on Friday","replaces_entry_id":null,"owner":null,"deadline":null},
-                {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask Beth.","turn_id":3,"quote":"Beth brings","replaces_entry_id":null,"owner":null,"deadline":null}
-            ]);
+            let mut fields=delivery_fields(3,quote);
+            fields["board_ops"].as_array_mut().unwrap().push(json!({
+                "op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask Beth.",
+                "turn_id":3,"quote":"Beth brings","replaces_entry_id":null,"owner":null,"deadline":null
+            }));
             fields["note_ops"]=complete_note();
-            fields["transcript_ops"]=json!([
-                {"op":"correct","turn_id":3,"heard":"Ben","likely":"Beth","reason":"Audio",
-                 "confidence":if case=="invalid" {0.5} else {1.0},"vocabulary":null},
-                {"op":"correct","turn_id":1,"heard":"missing","likely":"absent","reason":"Audio","confidence":1.0,"vocabulary":null}
-            ]);
+            if case=="invalid" { fields["transcript_ops"][0]["confidence"]=json!(0.5); }
+            fields["transcript_ops"].as_array_mut().unwrap().push(json!({
+                "op":"correct","turn_id":1,"heard":"missing","likely":"absent","reason":"Audio",
+                "confidence":1.0,"vocabulary":null
+            }));
             if case=="mixed" {
                 fields["transcript_ops"][1]=json!({"op":"attribute","turn_id":99,"speaker":"Ada","parts":null,"reason":"Audio"});
             }
