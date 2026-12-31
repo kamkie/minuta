@@ -720,7 +720,8 @@ impl Agent {
                         ..Default::default()
                     }),
                 }),
-                editor: editor.map(|tools| Delta::editor(shared.clone(), tools)),
+                editor: editor
+                    .map(|tools| Delta::editor(shared.clone(), tools, config.previous.clone())),
                 config: Arc::new(config),
                 shared,
             },
@@ -946,8 +947,7 @@ impl Agent {
             && let Some(editor) = &self.editor
         {
             // The audio lane finishes its turn before this thread takes over.
-            let heard = editor.release().await;
-            state.excluded.extend(heard);
+            state.excluded.extend(editor.release().await);
         }
         if state.session.is_some() {
             if state.effective.web_search != options.web_search {
@@ -1414,8 +1414,7 @@ impl Agent {
                 "Nie wykryto mowy. Przytrzymaj i spróbuj ponownie.",
             ))
         };
-        let unread = words.trim().is_empty();
-        if unread && clip.is_none() {
+        if words.trim().is_empty() && clip.is_none() {
             return Err(silent());
         }
         // The clip belongs to this turn only. It is no caption, so it has no
@@ -1514,7 +1513,9 @@ impl Agent {
                 .map(str::trim)
                 .filter(|s| spoken_command && !s.is_empty())
                 .map(str::to_owned);
-            if unread && heard.is_none() {
+            // Without words in the clip the reply answers only the provisional
+            // text, which can be a misrecognized noise.
+            if spoken_command && heard.is_none() {
                 return Err(silent());
             }
             self.apply(&mut state, &turn, &update, &delta["state"], true)
