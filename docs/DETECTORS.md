@@ -48,4 +48,6 @@ foreach ($variant in 'off','tiny','tiny-sliding','ecapa','ecapa-sliding') {
 
 The replay requests Smart Turn on every final. Production requests it on finals after a pause. The replay sends every scheduled preview, while production coalesces previews under load. A slow CPU can therefore build an artificial queue here. The live WhisperX turn worker is absent. Silent gap packets keep the speaker clock running but do not reproduce the missing room audio.
 
+Read `summary.workload` beside CPU cost. Interpret overhead only when at least 90% of eligible windows **and** at least 90% of eligible finals were scored within 500 ms. Include dropped and expired work in the denominators. Otherwise report insufficient detector work, even if the remaining requests were fast.
+
 Match fixture digests, splits, worker backends, packet counts and both output hashes against off. Investigate any mismatch before interpreting latency. Report p50/p95 preview and final response time from scheduled input availability including queuing, dropped and stale counts, and each meeting's delay from last span end until the workers finish. `control_stop_ms` and `detector_stop_ms` separate caption and speaker drain from observer drain. These are fixed-span worker measurements. They omit the desktop scheduler, preview agreement, UI rendering and note generation.

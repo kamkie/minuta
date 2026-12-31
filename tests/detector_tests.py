@@ -120,6 +120,25 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(result["summary"]["status"], {"unavailable": 1})
         self.assertEqual(result["settings"]["failure"], "FileNotFoundError")
 
+    def test_pacing_requires_both_window_and_final_work(self):
+        rows = [dict(final=i < 10, status="ok") for i in range(100)]
+        for i in range(10, 20):
+            rows[i]["status"] = "dropped"
+        rows.append(dict(final=True, status="silence"))
+        self.assertTrue(d.workload(rows)["sufficient"])
+        rows[20]["status"] = "stale"
+        self.assertFalse(d.workload(rows)["sufficient"])
+        for i in range(10, 21):
+            rows[i]["status"] = "ok"
+        rows[0]["status"] = "stale"
+        self.assertTrue(d.workload(rows)["sufficient"])
+        rows[1]["status"] = "dropped"
+        stats = d.workload(rows)
+        self.assertEqual(stats["finals"], dict(eligible=10, on_time=8, fraction=.8))
+        self.assertEqual(stats["windows"]["fraction"], .98)
+        self.assertFalse(stats["sufficient"])
+        self.assertFalse(d.workload([])["sufficient"])
+
     def test_control_inputs_are_independent(self):
         spans = [span(end_ms=1125), span(start_ms=1125, end_ms=1150, id="t")]
         with patch.object(d.replay, "pcm24", side_effect=lambda s: s["id"].encode() * 48 *

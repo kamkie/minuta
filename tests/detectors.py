@@ -151,6 +151,18 @@ def quantiles(values):
                 p95=values[math.ceil(0.95 * len(values)) - 1], maximum=values[-1])
 
 
+def workload(rows):
+    """Count eligible work even when the observer dropped it before dispatch."""
+    eligible = [r for r in rows if r["status"] not in ("silence", "short", "excluded")]
+    result = {}
+    for name, sample in (("windows", eligible), ("finals", [r for r in eligible if r["final"]])):
+        on_time = sum(r["status"] == "ok" for r in sample)
+        result[name] = dict(eligible=len(sample), on_time=on_time,
+                            fraction=replay.ratio(on_time, len(sample)))
+    result["sufficient"] = all((result[k]["fraction"] or 0) >= 0.9 for k in ("windows", "finals"))
+    return result
+
+
 def summarize(rows, controls, settings, audio_ms):
     timed = [r for r in rows if "inference_ms" in r]
     warm = defaultdict(list)
@@ -165,6 +177,8 @@ def summarize(rows, controls, settings, audio_ms):
         work = settings["cpu_ms"] - settings["startup_cpu_ms"]
         result["cpu_ms_per_audio_min"] = work * 60000 / audio_ms
     if controls:
+        if settings["backend"] != "off":
+            result["workload"] = workload(rows)
         for phase in ("preview", "final"):
             result[phase + "_ms"] = quantiles(v for c in controls for v in c["latency_ms"][phase])
         result["stop_ms"] = quantiles(c["stop_ms"] for c in controls)
