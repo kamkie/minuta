@@ -307,6 +307,31 @@ class Probe(unittest.TestCase):
             for arm in ("first", "astra", "mai"):
                 self.assertEqual(comparison[group][arm]["eval/synthetic"]["all"]["full"]["rows"], n)
 
+    @unittest.skipUnless(REPLAY.is_file(), "paired scoring needs #114 bilingual.py")
+    def test_switch_window_requires_timing_in_every_arm(self):
+        shared = probe.runpy.run_path(str(REPLAY))
+        cut = span(0, end_ms=13000, speaker="A", language="en", switch_from="pl",
+                   text="Sure", words=[["Sure", 9000, 9200]])
+        reply = response(text="old", words=[dict(word="old", start=0, end=.2)])
+        self.review.submit(cut, PCM * 8, Mock(return_value=reply), KEYS)
+        controls = {"first": self.first, "astra": self.review.changes}
+        result = probe.compare(shared, [cut], controls, self.review)
+        for group in ("scores", "raw_scores", "accepted_scores"):
+            arms = {name: score["eval/synthetic"]["all"] for name, score in result[group].items()}
+            for arm in arms.values():
+                self.assertEqual(arm["full"]["errors"], 1)
+            self.assertEqual(arms["first"]["first_3s"]["scored"], 0)
+            if "common_support" in shared:
+                self.assertEqual(result["word_support"], "common")
+                for metric in ("first_3s", "first_3s_target"):
+                    for arm in arms.values():
+                        self.assertEqual(arm[metric]["scored"], 0)
+                        self.assertIsNone(arm[metric]["wer"])
+                    self.assertEqual(arms["mai"][metric]["excluded"], 1)
+            else:
+                self.assertEqual(result["word_support"], "independent")
+                self.assertEqual(arms["mai"]["first_3s"]["scored"], 1)
+
     def test_recover_pending_and_finished_attempts_after_interruption(self):
         journal = io.StringIO()
         journal.fileno = lambda: 10

@@ -355,13 +355,18 @@ def evaluate(review, batch, send, keys):
 
 
 def compare(shared, selected, controls, review):
+    common = shared.get("common_support")
+
     def paired(mai):
         spans = [s for s in selected if s["id"] in mai]
-        arms = controls | {"mai": mai}
-        return {name: shared["score"](spans, [rows[s["id"]] for s in spans])
-                for name, rows in arms.items()}
+        arms = {name: [rows[s["id"]] for s in spans]
+                for name, rows in (controls | {"mai": mai}).items()}
+        if common:
+            return common(spans, arms)
+        return {name: shared["score"](spans, rows) for name, rows in arms.items()}
 
-    return dict(scores=paired(review.first | review.changes),
+    return dict(word_support="common" if common else "independent",
+                scores=paired(review.first | review.changes),
                 raw_scores=paired(review.readings), accepted_scores=paired(review.changes))
 
 

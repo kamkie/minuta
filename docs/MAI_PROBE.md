@@ -73,8 +73,14 @@ charges by generation ID and provider activity before retrying a failed interval
   empty readings. `raw_scores` compares all arms on valid MAI readings, including
   omissions and correct silence. `raw_predictions` contains those readings.
   `accepted_scores` restricts every arm to spans with accepted nonempty readings.
-  Inspect `full` and `first_3s` word errors and coverage by direction. The complete
-  `predictions` array also works with the #114 scorer and keeps unselected rows.
+  The complete `predictions` array works with the #114 scorer and keeps unselected rows.
+- With `word_support: common`, the #114 helper compares `full`, `first_3s` and
+  `first_3s_target` on intersections scorable by every arm. Check `scored` and
+  `excluded` before interpreting word errors. For example, a four-second switch
+  with untimed AUTO text cannot contribute a three-second score for any arm.
+  Older scorers report `word_support: independent`. Their window totals are
+  incomparable when coverage differs, and equal counts alone cannot establish
+  that the same words were scored.
 - Word times are absolute meeting milliseconds. Invalid, overlapping or out-of-cut
   words, inconsistent text and mismatched returned duration retain the first pass.
   Adjacent repeated words with distinct times survive. `local_speakers` holds
