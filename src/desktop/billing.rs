@@ -81,6 +81,9 @@ struct Spent {
     thinking: f64,
     partial_audio: bool,
     partial_thinking: bool,
+    charges: crate::costs::AudioCharges,
+    partial_transcript: bool,
+    unpriced: u64,
 }
 
 impl Spent {
@@ -91,37 +94,45 @@ impl Spent {
         let mut partial_thinking = false;
         // Report::resume counts unpriced audio segments alongside missing paid calls.
         // A later repair can give such a segment a nonzero price.
-        let mut missing_audio = count(&cost["missing"]);
+        let mut unpriced = count(&cost["missing"]);
+        let mut missing_audio = unpriced;
         for task in tasks(cost) {
             let plan = crate::costs::PlanEstimate::from_task(task);
             thinking += plan.usd;
+            // The report already counts missing paid calls, but not plan estimates.
+            unpriced += plan.missing;
             let missing = count(&task["missing"]);
             missing_audio = missing_audio.saturating_sub(missing);
             partial_thinking |= plan.missing > 0 || missing > 0;
         }
         let plan = crate::costs::PlanEstimate::from_task(&cost["astra_plan"]);
-        let audio_total = audio.total + plan.usd;
-        let partial_audio = audio.transcription.is_none()
-            || cost["partial_audio"] == true
-            || missing_audio > 0
-            || plan.missing > 0;
+        let partial_transcript =
+            audio.transcription.is_none() || cost["partial_audio"] == true || missing_audio > 0;
         Self {
-            audio: audio_total,
+            audio: audio.total + plan.usd,
             thinking,
-            partial_audio,
+            partial_audio: partial_transcript || plan.missing > 0,
             partial_thinking,
+            charges: audio,
+            partial_transcript,
+            unpriced: unpriced + plan.missing,
         }
     }
 }
 
 /// One meeting clock and the same two cost buckets during and after recording.
 pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String); 4] {
+    metric_values(cost, ms, &Spent::new(cost))
+}
+
+fn metric_values(cost: &Value, ms: u64, spent: &Spent) -> [(&'static str, String); 4] {
     let Spent {
         audio: audio_total,
         thinking,
         partial_audio,
         partial_thinking,
-    } = Spent::new(cost);
+        ..
+    } = *spent;
     let partial = partial_audio || partial_thinking;
     let money = |usd: f64, incomplete: bool, hourly: bool| {
         if (incomplete && usd == 0.) || (hourly && ms == 0) {
@@ -520,6 +531,7 @@ impl Desktop {
 
     fn meeting_bill(&self, data: &Value, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
+        let spent = Spent::new(data);
         let mut d = column()
             .gap_2p5()
             .flex_shrink_0()
@@ -532,8 +544,11 @@ impl Desktop {
                 ),
                 c.muted_foreground,
             ))
-            .child(self.cost_tiles(metrics::TileLocation::Details, cx));
-        let charges = crate::costs::AudioCharges::from_costs(data);
+            .child(self.cost_tiles(
+                metrics::TileLocation::Details,
+                metric_values(data, self.ms(), &spent),
+                cx,
+            ));
         if tasks(data)
             .iter()
             .chain([&data["astra_plan"]])
@@ -541,12 +556,14 @@ impl Desktop {
         {
             d = d.child(self.small(t("ChatGPT plan estimates use API rates. No extra charge.")));
         }
-        let missing = count(&data["missing"]);
-        if missing > 0 {
-            d = d.child(self.small(format!(
-                "{} · {missing}",
-                t("Requests excluded due to missing usage or rates")
-            )));
+        if spent.unpriced > 0 {
+            let label = format!("{} · {}", t("Items without a price"), spent.unpriced);
+            d = d.child(
+                self.small(label.clone())
+                    .id("unpriced-items")
+                    .test_support()
+                    .aria_label(label),
+            );
         }
         d = d.child(heading(t("Meeting analysis"), c.muted_foreground));
         if tasks(data).is_empty() {
@@ -556,21 +573,19 @@ impl Desktop {
             d = d.child(self.task_cost(label, task, i, cx));
         }
 
-        let transcript = charges.transcription.map_or_else(
-            || t("rate unavailable").to_owned(),
-            |usd| {
-                let prefix = if data["partial_audio"] == true {
-                    "≥ "
-                } else {
-                    ""
-                };
-                format!("{prefix}{usd:.5} USD")
-            },
-        );
+        let charges = spent.charges;
+        let transcript = match charges.transcription {
+            Some(0.) if spent.partial_transcript => t("unpriced").to_owned(),
+            Some(usd) if spent.partial_transcript => format!("≥ {usd:.5} USD"),
+            Some(usd) => format!("{usd:.5} USD"),
+            None => t("rate unavailable").to_owned(),
+        };
+        let transcript_label = format!("{} · {transcript}", t("Transcript"));
         let mut audio = column().border_t_1().border_color(c.border).pt_2().child(
             amount_row(t("Transcript"), transcript)
                 .id("transcription-charge")
-                .test_support(),
+                .test_support()
+                .aria_label(transcript_label),
         );
         if let Some(model) = data["speech"].as_str() {
             audio = audio.child(self.small(model.to_owned()));
@@ -615,10 +630,15 @@ impl Desktop {
 
     pub(super) fn costs(&self, cx: &Context<Self>) -> Div {
         let mut d = column().gap_1().flex_shrink_0();
+        let mut usage =
+            (self.accounts["chatgpt"][&self.prefs.account]["registered"] == true).then(|| {
+                self.button(A::ChatUsage, t("Manage ChatGPT usage"), cx)
+                    .text_xs()
+            });
         if self.ui.bill && self.meter["costs"].is_object() {
             d = d.child(self.meeting_bill(&self.meter["costs"], cx));
         } else {
-            d = d.gap_2();
+            d = d.gap_2().children(usage.take());
             let mut options = vec![("", t("All meetings").into())];
             for m in &self.spending {
                 if let Some(month) = m["id"].as_str().and_then(|id| id.get(..6))
@@ -694,13 +714,7 @@ impl Desktop {
             d = d.child(self.small(t("Estimates include ChatGPT plan calls at API prices. These calls do not add API charges. Older estimates use saved token totals and may omit cache-write fees.")))
             .child(self.small(t("New estimates use the rates available at the time of each request. Discounts, taxes and free allowances are excluded. Microphone and computer audio are billed separately. Gemini transcription uses an average rate.")));
         }
-        if self.accounts["chatgpt"][&self.prefs.account]["registered"] == true {
-            d = d.child(
-                self.button(A::ChatUsage, t("Manage ChatGPT usage"), cx)
-                    .text_xs(),
-            );
-        }
-        d
+        d.children(usage)
     }
 }
 
@@ -709,6 +723,96 @@ mod tests {
     use crate::desktop::{A, Page, tests::Fixture};
     use gpui_kit::{TestAppContext, px, test::TestWindowExt};
     use serde_json::json;
+
+    #[gpui_kit::test]
+    fn bill_separates_unpriced_transcript_segments_api_and_plan_calls(cx: &mut TestAppContext) {
+        use crate::{costs::Report, pricing::Charge};
+        let f = Fixture::new(cx, true);
+        f.resize(cx, 1200., 900.);
+        f.run(cx, |entity, w, cx| {
+            crate::i18n::set_ui_language("en");
+            let mut check = |report: &Report, audio: &str, transcript: &str, missing: usize| {
+                entity.update(cx, |v, cx| {
+                    v.ui.show(Page::Costs);
+                    v.ui.bill = true;
+                    v.meter = json!({"ms":60000, "costs":report});
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find(("cost-value", 0usize)).label(), Some(audio));
+                let expected = format!("Transcript · {transcript}");
+                assert_eq!(
+                    w.find("transcription-charge").label(),
+                    Some(expected.as_str())
+                );
+                let notice = format!("Items without a price · {missing}");
+                assert_eq!(w.find("unpriced-items").label(), Some(notice.as_str()));
+            };
+            for (model, audio, transcript) in [
+                ("gpt-transcribe", "≥ 0.0045 USD", "≥ 0.00450 USD"),
+                ("whisper", "—", "unpriced"),
+            ] {
+                let mut report = Report::new("unknown");
+                report.resume(model);
+                report.audio([60_000, 0]);
+                check(&report, audio, transcript, 1);
+            }
+
+            let unpriced = Charge {
+                input: 10,
+                cached: 0,
+                output: 2,
+                reasoning: 0,
+                usd: None,
+            };
+            let mut report = Report::new("whisper");
+            report.record("memory", "model", unpriced.clone(), true);
+            check(&report, "0.0000 USD", "0.00000 USD", 1);
+            report.record("memory", "model", unpriced.clone(), false);
+            check(&report, "0.0000 USD", "0.00000 USD", 2);
+            // Astra plan estimates affect the Audio tile, but have their own row.
+            report.rolling_astra(unpriced);
+            check(&report, "—", "0.00000 USD", 3);
+            report.repair(60_000);
+            check(&report, "≥ 0.0045 USD", "0.00000 USD", 3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn usage_precedes_global_history_and_follows_meeting_details(cx: &mut TestAppContext) {
+        let f = Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                v.ui.show(Page::Costs);
+                v.accounts = json!({"chatgpt":{v.prefs.account.clone():{"registered":true}}});
+                v.spending = vec![
+                    json!({"id":"20250102030405006","title":"Pilot","costs":{"audio_usd":0.0}});
+                    20
+                ];
+                v.meter["costs"] = json!({"audio_usd":0.0});
+                v.ui.bill = false;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(
+                w.find("ChatUsage").bounds().bottom()
+                    <= w.find("choose-Period(\"\")").bounds().top()
+            );
+            entity.update(cx, |v, cx| {
+                v.ui.bill = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find("ChatUsage").bounds().top() >= w.find("cost-pricing").bounds().bottom());
+            assert!(w.find_all("unpriced-items").is_empty());
+            entity.update(cx, |v, cx| {
+                v.accounts = json!({});
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all("ChatUsage").is_empty());
+        });
+    }
 
     #[gpui_kit::test]
     fn bill_compares_timed_calls_and_scopes_disclosures_to_the_meeting(cx: &mut TestAppContext) {

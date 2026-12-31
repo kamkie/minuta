@@ -711,9 +711,7 @@ pub(super) fn t(key: &str) -> &str {
         " · empty results " => " · puste wyniki ",
         " · recovered from preview " => " · zachowane z podglądu ",
         "Segment " => "Część ",
-        "Requests excluded due to missing usage or rates" => {
-            "Wywołania pominięte z powodu braku danych lub stawek"
-        }
+        "Items without a price" => "Pozycje bez wyceny",
         "Priced meetings: " => "Spotkania z wyceną: ",
         " of " => " z ",
         ". Older meetings without data are excluded." => ". Starsze spotkania bez danych pomijam.",

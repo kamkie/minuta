@@ -931,7 +931,12 @@ impl Desktop {
         (d, count * 24. - 4.)
     }
 
-    pub(super) fn cost_tiles(&self, location: TileLocation, cx: &App) -> Div {
+    pub(super) fn cost_tiles(
+        &self,
+        location: TileLocation,
+        metrics: [(&'static str, String); 4],
+        cx: &App,
+    ) -> Div {
         let (columns, metric, number, bar, fill) = match location {
             TileLocation::Live(width) => (
                 kpi_columns(width),
@@ -949,9 +954,7 @@ impl Desktop {
             ),
         };
         let c = cx.theme().colors;
-        let data = &self.meter["costs"];
-        let metrics = super::billing::meeting_metrics(data, self.ms());
-        let hit = super::billing::cache_share(data);
+        let hit = super::billing::cache_share(&self.meter["costs"]);
         // The dock can be dragged independently of its initial width. Wrap whole
         // pairs there, while the live panel needs a known height before layout.
         let docked = matches!(location, TileLocation::Details);
@@ -1045,7 +1048,11 @@ impl Desktop {
             .w_full()
             .h(px(kpi_height(width)))
             .p_0()
-            .child(self.cost_tiles(TileLocation::Live(width), cx))
+            .child(self.cost_tiles(
+                TileLocation::Live(width),
+                super::billing::meeting_metrics(&self.meter["costs"], self.ms()),
+                cx,
+            ))
     }
 
     /// A missing or replaced device. Mere silence is shown in the graph.
