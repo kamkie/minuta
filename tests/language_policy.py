@@ -83,6 +83,13 @@ def abstain(key, reason):
     return dict(id=key, language=None, strong=False, reason=reason)
 
 
+def direct_pair(row):
+    """Keep the original global winner and arrival time only for strong PL/EN evidence."""
+    if row["language"] is None or (row["strong"] and row["language"] in detectors.PAIR):
+        return row
+    return abstain(row["id"], "outside_pair" if row["language"] not in detectors.PAIR else "not_strong")
+
+
 def index_cache(spans, cache):
     settings = cache["settings"]
     labels = settings["labels"]
@@ -181,7 +188,8 @@ def summary(groups):
                 data = facets[name]
                 output[group + "/" + name] = {k: data[k] for k in (
                     "clear", "decided", "correct", "coverage", "abstentions", "first_replies",
-                    "reply_correct", "reply_success", "switches", "missed", "late",
+                    "reply_correct", "reply_success", "switches", "immediate", "missed",
+                    "on_time", "late", "untimed", "unmarked_transitions", "contradictory_switches",
                     "false_switches", "exposure_ms", "false_per_hour")}
                 output[group + "/" + name]["delay_ms"] = detectors.quantiles(data["detection_delays_ms"])
     return output
@@ -212,6 +220,12 @@ def run(args):
         variant = cache["variant"].removesuffix("-full") + "-" + mode
         replay.write_json(args.output / (mode + ".json"),
                           dict(version=1, fixture_sha256=digest, settings=metadata, variant=variant, **result))
+        if mode == "exchange":
+            direct = [direct_pair(row) for row in result["predictions"]]
+            replay.write_json(args.output / "direct.json",
+                              dict(version=1, fixture_sha256=digest, settings=metadata,
+                                   variant=variant + "-direct-pl-en", predictions=direct,
+                                   groups=replay.score(spans, direct)))
     replay.write_json(args.output / "comparison.json", report)
     if args.sweep:
         sweep = []

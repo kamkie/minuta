@@ -146,6 +146,19 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(spans, cache)
 
+    def test_direct_export_keeps_only_independent_pair_evidence_and_real_arrival(self):
+        spans = [span("q", 0, language="en", switch_from="pl"),
+                 span("a", 1000, language="pl", switch_from="en"), span("b", 2000),
+                 span("c", 3000), span("d", 4000)]
+        rows = decisions(spans, [EN, CLOSE, DE, [.65, .25, .08, .02], WEAK])
+        direct = list(map(policy.direct_pair, rows))
+        self.assertEqual(direct[0], rows[0])
+        self.assertEqual([r["language"] for r in direct], ["en", None, None, None, None])
+        self.assertTrue(all("detected_ms" not in p and not p["strong"] for p in direct[1:]))
+        counts = policy.summary(policy.replay.score(spans, direct))["tune/synthetic/all"]
+        self.assertEqual([counts[k] for k in ("on_time", "late", "untimed", "missed")], [0, 1, 0, 1])
+        self.assertEqual(counts["delay_ms"]["p95"], 1020)
+
 
 if __name__ == "__main__":
     unittest.main()

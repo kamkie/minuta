@@ -23,6 +23,14 @@ Each meeting starts empty. Short turns can anchor the exchange. A clear third la
 
 `--sweep` adds `sweep.json` for the tuning split with eight combinations of strong-score floor, combined PL/EN mass and absolute PL/EN margin. The initial command uses illustrative defaults of 0.75, 0.5 and 0.2 with a 5000 ms exchange lifetime. Compare first-reply success at similar coverage, PL-only false switches per hour and switch latency. Inspect both directions and separate spontaneous replies from crops and synthetic clips. Record counts, exposure, skipped audio and failures before selecting settings. A zero denominator supplies no evidence.
 
+For the synthetic pilot's downstream stress test, reproduce the selected tuning point from its whole-span cache:
+
+```powershell
+python -I -B tests/language_policy.py $fixture _scratch/lid/tiny.json _scratch/lid/tiny-stress --strong 0.65 --mass 0.35 --margin 0.10 --exchange-ms 5000
+```
+
+`direct.json` retains only strong final PL/EN winners from the full, unmasked distribution. The threshold applies before any language restriction. All other rows abstain, including context-only calls. Mixed and ambiguous audio can still receive a confident prediction. The replay skips annotated silence, so it cannot establish automatic silence rejection.
+
 Freeze the chosen parameters and recording split before running the detector with `--split eval`. For example, to repeat the initial settings:
 
 ```powershell
@@ -30,5 +38,5 @@ python -I -B tests/language_policy.py $fixture _scratch/lid/tiny-eval.json _scra
 ```
 
 * `predictions` and `groups` use the final window, with one result per selected ID. Stale, dropped, excluded or missing evidence yields an explicit null. `first_predictions` and `first_groups` preserve the first non-null decision independently, including mistakes later corrected. A later result cannot backdate a switch. Both measurements use the actual completion timestamp including queueing. Scores arriving over 500 ms after window end are discarded. The scorer also checks the next annotated change.
-* For #117 and #118 supply the named file, for example `--labels _scratch/lid/tiny-held-out/exchange.json`. Use the same fixture and select the corresponding split when reading the reports. Each v1 result records the fixture and cache digests. Only unconflicted direct evidence has `strong: true`. Context-only decisions remain observational and cannot trigger a retry or override alignment. A non-null `detected_ms` is the absolute meeting time when the score became usable. Live consumers apply their own earlier deadlines, including span end plus measured AUTO latency for the selective retry.
-* `reply_success` includes abstentions as misses on clear first replies. Read `delay_ms` together with `missed` and `late`, and `false_per_hour` with `exposure_ms`. Use the shared scorer's timing and eligibility definitions. No transcription or alignment runs during this comparison.
+* For [Cohere](COHERE_REFERENCE.md) and [WhisperX](WHISPERX_REFERENCE.md) supply the named file, for example `--labels _scratch/lid/tiny-stress/direct.json`. Use the same fixture and select the corresponding split when reading the reports. Each v1 result records the fixture and cache digests. Only unconflicted direct evidence has `strong: true`. Context-only decisions remain observational and cannot trigger a retry or override alignment. A non-null `detected_ms` is the absolute meeting time when the score became usable. Live consumers apply their own earlier deadlines, including span end plus measured AUTO latency for the selective retry.
+* `reply_success` counts abstentions as misses on clear first replies. Read `delay_ms` alongside `on_time`, `late`, `untimed` and `missed`. A correct label first arriving after the next marked switch contributes a late delay. A missed switch has no correct label. Check unmarked transitions and report `false_per_hour` with `exposure_ms`. No transcription or alignment runs during this comparison.
