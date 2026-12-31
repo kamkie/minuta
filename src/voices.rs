@@ -947,7 +947,7 @@ mod tests {
         let feed = Feed::default();
         let worker = tokio::spawn(live::run(
             receiver,
-            rx,
+            rx.into(),
             feed.clone(),
             dir.path().to_owned(),
             updates,
