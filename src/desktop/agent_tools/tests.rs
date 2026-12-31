@@ -3453,6 +3453,44 @@ fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
 }
 
 #[test]
+fn timeline_citations_keep_spelling_fixes_exact_beside_repeated_words() {
+    for (input, heard, likely, quotes) in [
+        (
+            ["We ordered ten", "the trays of the samon"],
+            "samon",
+            "salmon",
+            ["ordered", "trays", "salmon"],
+        ),
+        (
+            ["Ada orderd the", "trays for the team"],
+            "orderd",
+            "ordered",
+            ["ordered", "trays", "team"],
+        ),
+    ] {
+        let mut live = aligned(&input);
+        let rev = live.rev("transcript_rev");
+        let join = boundary(&[1, 2], &[&input.join(" ")]);
+        let reply = live.call(spec::TRANSCRIPT,json!({"base_rev":rev,"ops":[join,
+            {"op":"correct","turn_id":1,"heard":heard,"likely":likely,"confidence":0.99,"reason":"Audio"}]}));
+        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        let sources = crate::desktop::citations::Citations::new(&live.rows);
+        let lines = live.transcript.lines().collect::<Vec<_>>();
+        for (quote, expected) in
+            quotes
+                .into_iter()
+                .zip(["00:00–00:01", "00:01–00:02", "00:01–00:02"])
+        {
+            assert_eq!(
+                sources.interval(1, quote, &lines).unwrap().label(),
+                expected,
+                "{quote}"
+            );
+        }
+    }
+}
+
+#[test]
 fn timeline_citations_wrapped_private_markers_stay_out_of_saved_exports() {
     use crate::store;
     let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);

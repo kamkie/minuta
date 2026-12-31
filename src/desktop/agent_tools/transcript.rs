@@ -381,8 +381,8 @@ impl Wording {
                     return Some(shown.body.len());
                 }
                 match (i < prefix, tail < suffix) {
-                    (true, false) => return unique(i).then_some(after[i]),
-                    (false, true) => return unique(i - 1).then_some(after[after.len() - 1 - tail]),
+                    (true, false) if unique(i) => return Some(after[i]),
+                    (false, true) if unique(i - 1) => return Some(after[after.len() - 1 - tail]),
                     _ => {}
                 }
                 // Separate spelling fixes can straddle a cut, and a digit can
