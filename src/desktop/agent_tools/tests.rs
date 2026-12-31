@@ -3526,6 +3526,45 @@ fn timeline_citations_reject_replaced_anchors_across_archived_readings() {
 }
 
 #[test]
+fn timeline_citations_keep_attached_words_and_units_together() {
+    let live = aligned(&["Ada invoice 5 20 C faktur 百万円"]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for (quote, suffix) in [
+        ("Ada", "'s"),
+        ("Ada", "’s"),
+        ("invoice", "s"),
+        ("5", "kg"),
+        ("5", "ms"),
+        ("5", "€"),
+        ("20", "th"),
+        ("5", "°C"),
+        ("5", "x"),
+        ("C", "++"),
+        ("faktur", "ami"),
+    ] {
+        let body = format!("Use [[t1:{quote}]]{suffix} today.");
+        let expected = format!("Use 00:00–00:01 · {quote}{suffix} today.");
+        assert_eq!(sources.details(&body, &live.transcript), expected);
+        assert_eq!(
+            crate::desktop::render_details(&body, &live.transcript, &live.rows),
+            expected
+        );
+    }
+    assert_eq!(
+        sources.details("予算は[[t1:百万円]]です。", &live.transcript),
+        "予算は百万円 (00:00–00:01)です。"
+    );
+    assert_eq!(
+        sources.details("**[[t1:Ada]]**.", &live.transcript),
+        "**Ada (00:00–00:01)**."
+    );
+    assert_eq!(
+        sources.details("[[t1:Ada]]’", &live.transcript),
+        "Ada (00:00–00:01)’"
+    );
+}
+
+#[test]
 fn timeline_citations_wrapped_private_markers_stay_out_of_saved_exports() {
     use crate::store;
     let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);

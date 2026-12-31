@@ -428,6 +428,32 @@ pub(in crate::desktop) fn joins_excerpt(
     is_combining_mark(next)
 }
 
+// Inline citations should not split inflections, units or attached symbols.
+// In spaceless scripts the next letter may instead start a new word.
+pub(in crate::desktop) fn continues_excerpt(last: char, after: &str) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    let mut chars = after.chars();
+    let Some(next) = chars.next() else {
+        return false;
+    };
+    if next.is_alphabetic() {
+        return !Wording::spaceless(next);
+    }
+    if matches!(next, '\'' | '’') && chars.next().is_some_and(char::is_alphabetic) {
+        return true;
+    }
+    if !matches!(next, '`' | '~' | '>' | '|')
+        && next.general_category_group() == GeneralCategoryGroup::Symbol
+    {
+        return true;
+    }
+    joins_excerpt(last, after.chars())
+        || last.is_numeric()
+            && after
+                .trim_start_matches(['\u{a0}', '\u{202f}'])
+                .starts_with(['%', '‰', '％'])
+}
+
 /// Invert the presentation cuts. Work in the same Unicode stream that
 /// resegment checked, so moved punctuation has no effect on word ownership.
 pub(in crate::desktop) fn quote_sources(
