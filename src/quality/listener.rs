@@ -92,36 +92,35 @@ fn listener_ranges(mut turns: Vec<Turn>, edges: &BTreeMap<u64, u64>) -> Vec<Turn
     turns
 }
 
-fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, Option<Feed>)> {
-    let live = app
-        .recording
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|s| s.meeting.id == id)
-        .map(|s| (s.feed.clone(), s.audio_file.clone()));
-    if let Some((feed, file)) = live {
-        let turns = astra::rolling::listener_snapshot(&feed.lock().unwrap(), &file)?;
-        return Ok((turns, Some(feed)));
+enum Candidates {
+    Live(Vec<Turn>, Feed),
+    Switching,
+    Saved(Vec<Turn>),
+}
+
+fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<Candidates> {
+    {
+        let recording = app.recording.lock().unwrap();
+        if let Some(s) = recording.as_ref().filter(|s| s.meeting.id == id) {
+            let turns = astra::rolling::listener_snapshot(&s.feed.lock().unwrap(), &s.audio_file)?;
+            return Ok(Candidates::Live(turns, s.feed.clone()));
+        }
     }
     if *app.processing.lock().unwrap() {
-        return Ok((vec![], None));
+        return Ok(Candidates::Switching);
     }
     let doc = store::document(dir)?;
     let meeting = store::read(dir)?;
     let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language)?;
-    Ok((
-        listener_ranges(
-            archive
-                .sheet
-                .turns
-                .into_iter()
-                .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
-                .collect(),
-            &archive.listener_edges,
-        ),
-        None,
-    ))
+    Ok(Candidates::Saved(listener_ranges(
+        archive
+            .sheet
+            .turns
+            .into_iter()
+            .filter(|t| t.file == archive.latest && astra::eligible(t) && !t.masked_speech())
+            .collect(),
+        &archive.listener_edges,
+    )))
 }
 
 fn audio(
@@ -274,22 +273,26 @@ pub(super) async fn prepare_batch(
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let (turns, feed) = candidates(app, dir, id)?;
-    if turns.is_empty() && *app.processing.lock().unwrap() {
-        pending.store(true, std::sync::atomic::Ordering::Release);
-        return Ok(Default::default());
-    }
-    prepare_audio(dir, turns, feed, ids, pending, limit).await
+    prepare_audio(dir, candidates(app, dir, id)?, ids, pending, limit).await
 }
 
 async fn prepare_audio(
     dir: &Path,
-    mut turns: Vec<Turn>,
-    feed: Option<Feed>,
+    selected: Candidates,
     ids: BTreeSet<u64>,
     pending: &std::sync::atomic::AtomicBool,
     limit: usize,
 ) -> Result<(Vec<u8>, Vec<Value>, bool), notes::Failure> {
+    let (mut turns, feed) = match selected {
+        Candidates::Switching => {
+            // Stop can finish between selection and preparation. This batch
+            // still needs a retry against the saved recording.
+            pending.store(true, std::sync::atomic::Ordering::Release);
+            return Ok(Default::default());
+        }
+        Candidates::Live(turns, feed) => (turns, Some(feed)),
+        Candidates::Saved(turns) => (turns, None),
+    };
     turns.retain(|t| {
         !t.private_audio && !t.masked_speech() && t.layer.as_ref().is_some_and(|r| !r.private_audio)
     });
@@ -689,6 +692,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_finishing_after_selection_keeps_the_archive_retry_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App {
+            root: dir.path().into(),
+            launched: std::time::Instant::now(),
+            echo: crate::audio::echo_control(true),
+            preload: Default::default(),
+            cohere: Default::default(),
+            probe: Default::default(),
+            recording: Default::default(),
+            processing: std::sync::Mutex::new(true),
+            billing: Default::default(),
+            question: Default::default(),
+        };
+        let selected = candidates(&app, dir.path(), "test").unwrap();
+        *app.processing.lock().unwrap() = false;
+        let pending = std::sync::atomic::AtomicBool::new(false);
+        let (wav, map, more) =
+            prepare_audio(dir.path(), selected, BTreeSet::from([1]), &pending, 1)
+                .await
+                .unwrap();
+        assert!(wav.is_empty() && map.is_empty() && !more);
+        assert!(pending.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn stale_playback_checkpoint_keeps_the_unwritten_packet_pending() {
         use crate::live;
         let dir = tempfile::tempdir().unwrap();
@@ -719,8 +748,7 @@ mod tests {
             }
             let (wav, map, more) = prepare_audio(
                 dir.path(),
-                snapshot(&feed),
-                Some(feed.clone()),
+                Candidates::Live(snapshot(&feed), feed.clone()),
                 BTreeSet::from([first]),
                 &pending,
                 limit,
@@ -835,8 +863,7 @@ mod tests {
             let read = || {
                 prepare_audio(
                     dir.path(),
-                    selected.clone(),
-                    Some(feed.clone()),
+                    Candidates::Live(selected.clone(), feed.clone()),
                     first.clone(),
                     &pending,
                     1,
@@ -872,9 +899,15 @@ mod tests {
                 archive(dir.path(), &feed.lock().unwrap(), 13200)
             };
             let archived = listener_ranges(a.sheet.turns, &a.listener_edges);
-            let (rest, _, _) = prepare_audio(dir.path(), archived, None, ids, &pending, usize::MAX)
-                .await
-                .unwrap();
+            let (rest, _, _) = prepare_audio(
+                dir.path(),
+                Candidates::Saved(archived),
+                ids,
+                &pending,
+                usize::MAX,
+            )
+            .await
+            .unwrap();
             assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
             pcm.extend(samples(rest));
             assert_eq!(pcm.len(), 8200 * 24);
