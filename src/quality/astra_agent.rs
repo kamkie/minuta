@@ -95,6 +95,12 @@ pub(super) enum Control {
 /// Wording of captions as the model received it, by turn ID.
 type Versions = BTreeMap<u64, u64>;
 
+/// Why a live turn left its captions unanswered.
+pub enum LiveInterruption {
+    Skipped,
+    NoReply,
+}
+
 #[derive(Default)]
 struct Watched {
     requested: AgentOptions,
@@ -117,8 +123,7 @@ struct Watched {
     note_due: bool,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
-    // The last batch ended without an update.
-    skipped: bool,
+    interruption: Option<LiveInterruption>,
     // The user stopped the turn, so nothing in it is worth a retry.
     cancelled: bool,
     steered: bool,
@@ -947,9 +952,8 @@ impl Agent {
         state.controls.is_some() && !state.cancelled && !state.answering && !state.steered
     }
 
-    /// Whether the last batch ended without an update. Resets the answer.
-    pub fn take_skipped(&self) -> bool {
-        std::mem::take(&mut self.watch.lock().skipped)
+    pub fn take_interruption(&self) -> Option<LiveInterruption> {
+        self.watch.lock().interruption.take()
     }
 
     /// Captions that accepted updates answered. An urgent request can add some
@@ -1860,7 +1864,7 @@ impl Agent {
                 // A connection lost while the user stops the turn is no reason
                 // to repeat it. The next batch brings its captions again.
                 watched.activity = None;
-                watched.skipped = true;
+                watched.interruption = Some(LiveInterruption::Skipped);
                 return Ok(done(None));
             }
             result
@@ -1880,13 +1884,17 @@ impl Agent {
         self.watch.doing(None);
         if !accepted? {
             let mut watched = self.watch.lock();
-            watched.skipped = true;
             // An explicit request still needs its answer.
             if !watched.cancelled && (extra.guidance["requested"] == true || watched.steered) {
                 drop(watched);
                 self.bill("memory", charge.as_ref());
                 return Err(transport(astra_codex::deadline()));
             }
+            watched.interruption = Some(if watched.cancelled {
+                LiveInterruption::Skipped
+            } else {
+                LiveInterruption::NoReply
+            });
         }
         Ok(done(charge))
     }
@@ -1901,7 +1909,7 @@ impl Agent {
     ) {
         let mut watched = self.watch.lock();
         watched.activity = Some((Activity::Thinking, Instant::now()));
-        watched.skipped = false;
+        watched.interruption = None;
         watched.steered = false;
         watched.preview = preview;
         watched.note_due = note_due;
