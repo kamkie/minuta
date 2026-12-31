@@ -30,9 +30,11 @@ After that tag, builds automatically target the next patch. For example,
 nearest stable tag. Staged or unstaged edits to tracked files append `.dirty`.
 An edited release checkout starts at distance zero.
 
-To target the next minor, set `version = "0.14.0"` in [Cargo.toml](../Cargo.toml)
-and refresh [Cargo.lock](../Cargo.lock) with `cargo check`. Builds then use
-`0.14.0-dev` until the matching release tag. The updater offers the stable release
+To target a minor release, set its version in [Cargo.toml](../Cargo.toml)
+and refresh [Cargo.lock](../Cargo.lock) with `cargo check`. For example, with
+Cargo version `0.14.0` and `v0.13.0` as the nearest stable tag, builds use
+`0.14.0-dev` plus commit metadata. A clean checkout of `v0.14.0` produces
+`Minuta-0.14.0.exe`. The updater offers the stable release
 to development, PR and RC builds of that version.
 
 - PR and RC packages keep their own prefixes, such as `0.13.1-pr54` or `0.13.1-rc.2`.
