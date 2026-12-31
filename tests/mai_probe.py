@@ -99,7 +99,10 @@ def excluded(span, control):
 
 def eligible(spans, controls, prior):
     """Reject the entire window on an intersection, including aliases of protected PCM."""
-    protected = [s for s in spans if excluded(s, controls[s["id"]])]
+    # Resolve prior intervals before selection. Even a skipped span can have
+    # aliases on another meeting clock that point at the same PCM.
+    protected = [s for s in spans if excluded(s, controls[s["id"]])
+                 or any(overlaps(s, p) for p in prior)]
 
     def source(s):
         return dict(meeting=s["wav"], channel=s["track"],
@@ -108,8 +111,6 @@ def eligible(spans, controls, prior):
     selected = []
     for span in spans:
         if any(overlaps(span, p) or overlaps(source(span), source(p)) for p in protected):
-            continue
-        if any(overlaps(span, p) for p in prior):
             continue
         if any(overlaps(span, s) or overlaps(source(span), source(s)) for s in selected):
             continue

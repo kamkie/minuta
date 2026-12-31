@@ -60,7 +60,8 @@ establish provenance and exclusions. Mark a private meeting at fixture level wit
 track is skipped in full. Only explicitly annotated intervals are known to the probe.
 
 Use `--prior _scratch/mai-smoke.json` to exclude previous attempts on the same
-fixture, including unresolved ones. Alternatively supply a JSON array of covered
+fixture, including unresolved ones. Matching spans also exclude overlapping
+ranges on the same WAV track under other meeting IDs. Alternatively supply a JSON array of covered
 intervals from MAI, Astra or repair with `meeting`, `channel`, `start_ms` and
 `end_ms`. The Astra comparison file is an independent experimental arm.
 There is no automatic discovery of earlier runs or retry. Reconcile uncertain

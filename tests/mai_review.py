@@ -190,6 +190,22 @@ class Probe(unittest.TestCase):
         previous = probe.prior_intervals(report, "hash")
         self.assertEqual(probe.eligible([span(0), span(1)], self.first, previous), [span(1)])
 
+    def test_prior_blocks_aliases_even_after_timeout(self):
+        source = span(0)
+        alias = span(1, meeting="alias", origin_ms=9500)
+        partial = span(2, meeting="partial", origin_ms=9750)
+        other_track = span(3, meeting="other", origin_ms=10500, track=0)
+        rows = [source, alias, partial]
+        batch = probe.plan(rows, self.first, [], None, lambda _: PCM)
+        self.assertEqual(batch, [(source, PCM)])
+        send = Mock(side_effect=TimeoutError())
+        probe.evaluate(self.review, batch, send, KEYS)
+        prior = probe.prior_intervals(dict(fixture_sha256="hash", attempts=self.review.attempts), "hash")
+        self.assertEqual(probe.eligible([alias, partial, source, other_track], self.first, prior), [other_track])
+        with self.assertRaisesRegex(ValueError, "No eligible"):
+            probe.plan(rows, self.first, prior, "s1", Mock())
+        send.assert_called_once()
+
     def test_preview_fails_closed_on_missing_or_stale_controls(self):
         data = dict(version=1, fixture_sha256="hash", predictions=[])
         shared = dict(read_json=lambda _: data, predictions_by_id=lambda spans, rows: {})
