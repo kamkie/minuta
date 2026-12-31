@@ -79,7 +79,10 @@ def offline_timelines(spans):
             for a, b, name in s.get("offline_activity", s.get("activity", [])):
                 if not s["start_ms"] <= a < b <= s["end_ms"]:
                     raise ValueError(f"{s['id']}: activity outside clip")
-                intervals[name].append((a // 80, (b + 79) // 80))
+                # Only frame centers in [a, b) count: a <= 80*i + 40 < b.
+                first, stop = (a + 39) // 80, (b + 39) // 80
+                if first < stop:
+                    intervals[name].append((first, stop))
         active = defaultdict(set)
         for name, intervals_for_voice in intervals.items():
             for a, b in filtered_runs(intervals_for_voice):

@@ -231,6 +231,25 @@ class Alignment(unittest.TestCase):
             cache = wx.offline_timelines([prior, other])
             self.assertEqual(wx.eligibility(prior, "One two", "offline", cache)[0], expected)
 
+    def test_offline_run_threshold_is_stable_across_frame_phases(self):
+        for start in range(80):
+            for duration, expected in ((170, "not_mixed"), (240, "not_mixed"), (320, "mixed")):
+                s = span(activity=[[0, 800, "A"], [start, start + duration, "B"]])
+                gate, data = wx.eligibility(s, "One two", "offline")
+                self.assertEqual(gate, expected, (start, duration))
+                self.assertEqual(data["frames"].count(-1), 4 if duration == 320 else 0)
+
+    def test_handoff_frame_has_one_owner_even_when_both_captions_see_it(self):
+        for boundary, expected in ((1000, ["mixed", "not_mixed"]),
+                                   (1030, ["not_mixed", "mixed"]),
+                                   (1040, ["not_mixed", "not_mixed"])):
+            rows = [span(end_ms=boundary, activity=[[0, boundary, "A"]]),
+                    span(id="b", start_ms=boundary, end_ms=2000, activity=[[boundary, 2000, "B"]])]
+            cache = wx.offline_timelines(rows)
+            self.assertEqual([wx.eligibility(s, s["text"], "offline", cache)[0] for s in rows], expected)
+            for data in cache.values():
+                self.assertNotIn(-1, data["frames"])
+
     def test_missing_model_then_same_frozen_words_succeed(self):
         for path in ("live", "offline"):
             result = self.compare(path)
