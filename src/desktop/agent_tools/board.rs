@@ -559,10 +559,23 @@ pub(super) fn apply(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if !board.topics[at].related.iter().any(|h| h.entry_id == entry) {
-                    return Err(Reject::invalid("unknown_entry", ""));
-                }
+                let item = &board.topics[at];
+                let old = item
+                    .related
+                    .iter()
+                    .find(|h| h.entry_id == entry)
+                    .ok_or_else(|| Reject::invalid("unknown_entry", ""))?;
                 ledger.fresh(&fact_item(&id, entry), base)?;
+                // Later evidence can supersede the summary. Keep same-source
+                // rewordings and summaries already refreshed in this batch.
+                if old.turn_id != turn_id
+                    && old.text != text
+                    && let Some(summary) = item.fields.get("summary")
+                    && topic(m.topics, &id)
+                        .is_ok_and(|i| m.topics.topics[i].fields.get("summary") == Some(summary))
+                {
+                    change["summary"] = json!("");
+                }
                 change["replaces_id"] = json!(entry);
             }
             propose(m, board, turns, change);

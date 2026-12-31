@@ -1936,6 +1936,84 @@ fn boundary(ids: &[u64], words: &[&str]) -> Value {
     json!({"op":"resegment","turn_ids":ids,"rows":rows})
 }
 
+#[test]
+fn topic_history_completion_reuses_the_provisional_id_and_refreshes_the_summary() {
+    for guide in &crate::quality::LIVE_NOTE_GUIDES[1..] {
+        assert!(guide.contains("earlier entry_id in replaces_entry_id"));
+        assert!(guide.contains("sentence continued in another caption"));
+        assert!(guide.contains("update_topic with a concise cumulative summary"));
+    }
+    let mut live = Live::new(
+        "[00:00] Ada · The founders established\n\
+        [00:01] Ada · a school. Here is why.\n\
+        [00:03] Ada · The nearest school was too far away.\n\
+        [00:06] Ben · I think it was a library.",
+    );
+    let created = live.board(json!([
+        {"op":"create_topic","title":"Founders","summary":"The purpose will be explained."},
+        {"op":"create_topic","title":"Other sites"}
+    ]));
+    let id = created["results"][0]["topic_id"].as_str().unwrap();
+    let other = &created["results"][1]["topic_id"];
+    live.topics.topics[1].status = TopicStatus::Deferred;
+    live.topics.topics[1]
+        .fields
+        .insert("manual".into(), json!(true));
+    let deferred = json!(live.topics.topics[1]);
+    let entry = live.fact(
+        id,
+        1,
+        "founders established",
+        "What they founded is unknown",
+    );
+    let replace = json!({"op":"add_fact","topic_id":id,"kind":"observation","turn_id":2,
+        "quote":"a school","text":"They founded a school","replaces_entry_id":entry});
+    let refresh = json!({"op":"update_topic","topic_id":id,"summary":"They founded a school because the nearest one was too far away."});
+    // Both operation orders are valid. A replacement alone must retire the
+    // prospective summary, even if the subsequent update is rejected.
+    let before = live.topics.clone();
+    for ops in [
+        json!([replace]),
+        json!([refresh, replace]),
+        json!([replace, refresh]),
+    ] {
+        live.topics = before.clone();
+        let reply = live.board(ops.clone());
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let item = live.topic(id);
+        assert_eq!(item.related.len(), 1);
+        assert_eq!(item.related[0].entry_id, entry);
+        assert_eq!(item.related[0].turn_id, 2);
+        assert_eq!(
+            item.fields["timeline"][0]["revisions"],
+            json!(["What they founded is unknown"])
+        );
+        if ops.as_array().unwrap().len() == 1 {
+            assert!(!item.fields.contains_key("summary"));
+        } else {
+            assert_eq!(item.fields["summary"], refresh["summary"]);
+        }
+    }
+    live.fact(id, 3, "too far away", "Distance motivated the founders");
+    live.fact(id, 4, "a library", "Ben thinks it was a library");
+    // At Stop the agent can qualify an account without changing its source.
+    let mut qualify = replace;
+    qualify["text"] = json!("Ada says they founded a school");
+    assert_eq!(statuses(&live.board(json!([qualify]))), ["ok"]);
+    let reply = live.board(
+        json!([{"op":"add_fact","topic_id":other,"kind":"observation",
+        "turn_id":4,"quote":"a library","text":"Library"}]),
+    );
+    assert_eq!(statuses(&reply), ["locked"]);
+    assert_eq!(json!(live.topics.topics[1]), deferred);
+    let state = live.call(spec::GET_STATE, json!({"topic_id":id}));
+    let item = &state["topics"][0];
+    assert_eq!(item["summary"], refresh["summary"]);
+    assert_eq!(item["facts"].as_array().unwrap().len(), 3);
+    assert_eq!(item["facts"][0]["text"], "Ada says they founded a school");
+    assert_eq!(item["facts"][2]["turn_id"], 4);
+}
+
 #[gpui_kit::test]
 fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_kit::TestAppContext) {
     use crate::desktop::{
