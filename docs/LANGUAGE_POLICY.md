@@ -1,0 +1,34 @@
+# Replay language decisions from a score cache
+
+Use [the detector replay](DETECTORS.md) to collect one candidate's unrestricted scores on a [fixed fixture](BILINGUAL.md). Policy replay reads that cache locally. It verifies the fixture and window identities, then replays results by completion time on each meeting clock. The policy sees scores, times, recording identity and eligibility. Reference words, annotated switches, reply flags and speaker names are used only for scoring. The desktop preview and OpenAI language preference stay unchanged.
+
+```powershell
+$fixture = '_scratch/lid/fixture.json'
+python -I -B tests/policy_tests.py
+python -I -B tests/language_policy.py $fixture _scratch/lid/tiny.json _scratch/lid/tiny-pilot --sweep
+```
+
+Use a new output directory each time. `comparison.json` reports four policies for the cache's split. Each named JSON file also contains the full #114 breakdown by meeting, language, speaker, duration, direction and tags.
+
+| File | Decision |
+|---|---|
+| `pair.json` | Always choose the larger PL/EN score on scored audio, including weak evidence. Ties go to PL. |
+| `raw.json` | Accept strong independent evidence in any known language. Otherwise require a PL or EN winner, enough combined mass and a clear margin. |
+| `meeting.json` | On close PL/EN calls, use a two-thirds majority of up to twelve strong final PL/EN spans at least one second long. Require at least three votes. |
+| `exchange.json` | Prefer the latest strong, non-overlapping exchange over the meeting vote on close calls. It can cross channels and speakers. A strong current span immediately takes precedence. |
+
+Each meeting starts empty. Short turns can anchor the exchange. A clear third language can stand alone and clears the exchange without voting. Weak PL/EN mass, an uncertain third language or a winning `other` class yields no decision. Neither inferred calls nor previews vote or refresh the clock. Conflicting strong windows within one span abstain on finalization. A repeated observation is counted once. If a carried fragment is represented again under a new ID, set the same optional `audio_id` on both spans. The key is scoped to the meeting and channel. Use a fresh identity for new audio.
+
+## Tune, freeze and evaluate
+
+`--sweep` adds `sweep.json` for the tuning split with eight combinations of strong-score floor, combined PL/EN mass and absolute PL/EN margin. The initial command uses illustrative defaults of 0.75, 0.5 and 0.2 with a 5000 ms exchange lifetime. Compare first-reply success at similar coverage, PL-only false switches per hour and switch latency. Inspect both directions and separate spontaneous replies from crops and synthetic clips. Record counts, exposure, skipped audio and failures before selecting settings. A zero denominator supplies no evidence.
+
+Freeze the chosen parameters and recording split before running the detector with `--split eval`. For example, to repeat the initial settings:
+
+```powershell
+python -I -B tests/language_policy.py $fixture _scratch/lid/tiny-eval.json _scratch/lid/tiny-held-out --strong 0.75 --mass 0.5 --margin 0.2 --exchange-ms 5000
+```
+
+* `predictions` and `groups` use the final window, with one result per selected ID. Stale, dropped, excluded or missing evidence yields an explicit null. `first_predictions` and `first_groups` preserve the first non-null decision independently, including mistakes later corrected. A later result cannot backdate a switch. Both measurements use the actual completion timestamp including queueing. Scores arriving over 500 ms after window end are discarded. The scorer also checks the next annotated change.
+* For #117 and #118 supply the named file, for example `--labels _scratch/lid/tiny-held-out/exchange.json`. Use the same fixture and select the corresponding split when reading the reports. Each v1 result records the fixture and cache digests. Only unconflicted direct evidence has `strong: true`. Context-only decisions remain observational and cannot trigger a retry or override alignment. A non-null `detected_ms` is the absolute meeting time when the score became usable. Live consumers apply their own earlier deadlines, including span end plus measured AUTO latency for the selective retry.
+* `reply_success` includes abstentions as misses on clear first replies. Read `delay_ms` together with `missed` and `late`, and `false_per_hour` with `exposure_ms`. Use the shared scorer's timing and eligibility definitions. No transcription or alignment runs during this comparison.

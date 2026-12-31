@@ -1,0 +1,151 @@
+"""Deterministic score sequences. Run with stock Python, without either detector."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import language_policy as policy
+
+PL = [.9, .06, .03, .01]
+EN = [.06, .9, .03, .01]
+DE = [.05, .01, .93, .01]
+CLOSE = [.44, .41, .1, .05]
+WEAK = [.12, .15, .16, .57]
+
+
+def span(key, start, duration=1000, **extra):
+    return dict(dict(id=key, start_ms=start, end_ms=start + duration, channel="system",
+                     meeting="m", speaker="a", split="tune", kind="synthetic", language="pl"), **extra)
+
+
+def cache_for(spans, scores, sliding=False):
+    rows = []
+    for s, values in zip(spans, scores, strict=True):
+        for start, end in policy.detectors.windows(s, sliding):
+            rows.append(dict(id=s["id"], start_ms=start, end_ms=end, final=end == s["end_ms"],
+                             status="ok", scores=values, ready_ms=end + 20))
+    return dict(settings=dict(labels=["pl", "en", "de", "other"], sliding=sliding), observations=rows)
+
+
+def compare(spans, cache, mode="exchange"):
+    return policy.compare(spans, policy.index_cache(spans, cache), mode, policy.Thresholds())
+
+
+def decisions(spans, scores, mode="exchange"):
+    return compare(spans, cache_for(spans, scores), mode)["predictions"]
+
+
+class PolicyTests(unittest.TestCase):
+    def test_first_reply_overrides_meeting_across_speakers_and_switches_back(self):
+        spans = [span(str(i), i * 1000) for i in range(4)] + [
+            span("question", 4000, language="en", switch_from="pl"),
+            span("reply", 5000, 500, speaker="b", channel="mic", first_reply=True, language="en"),
+            span("back", 5500, language="pl", switch_from="en")]
+        cache = cache_for(spans, [PL] * 4 + [EN, CLOSE, PL])
+        for mode, expected in zip(policy.MODES, ["pl", None, "pl", "en"]):
+            result = compare(spans, cache, mode)
+            question, reply, back = result["predictions"][-3:]
+            self.assertEqual(question["detected_ms"], 5020)
+            self.assertEqual(reply["language"], expected)
+            self.assertFalse(reply["strong"])
+            self.assertEqual(back["language"], "pl")
+            self.assertEqual(back["detected_ms"], 6520)
+            group = result["groups"]["tune/synthetic"]["all"]
+            self.assertEqual(group["reply_success"], float(mode == "exchange"))
+            self.assertEqual(group["detection_delays_ms"], [1020, 1020])
+        self.assertEqual(reply["reason"], "exchange")
+        self.assertTrue(back["strong"])
+
+    def test_reference_language_speaker_text_and_switch_fields_do_not_decide(self):
+        spans = [span("a", 0), span("b", 1000)]
+        before = decisions(spans, [EN, CLOSE])
+        spans[1].update(language="mixed", switch_from="de", first_reply=True, speaker="b", text="API")
+        self.assertEqual(before, decisions(spans, [EN, CLOSE]))
+
+    def test_technical_term_and_third_language_do_not_flip_meeting(self):
+        spans = [span(str(i), i * 1000) for i in range(6)]
+        result = decisions(spans, [PL, PL, PL, [.58, .38, .03, .01], DE, CLOSE])
+        self.assertEqual([r["language"] for r in result[-3:]], ["pl", "de", "pl"])
+        self.assertEqual(result[-1]["reason"], "meeting")
+
+    def test_weak_outside_and_silence_abstain_even_in_context(self):
+        spans = [span("a", 0), span("b", 1000), span("c", 2000, language="silence"),
+                 span("d", 3000), span("e", 4000)]
+        rows = decisions(spans, [PL, WEAK, EN, [.01, .02, .02, .95], [.22, .21, .29, .28]])
+        for row in rows[1:]:
+            self.assertIsNone(row["language"])
+            self.assertNotIn("detected_ms", row)
+            self.assertFalse(row["strong"])
+        self.assertEqual(decisions(spans[:2], [PL, WEAK], "pair")[1]["language"], "en")
+
+    def test_inferred_decisions_do_not_refresh_or_vote(self):
+        spans = [span(str(i), i * 1000) for i in range(8)]
+        rows = decisions(spans, [EN] + [CLOSE] * 7)
+        self.assertEqual(rows[6]["reason"], "exchange")
+        self.assertEqual(rows[7]["reason"], "uncertain")
+        self.assertTrue(all(not row["strong"] for row in rows[1:]))
+
+    def test_repeated_previews_and_carry_do_not_multiply_votes(self):
+        spans = [span("original", 0, 8000, audio_id="same"), span("carry", 8000, audio_id="same"),
+                 span("new", 9000), span("reply", 16000)]
+        cache = cache_for(spans, [PL, PL, PL, CLOSE], sliding=True)
+        cache["observations"] += cache["observations"][:16]
+        result = compare(spans, cache)
+        self.assertEqual(result["first_predictions"][0]["detected_ms"], 520)
+        self.assertEqual(result["predictions"][0]["detected_ms"], 8020)
+        self.assertEqual(result["predictions"][1]["reason"], "carried")
+        self.assertEqual(result["predictions"][-1]["reason"], "uncertain")
+        spans[1]["channel"] = "mic"
+        self.assertTrue(compare(spans, cache)["predictions"][1]["strong"])
+
+    def test_late_old_preview_cannot_replace_the_final(self):
+        spans = [span("x", 0, 600)]
+        cache = cache_for(spans, [EN], sliding=True)
+        cache["observations"][0].update(scores=PL, ready_ms=630)
+        result = compare(spans, cache)
+        self.assertEqual(result["predictions"], result["first_predictions"])
+        self.assertEqual(result["predictions"][0]["language"], "en")
+
+    def test_conflict_retains_first_observation_but_never_supplies_context(self):
+        spans = [span("x", 0), span("y", 1000)]
+        cache = cache_for(spans, [PL, CLOSE], sliding=True)
+        cache["observations"][0]["scores"] = EN
+        result = compare(spans, cache)
+        self.assertEqual(result["first_predictions"][0]["language"], "en")
+        self.assertTrue(result["predictions"][0]["conflict"])
+        self.assertEqual([r["language"] for r in result["predictions"]], [None, None])
+
+    def test_receipt_not_audio_end_controls_availability(self):
+        spans = [span("a", 0), span("b", 1000, 500), span("c", 1500)]
+        cache = cache_for(spans, [EN, CLOSE, CLOSE])
+        cache["observations"][0]["ready_ms"] = 1501
+        self.assertEqual([r["reason"] for r in compare(spans, cache)["predictions"]],
+                         ["stale", "uncertain", "uncertain"])
+        cache["observations"][0]["ready_ms"] = 1500
+        self.assertEqual(compare(spans, cache)["predictions"][1]["reason"], "exchange")
+
+    def test_excluded_audio_new_meeting_and_simultaneous_sources(self):
+        spans = [span("a", 0, private_dictation=True), span("b", 1000, tags=["muted"]),
+                 span("c", 2000, command=True), span("d", 3000), span("e", 4000),
+                 span("f", 4000, channel="mic"), span("g", 5000), span("h", 6000),
+                 span("i", 7000, meeting="new")]
+        rows = decisions(spans, [PL, PL, PL, CLOSE, EN, PL, CLOSE, EN, CLOSE])
+        self.assertEqual([r["reason"] for r in rows[:4]], ["excluded"] * 3 + ["uncertain"])
+        self.assertIsNone(rows[6]["language"])
+        self.assertIsNone(rows[-1]["language"])
+
+    def test_cache_integrity(self):
+        spans = [span("x", 0)]
+        for change in (dict(id="y"), dict(ready_ms=999), dict(final=False), dict(start_ms=5)):
+            cache = cache_for(spans, [PL])
+            cache["observations"][0].update(change)
+            with self.assertRaises(ValueError):
+                compare(spans, cache)
+        cache = cache_for(spans, [PL])
+        cache["observations"].append(dict(cache["observations"][0], scores=EN))
+        with self.assertRaises(ValueError):
+            compare(spans, cache)
+
+
+if __name__ == "__main__":
+    unittest.main()
