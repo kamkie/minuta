@@ -8,7 +8,7 @@ $python = 'dist/cohere/env/Scripts/python.exe'
 & $python -I -B tests/reference_cohere.py _scratch/pilot/fixture.json _scratch/predicted --runtime dist/cohere --labels _scratch/policy.json
 ```
 
-The first run measures potential benefit with reference language. The second takes independent decisions from #116, keyed by fixture digest and span ID. Each prediction needs `language`, `strong: true` and optionally an absolute `detected_ms`. Missing, late, conflicting or unsupported labels leave AUTO intact. A wrong strong label is tested as supplied. The protected spans and safe context boundaries still come from annotations, so this measures decoder sensitivity under those conditions.
+The first run measures potential benefit with reference language. The second takes independent decisions from #116, keyed by fixture digest and span ID. Each prediction needs `language`, `strong: true` and optionally an absolute `detected_ms`. The experiment retries clearly labeled Polish and English speech. Third-language asides and missing, late, conflicting or unsupported labels leave AUTO intact. A wrong strong Polish or English label is tested as supplied. The protected spans and safe context boundaries still come from annotations, so this measures decoder sensitivity under those conditions.
 
 The replay assumes AUTO starts at span end. A decision received by the end of that measured decode can be used without waiting. The `evidence` counts distinguish arrivals during the span, during AUTO, stale decisions, abstentions and untimed inputs. Untimed labels test quality only. Host load can move this simulated deadline.
 

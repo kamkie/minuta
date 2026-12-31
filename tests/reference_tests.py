@@ -45,7 +45,7 @@ class Cohere(unittest.TestCase):
                   dict(language="en", strong=False), dict(language="en", strong=True, conflict=True),
                   dict(language="pl", strong=True, detected_ms=801)):
             self.assertEqual(retry(span(), p)["text"], "original")
-        for s in (span(end_ms=3000), span(language="mixed"), span(tags=["overlap"])):
+        for s in (span(end_ms=3000), span(language="mixed"), span(language="de"), span(tags=["overlap"])):
             self.assertEqual(retry(s, span(strong=True))["text"], "original")
 
         def failed(*args):

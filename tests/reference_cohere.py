@@ -13,7 +13,7 @@ from reference_replay import arguments, decision, groups, measure, prepare
 
 def safe(s):
     blocked = {"overlap", "mixed", "manual", "conflict", "interruption"}
-    return (s["language"] not in bilingual.UNCLEAR and not blocked.intersection(s.get("tags", []))
+    return (s["language"] in ("pl", "en") and not blocked.intersection(s.get("tags", []))
             and not s.get("manual_speaker")
             and all(name == s["speaker"] for _, _, name in s.get("activity", []))
             and all(name == s["speaker"] for name in s.get("word_speakers", [])))
@@ -84,7 +84,7 @@ def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
     else:
         row["deadline_ms"] = s["end_ms"] + auto_ms
         lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
-        if not lang or lang not in supported:
+        if lang not in ("pl", "en") or lang not in supported:
             return dict(row, status="abstained")
         row["requested_language"] = lang
     try:
