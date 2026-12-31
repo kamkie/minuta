@@ -3015,47 +3015,244 @@ async fn queued_speech_without_an_answer_is_reported_after_stop() {
     }
 }
 
-// The provider names the audio it answers by its level, so the test knows the
-// true source of every caption. Each answer comes in two parts.
+// A provider that names the audio it answers by its level, so the test knows the
+// true source of every caption. Room noise stays below 20. With `only`, all other
+// audio goes unanswered.
+async fn leveled(only: i16, interims: bool) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut level = 0;
+                while let Some(Ok(message)) = ws.next().await {
+                    let Ok(v) = serde_json::from_slice::<Value>(&message.into_data()) else {
+                        continue;
+                    };
+                    let input = &v["realtimeInput"];
+                    if let Some(data) = input["audio"]["data"].as_str() {
+                        let pcm = STANDARD.decode(data).unwrap();
+                        let samples = pcm.as_chunks::<2>().0.iter();
+                        let samples = samples.map(|s| i16::from_le_bytes(*s));
+                        let heard = samples.filter(|s| only == 0 || *s == only).max();
+                        level = level.max(heard.unwrap_or(0));
+                    }
+                    if input["audioStreamEnd"] != true || level < 20 {
+                        continue;
+                    }
+                    if only != 0 {
+                        // An answer takes a moment.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    for part in ["one", "two"] {
+                        let text = format!("Level {level} {part}");
+                        let kinds = ["interimInputTranscription", "inputTranscription"];
+                        for kind in &kinds[usize::from(!interims)..] {
+                            let event = json!({"serverContent":{*kind:{"text":text}}});
+                            let event = Message::Text(event.to_string().into());
+                            if ws.send(event).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    level = 0;
+                }
+            });
+        }
+    });
+    (address, server)
+}
+
+/// Record these phrases, given as start, end and level, over room noise. The
+/// microphone is muted between the two times. Every mute sample arrives `late`
+/// ms after the audio it describes. With `stop`, recording is already over when
+/// Gemini gets the first packet. Otherwise it goes on until these captions exist.
+async fn record(
+    take: &Take,
+    address: String,
+    phrases: &[(u64, u64, i16)],
+    captions: usize,
+    (noise, muted, late, stop): (i16, (u64, u64), u64, bool),
+) {
+    let through = phrases.last().unwrap().1 + 800;
+    let read = std::time::Instant::now();
+    let observe = |ms: u64| {
+        let sample = (
+            read + Duration::from_millis(ms),
+            (muted.0..muted.1).contains(&ms),
+        );
+        let mut c = take.feed.lock().unwrap();
+        if c.observe_mute(ms, Some(sample)) {
+            c.checkpoint(take.dir.path());
+        }
+    };
+    let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
+    let mut tx = Some(tx);
+    let mut send = |ms: u64, last: bool| {
+        let phrase = phrases.iter().find(|p| (p.0..p.1).contains(&ms));
+        let packet = Packet {
+            source: 0,
+            ms,
+            pcm: vec![phrase.map_or(noise, |p| p.2); 1200],
+        };
+        if ms < through {
+            tx.as_ref().unwrap().try_send(packet).unwrap();
+        }
+        if last {
+            tx = None;
+        }
+    };
+    let (dial, _, _) = dialer(vec![Ok(address)], None);
+    let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+    let ws = dial(take.settings.clone(), 0).await.unwrap();
+    let dir = take.dir.path();
+    // The last sample covers the last packet.
+    let steps = (0..through + late + 300).step_by(50);
+    let step = |ms: u64, send: &mut dyn FnMut(u64, bool)| {
+        send(ms, false);
+        if let Some(ms) = ms.checked_sub(late).filter(|ms| ms % 300 == 0) {
+            observe(ms);
+        }
+    };
+    if stop {
+        steps.clone().for_each(|ms| step(ms, &mut send));
+    }
+    let run = async {
+        crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings, &dial)
+            .await
+            .unwrap();
+    };
+    let feed = async {
+        if !stop {
+            for ms in steps {
+                step(ms, &mut send);
+                // Faster than real time, but the stream keeps up.
+                if ms % 150 == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            while take.feed.lock().unwrap().lines.len() < captions {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        send(through, true);
+    };
+    if stop {
+        feed.await;
+        timeout(Duration::from_secs(20), run).await.unwrap();
+    } else {
+        timeout(Duration::from_secs(20), async { tokio::join!(run, feed) })
+            .await
+            .unwrap();
+    }
+    let mut c = take.feed.lock().unwrap();
+    c.observe_mute(through, None);
+    c.checkpoint(dir);
+}
+
+/// Muted, private audio and command, as saved, for every caption of this level.
+fn treated(take: &Take, level: i16) -> Vec<(bool, bool, bool)> {
+    let saved = std::fs::read_to_string(take.dir.path().join("transcript.txt")).unwrap_or_default();
+    let c = take.feed.lock().unwrap();
+    assert_eq!(saved, c.transcript());
+    let words = format!("Level {level} ");
+    let rows = c.turns();
+    let lines = saved.lines().zip(&rows).filter(|l| l.0.contains(&words));
+    lines
+        .map(|(line, row)| {
+            (
+                muted_line(line),
+                row.private_audio,
+                c.command_eligible(row.turn_id),
+            )
+        })
+        .collect()
+}
+
+// Gemini can answer speech that is too faint for the local detector. It answers
+// nothing else here.
+#[tokio::test]
+async fn faint_speech_never_passes_for_the_other_side_of_a_mute() {
+    const LOUD: i16 = 3000;
+    const FAINT: i16 = 30;
+    let mut runs = vec![];
+    for levels in [(FAINT, LOUD), (LOUD, FAINT)] {
+        // Muted during the first or during the second phrase.
+        for first in [true, false] {
+            for noise in [0, 8] {
+                for (late, stop) in [
+                    (0, false),
+                    (300, false),
+                    (900, false),
+                    (0, true),
+                    (300, true),
+                ] {
+                    runs.push(async move {
+                        let take = Take::new("gemini-transcribe-live-1");
+                        let (address, server) = leveled(FAINT, late == 300).await;
+                        let muted = if first { (0, 2400) } else { (2400, 9000) };
+                        let phrases = [(800, 1800, levels.0), (3200, 4200, levels.1)];
+                        record(&take, address, &phrases, 2, (noise, muted, late, stop)).await;
+                        server.abort();
+                        let case = format!("{levels:?} {first} {noise} {late} {stop}");
+                        let private = first == (levels.0 == FAINT);
+                        let rows = treated(&take, FAINT);
+                        assert_eq!(rows.len(), 2, "{case}");
+                        for row in rows {
+                            if stop {
+                                // One session, so the answer may be about either.
+                                assert_eq!(row, (true, true, false), "{case}");
+                            } else if late < 900 {
+                                // The second caption can end a moment after the mute began,
+                                // so its audio may be kept private as well.
+                                assert_eq!(row.0, private, "{case}");
+                                assert!(row.1 >= private, "{case}");
+                                // Unmuted before the answer to a faint command.
+                                let unsure = first && noise > 0;
+                                assert!(row.2 == private || unsure && !row.2, "{case}");
+                            } else {
+                                // Sent before the sample. Held back when in doubt.
+                                assert!(row.0 >= private && row.1 >= private, "{case}");
+                                assert!(row.2 <= private, "{case}");
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    futures_util::future::join_all(runs).await;
+}
+
+// Room noise is sent on both sides of every mute and must not hide anything.
+#[tokio::test]
+async fn room_noise_does_not_hide_ordinary_speech_or_commands_around_a_mute() {
+    let mut runs = vec![];
+    for (late, interims) in [(0, false), (150, true), (300, false)] {
+        runs.push(async move {
+            let take = Take::new("gemini-transcribe-live-1");
+            let (address, server) = leveled(0, interims).await;
+            let phrases = [(800, 1800, 3000), (4000, 5000, 4000), (8000, 9000, 5000)];
+            record(&take, address, &phrases, 6, (8, (2700, 6000), late, false)).await;
+            server.abort();
+            for (level, muted) in [(3000, false), (4000, true), (5000, false)] {
+                let rows = treated(&take, level);
+                assert_eq!(rows, [(muted, muted, muted); 2], "{level} {late}");
+            }
+            let c = take.feed.lock().unwrap();
+            assert_eq!(c.recognition_warning(false), None);
+        });
+    }
+    futures_util::future::join_all(runs).await;
+}
+
+// Each answer comes in two parts.
 #[tokio::test]
 async fn queued_mute_changes_open_separate_gemini_sessions() {
     for interims in [false, true] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("ws://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            loop {
-                let (tcp, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-                    let mut level = 0;
-                    while let Some(Ok(message)) = ws.next().await {
-                        let Ok(v) = serde_json::from_slice::<Value>(&message.into_data()) else {
-                            continue;
-                        };
-                        let input = &v["realtimeInput"];
-                        if let Some(data) = input["audio"]["data"].as_str() {
-                            let pcm = STANDARD.decode(data).unwrap();
-                            let samples = pcm.as_chunks::<2>().0.iter();
-                            let loudest = samples.map(|s| i16::from_le_bytes(*s)).max();
-                            level = level.max(loudest.unwrap());
-                        }
-                        if input["audioStreamEnd"] != true || level == 0 {
-                            continue;
-                        }
-                        for part in ["one", "two"] {
-                            let text = format!("Level {level} {part}");
-                            let kinds = ["interimInputTranscription", "inputTranscription"];
-                            for kind in &kinds[usize::from(!interims)..] {
-                                let event = json!({"serverContent":{*kind:{"text":text}}});
-                                let event = Message::Text(event.to_string().into());
-                                ws.send(event).await.unwrap();
-                            }
-                        }
-                        level = 0;
-                    }
-                });
-            }
-        });
+        let (address, server) = leveled(0, interims).await;
         let take = Take::new("gemini-transcribe-live-1");
         {
             let mut c = take.feed.lock().unwrap();
