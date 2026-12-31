@@ -407,7 +407,7 @@ pub(super) fn apply(
     ledger: &Ledger,
     base: u64,
     op: BoardOp,
-    undo: &mut Option<(usize, Topic)>,
+    undo: &mut Option<Topic>,
 ) -> Op {
     match op {
         BoardOp::CreateTopic { title, summary } => {

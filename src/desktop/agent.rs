@@ -43,7 +43,9 @@ struct Editor {
 
 #[derive(Default)]
 pub(super) struct AgentLive {
-    steering: bool,
+    // Dropping the sender releases a final hint that arrived before the
+    // desktop processed the steer acknowledgment.
+    pub(super) steering: Option<tokio::sync::watch::Sender<()>>,
     // The server would not add input to the turn of this request.
     refused: Option<u64>,
     editor: Option<Editor>,
@@ -373,7 +375,10 @@ impl Desktop {
         let request = s.active.get("memory").map(|tag| tag.request_id);
         let Some(live) = &s.drafts.agent else { return };
         // Automatic Q&A refreshes and newly heard questions belong to a normal batch.
-        if !s.hint_requested || live.steering || live.refused == request && request.is_some() {
+        if !s.hint_requested
+            || live.steering.is_some()
+            || live.refused == request && request.is_some()
+        {
             return;
         }
         let Some(agent) = self
@@ -395,9 +400,6 @@ impl Desktop {
             self.session.hint_run = previous;
             return;
         };
-        if let Some(run) = &previous {
-            run.discard(&mut self.hints);
-        }
         guidance["live_hints"] = json!(true);
         let interim = guidance["interim"].as_str().unwrap_or_default().to_owned();
         let now = self.ms();
@@ -409,10 +411,13 @@ impl Desktop {
                 self.session.latest_change_ms,
             );
         }
+        // The original run still owns its previews while Codex decides.
+        // Dismissals and pins during that wait belong to it too.
+        let mut next = std::mem::replace(&mut self.session.hint_run, previous);
         let batch = self.orientation().unwrap_or_default();
         self.log_fields(json!({"kind":"agent_steer","request_id":request}));
         if let Some(live) = &mut self.session.drafts.agent {
-            live.steering = true;
+            live.steering = Some(tokio::sync::watch::Sender::new(()));
         }
         let generation = self.generation;
         self.task(
@@ -424,19 +429,27 @@ impl Desktop {
                     return;
                 }
                 let accepted = accepted.unwrap_or_default();
-                let running = v.streams.contains_key("memory");
+                let running = request.is_some()
+                    && request == v.session.active.get("memory").map(|tag| tag.request_id);
                 if let Some(live) = &mut v.session.drafts.agent {
-                    live.steering = false;
+                    live.steering = None;
                     live.refused = request.filter(|_| !accepted);
                 }
                 if accepted {
+                    if running {
+                        if let Some(run) = v.session.hint_run.take() {
+                            run.discard(&mut v.hints);
+                            if let Some(next) = &mut next {
+                                next.prior.retain(|(id, _)| !run.preview.contains(id));
+                                next.dismissed_during.extend(run.dismissed_during);
+                            }
+                        }
+                        v.session.hint_run = next;
+                    }
                     v.session.queued.remove("memory");
                     return;
                 }
                 // The next batch answers it.
-                if running {
-                    v.session.hint_run = previous;
-                }
                 v.session.hint_requested |= kept.0;
                 v.session.voice_hint = kept.1;
                 v.session.priority = kept.2;

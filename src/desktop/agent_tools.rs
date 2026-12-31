@@ -202,7 +202,7 @@ pub(super) struct Outcome {
     pub reply: Value,
     /// Topics or hints changed and need saving.
     pub board: bool,
-    pub undo_status: Option<(usize, crate::store::Topic)>,
+    pub undo_status: Vec<crate::store::Topic>,
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
     pub transcript_changes: Vec<TranscriptTurn>,
@@ -565,9 +565,7 @@ impl Engine {
                     engine.board.fresh(key, base)?;
                 }
             }
-            if undo.is_some() {
-                out.undo_status = undo;
-            }
+            out.undo_status.extend(undo);
             current = next;
             if let Some(name) = name {
                 let id = result["question_id"]

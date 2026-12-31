@@ -40,6 +40,12 @@ pub(super) enum Split {
     Tools,
     Live,
 }
+#[derive(Clone)]
+pub(super) enum TopicUndo {
+    Removed(usize, Box<store::Topic>),
+    Status(Vec<store::Topic>),
+}
+
 #[derive(Default)]
 pub(super) struct MeetingSession {
     pub mode: Option<Mode>,
@@ -101,7 +107,7 @@ pub(super) struct MeetingSession {
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
     pub expanded_covered: Option<String>,
-    pub undo_topic: Option<(usize, store::Topic, bool)>,
+    pub undo_topic: Option<TopicUndo>,
     pub ignored: Vec<String>,
     pub learned: Vec<(&'static str, String)>,
     pub undone: Option<A>,
@@ -829,31 +835,40 @@ impl Desktop {
                 self.commit_topics(next, cx)?;
             }
             A::UndoTopic => {
-                if let Some((index, old, removed)) = self.session.undo_topic.clone() {
+                if let Some(undo) = self.session.undo_topic.clone() {
                     let mut current = self.topics.clone();
-                    if removed {
-                        if !current
-                            .topics
-                            .iter()
-                            .any(|t| hint_key(&t.title) == hint_key(&old.title))
-                        {
-                            if let Some(list) = current.memory["removed"].as_array_mut() {
-                                list.retain(|v| v.as_str() != Some(&hint_key(&old.title)));
+                    match undo {
+                        TopicUndo::Removed(index, old) => {
+                            if !current
+                                .topics
+                                .iter()
+                                .any(|t| hint_key(&t.title) == hint_key(&old.title))
+                            {
+                                if let Some(list) = current.memory["removed"].as_array_mut() {
+                                    list.retain(|v| v.as_str() != Some(&hint_key(&old.title)));
+                                }
+                                current.topics.insert(index.min(current.topics.len()), *old);
                             }
-                            current.topics.insert(index.min(current.topics.len()), old);
                         }
-                    } else if let Some(topic) = current.topics.iter_mut().find(|t| {
-                        if let Some(id) = old.fields.get("id") {
-                            t.fields.get("id") == Some(id)
-                        } else {
-                            t.title == old.title
-                        }
-                    }) {
-                        topic.status = old.status;
-                        if let Some(value) = old.fields.get("manual") {
-                            topic.fields.insert("manual".into(), value.clone());
-                        } else {
-                            topic.fields.remove("manual");
+                        TopicUndo::Status(previous) => {
+                            // A command can touch one topic twice. Unwind in reverse
+                            // and leave all intervening evidence and titles intact.
+                            for old in previous.into_iter().rev() {
+                                if let Some(topic) = current.topics.iter_mut().find(|t| {
+                                    if let Some(id) = old.fields.get("id") {
+                                        t.fields.get("id") == Some(id)
+                                    } else {
+                                        t.title == old.title
+                                    }
+                                }) {
+                                    topic.status = old.status;
+                                    if let Some(value) = old.fields.get("manual") {
+                                        topic.fields.insert("manual".into(), value.clone());
+                                    } else {
+                                        topic.fields.remove("manual");
+                                    }
+                                }
+                            }
                         }
                     }
                     self.commit_topics(current, cx)?;
@@ -873,7 +888,7 @@ impl Desktop {
                 removed.push(json!(hint_key(&item.title)));
                 updated.memory["removed"] = json!(removed);
                 self.commit_topics(updated, cx)?;
-                self.session.undo_topic = Some((i, item, true));
+                self.session.undo_topic = Some(TopicUndo::Removed(i, Box::new(item)));
                 self.session.selected = None;
             }
             A::ToggleCovered(n) => {

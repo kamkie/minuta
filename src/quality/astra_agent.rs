@@ -949,6 +949,12 @@ impl Agent {
         std::mem::take(&mut self.watch.lock().skipped)
     }
 
+    /// Captions that accepted updates answered. An urgent request can add some
+    /// that were not in the batch.
+    pub fn covered(&self) -> BTreeSet<u64> {
+        self.watch.lock().covered.keys().copied().collect()
+    }
+
     /// Stop the running turn. What it had already said stays in the thread.
     pub fn skip(&self, answer: bool) -> bool {
         let mut state = self.watch.lock();
@@ -1749,6 +1755,13 @@ impl Agent {
                 &mut message,
                 "Refresh requested",
                 "The user asks to refresh the notes. Check the board and the note against the meeting so far and fix what is missing or wrong.",
+            );
+        }
+        if message.is_empty() && delta["state"]["note_due"] == true {
+            section(
+                &mut message,
+                "Working note review",
+                "Bring the note up to date with the captions since the last note review and any changes to personal notes or settings.",
             );
         }
         if message.is_empty() {

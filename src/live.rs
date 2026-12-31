@@ -64,31 +64,73 @@ pub struct MuteHistory {
     labels: BTreeMap<u64, String>,
     pending: BTreeMap<u64, String>,
     doubts: BTreeMap<u64, Doubt>,
+    // From the last muted sample until it was known that the mute had ended or
+    // that the signal was lost.
+    unclear: Vec<(u64, u64)>,
 }
-/// Everything that one microphone caption may have come from, for a provider
+/// All speech that one microphone caption may have come from, for a provider
 /// that does not say which speech it answers.
+#[derive(Default)]
 pub struct Doubt {
     pub ranges: Vec<(u64, u64)>,
-    /// Some of it waited in the queue and reached the provider faster than spoken.
-    pub queued: bool,
+    // Muted and command as last published. Later evidence can change both.
+    shown: (bool, bool),
+}
+impl From<Vec<(u64, u64)>> for Doubt {
+    fn from(ranges: Vec<(u64, u64)>) -> Self {
+        Self {
+            ranges,
+            ..Self::default()
+        }
+    }
 }
 impl MuteHistory {
+    fn touches(&self, start: u64, end: u64) -> bool {
+        let i = self.intervals.partition_point(|&(from, _)| from < end);
+        i > 0 && self.intervals[i - 1].1.saturating_add(50) > start
+            || self.unclear.iter().any(|&(a, b)| a < end && b > start)
+    }
+    // The microphone is muted, but no sample confirms it through the end yet.
+    fn awaits(&self, start: u64, end: u64) -> bool {
+        self.state == Some(true)
+            && self.intervals.last().is_some_and(|&(from, through)| {
+                end > through
+                    && (start >= from.saturating_add(600) || start >= through.saturating_add(50))
+            })
+    }
     // Muted speech may be behind this caption, and so may ordinary speech.
-    fn uncertain(&self, start: u64) -> Option<&Doubt> {
-        let muted = |&(a, b): &(u64, u64)| {
-            let mut intervals = self.intervals.iter();
-            intervals.any(|&(from, through)| from < b && through.saturating_add(50) > a)
-        };
-        self.doubts
-            .get(&start)
-            .filter(|_| !self.labels.contains_key(&start))
-            .filter(|d| d.ranges.iter().any(muted))
-            .filter(|d| !d.ranges.iter().all(|&(a, b)| self.covers(a, b)))
+    fn uncertain(&self, start: u64) -> bool {
+        !self.labels.contains_key(&start)
+            && self.doubts.get(&start).is_some_and(|d| {
+                d.ranges.iter().any(|&(a, b)| self.touches(a, b))
+                    && !d.ranges.iter().all(|&(a, b)| self.covers(a, b))
+            })
+    }
+    pub(crate) fn muted_at(&self, ms: u64) -> bool {
+        let last = self.intervals.last();
+        self.state == Some(true) && last.is_some_and(|&(from, _)| ms >= from)
+            || self.touches(ms, ms + 1)
+    }
+    /// Whether speech at this point should not share a Gemini session with the
+    /// speech already sent. A later answer could not be told apart.
+    pub(crate) fn divides(&self, sent: &[(u64, u64)], ms: u64) -> bool {
+        if sent.is_empty() {
+            return false;
+        }
+        let muted = self.muted_at(ms);
+        if sent
+            .iter()
+            .all(|&(a, b)| self.covers(a, b) || self.awaits(a, b))
+        {
+            return !muted;
+        }
+        muted || sent.iter().any(|&(a, b)| self.touches(a, b))
     }
     // Only extend the covered audio interval on a new UIA sample. Missing
     // samples, a paused clock or an unreadable control break continuity.
     fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
         let Some((at, muted)) = sample else {
+            self.lose(ms);
             self.state = None;
             self.read = None;
             return;
@@ -109,11 +151,22 @@ impl MuteHistory {
             {
                 *end = ms;
             } else {
+                self.lose(ms);
                 self.intervals.push((ms, ms));
             }
         }
+        if !muted {
+            self.lose(ms);
+        }
         self.state = Some(muted);
         self.read = Some(at);
+    }
+    fn lose(&mut self, ms: u64) {
+        if self.state == Some(true)
+            && let Some(&(_, through)) = self.intervals.last()
+        {
+            self.unclear.push((through, ms.max(through)));
+        }
     }
     fn covers(&self, start: u64, end: u64) -> bool {
         let i = self
@@ -396,6 +449,9 @@ fn authorization(s: &Settings) -> Result<HeaderValue> {
     auth.set_sensitive(true);
     Ok(auth)
 }
+pub(crate) fn direct() -> Dial {
+    Arc::new(|s, source| Box::pin(async move { connect(&s, source).await }))
+}
 async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
     if s.model.starts_with("gemini-") {
         return crate::gemini::connect(s).await;
@@ -462,7 +518,7 @@ pub fn open(s: &Settings, mic: bool, system: bool, since: std::time::Instant) ->
         session(s, 0)?;
         authorization(s)?;
     }
-    let dial: Dial = Arc::new(|s, source| Box::pin(async move { connect(&s, source).await }));
+    let dial = direct();
     Ok([mic, system]
         .into_iter()
         .enumerate()
@@ -749,7 +805,7 @@ impl Captions {
                 }
                 row.audio_file.clone_from(&self.audio_file);
                 row.private_audio = self.private
-                    || source == 0 && self.mute.uncertain(start).is_some()
+                    || source == 0 && self.mute.uncertain(start)
                     || source == 0
                         && self.spans.get(&(start, source)).is_some_and(|&(end, _)| {
                             self.mute
@@ -775,9 +831,6 @@ impl Captions {
         sample: Option<(std::time::Instant, bool)>,
     ) -> bool {
         self.mute.observe(ms, sample);
-        if self.mute.pending.is_empty() {
-            return false;
-        }
         let mut changed = false;
         for (start, line) in std::mem::take(&mut self.mute.pending) {
             if self.awaiting_mute(start) {
@@ -785,6 +838,18 @@ impl Captions {
             } else {
                 self.commit_line((start, 0), line);
                 changed = true;
+            }
+        }
+        // A sample can also describe the moments before a published caption.
+        let recent = |d: &Doubt| d.ranges.iter().any(|r| r.1.saturating_add(2000) >= ms);
+        let doubts = self.mute.doubts.iter();
+        let starts: Vec<_> = doubts.filter(|(_, d)| recent(d)).map(|d| *d.0).collect();
+        for start in starts {
+            let shown = (self.mic_label(start) == MUTED, self.may_command(start));
+            if let Some(doubt) = self.mute.doubts.get_mut(&start)
+                && std::mem::replace(&mut doubt.shown, shown) != shown
+            {
+                changed |= self.lines.contains_key(&(start, 0));
             }
         }
         if changed {
@@ -802,21 +867,24 @@ impl Captions {
             || self.mute.labels.contains_key(&previous)
     }
     fn awaiting_mute(&self, start: u64) -> bool {
-        self.mute.state == Some(true)
-            && self.mute.intervals.last().is_some_and(|&(from, through)| {
-                start >= from.saturating_add(600)
-                    && self
-                        .spans
-                        .get(&(start, 0))
-                        .is_some_and(|&(end, _)| end > through)
-            })
+        let span = self.spans.get(&(start, 0));
+        span.is_some_and(|&(end, _)| {
+            self.mute.state == Some(true)
+                && self.mute.intervals.last().is_some_and(|&(from, through)| {
+                    start >= from.saturating_add(600) && end > through
+                })
+        }) || self
+            .mute
+            .doubts
+            .get(&start)
+            .is_some_and(|d| d.ranges.iter().any(|&(a, b)| self.mute.awaits(a, b)))
     }
     pub(crate) fn mic_label(&self, start: u64) -> &str {
         if let Some(label) = self.mute.labels.get(&start) {
             return label;
         }
         // Words that may have been spoken while muted stay out of the analysis.
-        if self.spoken_muted(start) || self.mute.uncertain(start).is_some() {
+        if self.spoken_muted(start) || self.mute.uncertain(start) {
             MUTED
         } else {
             LABELS[0]
@@ -827,17 +895,21 @@ impl Captions {
             .get(&(start, 0))
             .is_some_and(|&(end, _)| self.mute.covers(start, end))
     }
-    // Queued speech of unknown origin is private, but it is not a command.
+    // Speech of unknown origin is private, but it is not a command.
     fn may_command(&self, start: u64) -> bool {
         !self.mute.labels.contains_key(&start)
             && self.spoken_muted(start)
-            && self.mute.uncertain(start).is_none_or(|d| !d.queued)
+            && !self.mute.uncertain(start)
     }
     fn take_doubt(&mut self, start: u64, source: usize) {
         if source == 0
             && let Some(doubt) = self.gemini_doubt.take()
         {
             self.mute.doubts.insert(start, doubt);
+            let shown = (self.mic_label(start) == MUTED, self.may_command(start));
+            if let Some(doubt) = self.mute.doubts.get_mut(&start) {
+                doubt.shown = shown;
+            }
         }
     }
     pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
@@ -1645,6 +1717,15 @@ pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u
     c.partial.insert((source, String::new()), text.to_owned());
 }
 
+pub fn recover_last_preview(feed: &Feed, dir: &std::path::Path, source: usize) {
+    let span = feed.lock().unwrap().gemini_preview[source];
+    if let Some((start, end)) = span
+        && recover_gemini_preview(feed, dir, source, start, end)
+    {
+        crate::diagnostics::speech(dir, "speech_recovered", source, end, true);
+    }
+}
+
 pub fn unanswered(feed: &Feed, source: usize) {
     feed.lock().unwrap().health[source].gap = Some(crate::i18n::tr(
         "Gemini did not return all of the speech. The transcript may have a gap.",
@@ -1653,7 +1734,7 @@ pub fn unanswered(feed: &Feed, source: usize) {
 }
 
 pub fn gemini_timestamp(c: &Captions, source: usize, mut ms: u64) -> u64 {
-    while c.lines.contains_key(&(ms, source)) {
+    while c.lines.contains_key(&(ms, source)) || source == 0 && c.mute.pending.contains_key(&ms) {
         ms += 1;
     }
     ms
@@ -2170,8 +2251,8 @@ pub async fn run(
                         while let Some(ws) = session.take() {
                             let started = Instant::now();
                             let result = if gemini {
-                                crate::gemini::stream(ws, i, &mut packets, &f, &dir, s.clone())
-                                    .await
+                                let s = s.clone();
+                                crate::gemini::stream(ws, i, &mut packets, &f, &dir, s, &dial).await
                             } else {
                                 stream(ws, i, &mut packets, &f, &dir, s.clone()).await
                             };
@@ -2427,7 +2508,7 @@ async fn recognize(
     } else {
         let ws = connect(&settings, 0).await.map_err(|e| e.message)?;
         if settings.model.starts_with("gemini-") {
-            crate::gemini::stream(ws, 0, rx, feed, temp.path(), updates).await
+            crate::gemini::stream(ws, 0, rx, feed, temp.path(), updates, &direct()).await
         } else {
             stream(ws, 0, rx, feed, temp.path(), updates).await
         }
