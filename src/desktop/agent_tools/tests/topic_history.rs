@@ -714,3 +714,59 @@ fn open_question_updates_keep_known_parts_on_both_topics() {
         }
     }
 }
+
+fn revise_folded_question(reword: bool) {
+    let old = "When was the vally settled?";
+    let mut live = aligned(&[old, "In the 940s"]);
+    let [a, b] = topics(&mut live);
+    let ids = [&a, &b].map(|topic| ask(&mut live, topic, old, "year", 1));
+    if reword {
+        for id in &ids {
+            apply(
+                &mut live,
+                json!({"op":"update_question","question_id":id,"state":"partial","known":"In the 940s",
+                "gaps":["Exact year"],"answer_turn_id":2,"answer_quote":"In the 940s"}),
+            );
+        }
+    }
+    merge_topics(&mut live, &a, &b);
+    let text = if reword {
+        "Where was it settled?"
+    } else {
+        "When was the valley settled?"
+    };
+    live.rows[0].edit_wording(text.into());
+    let mut op =
+        json!({"op":"revise_source","topic_id":b,"question_id":ids[1],"turn_id":1,"quote":text});
+    if reword {
+        op["text"] = json!(text);
+    } else {
+        op["reanchor"] = json!(true);
+    }
+    apply(&mut live, op);
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    let notes = reload_and_export(&mut live);
+    for topic in [&a, &b] {
+        let card = live.topic(topic);
+        let q = &card.questions[0];
+        assert_eq!(q.state, AnswerState::Open);
+        assert!(q.answer.is_none() && q.known.is_empty() && q.gaps.is_empty());
+        assert_eq!(q.sources.len(), 1);
+        assert_eq!(q.sources[0]["quote"], text);
+        assert_eq!(card.fields["evidence"]["quote"], text);
+        assert_eq!(card.fields["timeline"][0]["quote"], text);
+        assert_eq!(card.related[0].quote, text);
+    }
+    assert!(!notes.contains("  - Exact year"), "{notes}");
+}
+
+#[test]
+fn folded_reanchor_replaces_the_quote_on_its_original_turn() {
+    revise_folded_question(false);
+}
+
+#[test]
+fn folded_rewording_retires_the_answer_to_the_previous_question() {
+    revise_folded_question(true);
+}

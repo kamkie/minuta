@@ -450,18 +450,33 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         if reasked {
             original.text.clone_from(&current.text);
         }
+        let mut reanchors = Vec::new();
         for proof in &current.sources {
-            if !before
+            // A corrected quote replaces the shared source at its own turn.
+            // Only a new asking turn extends the question's source list.
+            let same_turn =
+                |s: &Value| proof["turn_id"].is_u64() && proof["turn_id"] == s["turn_id"];
+            if let Some(prior) = before.sources.iter().find(|s| same_turn(s)) {
+                if !history::same(prior, proof)
+                    && let Some(s) = original
+                        .sources
+                        .iter_mut()
+                        .find(|s| history::same(s, prior))
+                {
+                    s.clone_from(proof);
+                    reanchors.push((prior, proof));
+                }
+            } else if !original
                 .sources
                 .iter()
-                .chain(&original.sources)
-                .any(|s| history::same(s, proof))
+                .chain(&before.sources)
+                .any(|s| same_turn(s) || history::same(s, proof))
             {
                 original.sources.push(proof.clone());
                 reasked = true;
             }
         }
-        if !changed && !reasked {
+        if !changed && !reasked && reanchors.is_empty() {
             continue;
         }
         questions.insert(current.question_id.clone(), original.question_id.clone());
@@ -476,6 +491,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             original.gaps.clone_from(&current.gaps);
         }
         history::return_question(&mut source, i, original);
+        for (prior, proof) in reanchors {
+            if let (Some(old), Some(new)) = (prior["quote"].as_str(), proof["quote"].as_str()) {
+                conversation::revise_source(&mut source, proof, old, Some(new), false);
+            }
+        }
     }
     // An unnumbered question lent the source's ID gets its own one later.
     for q in &mut dest.questions {

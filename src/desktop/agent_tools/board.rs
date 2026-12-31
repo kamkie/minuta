@@ -743,6 +743,9 @@ pub(super) fn apply(
                         .iter()
                         .position(|q| q.question_id == *key && q.pending())
                         .ok_or_else(|| Reject::invalid("unknown_open_question", ""))?;
+                    if text.as_ref().is_some_and(|t| *t != item.questions[n].text) {
+                        merge::history::withdraw_answer(item, n);
+                    }
                     let q = &mut item.questions[n];
                     let source = q
                         .sources
@@ -776,10 +779,7 @@ pub(super) fn apply(
                         {
                             changed = true;
                             q.text.clone_from(text);
-                            q.state = AnswerState::Open;
-                            q.answer = None;
-                            q.gaps.clear();
-                            q.known.clear();
+                            q.withdraw();
                         }
                     }
                     old
