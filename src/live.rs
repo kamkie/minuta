@@ -1806,7 +1806,7 @@ pub fn local_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u6
 impl Captions {
     // A successful continuation can claim part of the preceding playback
     // clip. Keep the listener's split if it already selected that clip.
-    fn claim_playback_tail(&mut self, start: u64, source: usize) {
+    fn claim_playback_tail(&mut self, start: u64, source: usize) -> u64 {
         if source == 1
             && let Some((previous, end)) = self.playback_tail.take()
             && previous < start
@@ -1821,7 +1821,7 @@ impl Captions {
                 if let Some(span) = self.spans.remove(&(start, 1)) {
                     self.spans.insert((end, 1), span);
                 }
-                return;
+                return end;
             }
             span.0 = start;
             if self.listener_playback_end == self.offset_ms + end {
@@ -1829,7 +1829,21 @@ impl Captions {
                     .insert(self.offset_ms + start, self.offset_ms + end);
             }
         }
+        start
     }
+}
+
+// Make the provisional span and its marker visible under the same lock.
+pub(crate) fn local_playback_tail(
+    feed: &Feed,
+    dir: &std::path::Path,
+    start: u64,
+    end: u64,
+    text: &str,
+) {
+    let mut c = feed.lock().unwrap();
+    let owner = commit_local(&mut c, dir, 1, start, end, text, true);
+    c.playback_tail = Some((owner, end));
 }
 
 pub fn local_final(
@@ -1841,22 +1855,45 @@ pub fn local_final(
     text: &str,
     ended: bool,
 ) {
-    let mut c = feed.lock().unwrap();
+    commit_local(
+        &mut feed.lock().unwrap(),
+        dir,
+        source,
+        start,
+        end,
+        text,
+        ended,
+    );
+}
+
+fn commit_local(
+    c: &mut Captions,
+    dir: &std::path::Path,
+    source: usize,
+    start: u64,
+    end: u64,
+    text: &str,
+    ended: bool,
+) -> u64 {
     c.gemini_preview[source] = None;
     c.partial.remove(&(source, String::new()));
     c.stable[source] = 0;
     if text.is_empty() {
-        return;
+        if source == 1 {
+            c.playback_tail = None;
+        }
+        return start;
     }
     c.spans.insert((start, source), (end, 0));
     c.insert_language(start, source, text, None);
-    c.claim_playback_tail(start, source);
+    let start = c.claim_playback_tail(start, source);
     c.defer_turn = if ended {
         None
     } else {
         c.turns.get(&(start, source)).map(|row| row.turn_id)
     };
     c.checkpoint(dir);
+    start
 }
 pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u64) {
     let mut c = feed.lock().unwrap();
@@ -1903,6 +1940,9 @@ pub fn recover_gemini_preview(
         .remove(&(source, String::new()))
         .filter(|s| s.chars().any(char::is_alphanumeric))
     else {
+        if source == 1 {
+            c.playback_tail = None;
+        }
         return false;
     };
     let key = (start, source);

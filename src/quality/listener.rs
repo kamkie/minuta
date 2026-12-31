@@ -101,7 +101,7 @@ fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, Opti
         .filter(|s| s.meeting.id == id)
         .map(|s| (s.feed.clone(), s.audio_file.clone()));
     if let Some((feed, file)) = live {
-        let turns = astra::rolling::snapshot(&feed.lock().unwrap(), &file, u64::MAX)?;
+        let turns = astra::rolling::listener_snapshot(&feed.lock().unwrap(), &file)?;
         return Ok((turns, Some(feed)));
     }
     if *app.processing.lock().unwrap() {
@@ -685,7 +685,7 @@ mod tests {
     }
 
     fn snapshot(feed: &Feed) -> Vec<Turn> {
-        astra::rolling::snapshot(&feed.lock().unwrap(), "audio.wav", u64::MAX).unwrap()
+        astra::rolling::listener_snapshot(&feed.lock().unwrap(), "audio.wav").unwrap()
     }
 
     #[tokio::test]
@@ -710,8 +710,7 @@ mod tests {
         }
         assert_eq!(crate::recording::duration_ms(&path).unwrap(), 8000);
         let feed = Feed::default();
-        live::local_final(&feed, dir.path(), 1, 50, 8050, "Done.", true);
-        feed.lock().unwrap().playback_tail = Some((50, 8050));
+        live::local_playback_tail(&feed, dir.path(), 50, 8050, "Done.");
         let first = feed.lock().unwrap().turns()[0].turn_id;
         let pending = std::sync::atomic::AtomicBool::new(false);
         for (limit, available) in [(0, false), (1, false), (0, true), (1, true)] {
@@ -785,8 +784,7 @@ mod tests {
         writer.finalize().unwrap();
         let feed = Feed::default();
         feed.lock().unwrap().languages = vec!["pl".into()];
-        live::local_final(&feed, dir.path(), 1, 0, 8000, "Done.", true);
-        feed.lock().unwrap().playback_tail = Some((0, 8000));
+        live::local_playback_tail(&feed, dir.path(), 0, 8000, "Done.");
         live::local_final(&feed, dir.path(), 1, 7600, 8200, "모두", true);
         let rows = feed.lock().unwrap().turns();
         assert_eq!(rows.len(), 1);
@@ -830,8 +828,7 @@ mod tests {
 
             let feed = Feed::default();
             feed.lock().unwrap().offset_ms = 5000;
-            live::local_final(&feed, dir.path(), 1, 0, 8000, "Done.", true);
-            feed.lock().unwrap().playback_tail = Some((0, 8000));
+            live::local_playback_tail(&feed, dir.path(), 0, 8000, "Done.");
             let first = BTreeSet::from([feed.lock().unwrap().turns()[0].turn_id]);
             let selected = snapshot(&feed);
             let pending = std::sync::atomic::AtomicBool::new(false);
