@@ -190,6 +190,30 @@ class Scoring(unittest.TestCase):
         report = replay.score(rows[1:], predictions[1:])["eval/synthetic"]["all"]
         self.assertEqual(report["false_switches"], 0)
 
+    def test_target_window_keeps_next_exchange_errors_out_of_switch_direction(self):
+        rows = fixture(span("q", 1000, 1500, "en", switch_from="pl", text="What happened?"),
+                       span("a", 1500, 2000, "en", text="Nothing."),
+                       span("p", 2000, 4000, switch_from="en", text="Dziś mamy nowe dane."))
+        results = [dict(id="q", text="What happened?"), dict(id="a", text="Nothing."), dict(id="p", text="")]
+        groups = replay.score(rows, results)["eval/synthetic"]
+        english = groups["direction/pl-en"]
+        self.assertEqual(english["first_3s"]["wer"], 4/7)
+        self.assertEqual(english["first_3s_target"]["words"], 3)
+        self.assertEqual(english["first_3s_target"]["errors"], 0)
+        self.assertEqual(groups["direction/en-pl"]["first_3s_target"]["errors"], 4)
+
+    def test_target_window_clips_overlap_and_ignores_other_languages(self):
+        rows = fixture(span("q", 0, 2000, "en", switch_from="pl",
+                            words=[["First", 0, 500], ["second", 1000, 1400]]),
+                       span("d", 300, 600, "de", channel="mic", text="Ja"),
+                       span("p", 1000, 1500, switch_from="en", channel="mic", text="Tak"))
+        predictions = [dict(id="q", words=[["First", 10, 450], ["wrong", 1000, 1430]]),
+                       dict(id="d", text=""), dict(id="p", text="")]
+        report = replay.score(rows, predictions)["eval/synthetic"]["direction/pl-en"]
+        self.assertEqual(report["first_3s"]["wer"], 3/4)
+        self.assertEqual(report["first_3s_target"]["words"], 1)
+        self.assertEqual(report["first_3s_target"]["errors"], 0)
+
     def test_auto_missing_labels_and_untimed_partial_rows(self):
         rows = fixture(span("a", 0, 5000, "en", switch_from="pl", first_reply=True,
                             words=[["Sure.", 0, 400], ["Yes.", 3200, 3700]]))

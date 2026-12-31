@@ -248,12 +248,15 @@ def events(rows, found):
             if label != target and label != (previous or s.get("switch_from")):
                 counts["false_switches"] += 1
             previous = label
-        first = Counter()
+        first, first_target = Counter(), Counter()
         delay = None
         if "switch_from" in s:
             counts.update(switches=1)
             start = s["start_ms"]
             stop = start + 3000
+            limit = limits[i]
+            cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
+            target_stop = min(stop, cutoff)
             # Include both channels and any simultaneous speech already in progress.
             j = i
             while j and rows[j-1]["start_ms"] > start - 8000:
@@ -261,11 +264,15 @@ def events(rows, found):
             while j < len(rows) and rows[j]["start_ms"] < stop:
                 other = rows[j]
                 if other["end_ms"] > start:
-                    first.update(word_score(other, found.get(other["id"], {}), start, stop))
+                    result = found.get(other["id"], {})
+                    window = word_score(other, result, start, stop)
+                    first.update(window)
+                    if other["language"] == target and max(start, other["start_ms"]) < target_stop:
+                        if target_stop < stop:
+                            window = word_score(other, result, start, target_stop)
+                        first_target.update(window)
                 j += 1
             # Grade labels on the target exchange independently of when they arrived.
-            limit = limits[i]
-            cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
             hits = []
             for j in range(i, limit):
                 other = rows[j]
@@ -281,7 +288,7 @@ def events(rows, found):
                     delay = arrival - start
                     counts["late" if arrival > cutoff else "on_time"] = 1
         words = word_score(s, p, s["start_ms"], s["end_ms"])
-        yield s, counts, words, first, delay
+        yield s, counts, words, first, first_target, delay
 
 
 def ratio(n, d):
@@ -289,13 +296,14 @@ def ratio(n, d):
 
 
 def summarize(samples, has_language):
-    counts, words, first = Counter(), Counter(), Counter()
+    counts, words, first, first_target = Counter(), Counter(), Counter(), Counter()
     delays = []
     last = {}
-    for span, observation, full, window, delay in samples:
+    for span, observation, full, window, target_window, delay in samples:
         counts.update(observation)
         words.update(full)
         first.update(window)
+        first_target.update(target_window)
         if delay is not None:
             delays.append(delay)
         # Concurrent channels contribute one interval of wall-clock exposure.
@@ -311,7 +319,7 @@ def summarize(samples, has_language):
     if not has_language:
         for key in ("correct", "immediate", "missed", "untimed", "on_time", "late", "reply_correct", "false_switches"):
             counts[key] = None
-    for group in (words, first):
+    for group in (words, first, first_target):
         for key in ("rows", "scored", "words", "errors", "exact", "omissions", "reference_unavailable",
                     "prediction_unavailable", "unscored_words", "partial", "partial_unscored"):
             group.setdefault(key, 0)
@@ -321,7 +329,7 @@ def summarize(samples, has_language):
         "coverage": ratio(counts["decided"], counts["clear"]) if has_language else None,
         "reply_success": ratio(counts["reply_correct"], counts["first_replies"]) if has_language else None,
         "false_per_hour": ratio(counts["false_switches"] * 3600000, counts["exposure_ms"]) if has_language else None,
-        "detection_delays_ms": delays, "full": words, "first_3s": first,
+        "detection_delays_ms": delays, "full": words, "first_3s": first, "first_3s_target": first_target,
     }
 
 
