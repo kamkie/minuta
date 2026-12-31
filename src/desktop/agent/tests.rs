@@ -3337,8 +3337,9 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
                     v.meter["remote_processed"] = json!(captions.remote_processed);
                     v.meter["remote_speech_end"] = json!(captions.remote_speech_end);
                 }
-                v.meter["ms"] = json!(end);
-                v.meter["agent_speaking"] = json!(captions.agent_speaking(end));
+                let now = if case == "local" { end + 2000 } else { end };
+                v.meter["ms"] = json!(now);
+                v.meter["agent_speaking"] = json!(captions.agent_speaking(now));
             };
         act(&f, cx, |v, w, cx| {
             reveal(v, 2, cx);
@@ -3408,6 +3409,15 @@ fn adaptive_stages_only_between_turns_and_flushes_on_silence_refusal_or_stop(
             act(&f, cx, |v, w, cx| {
                 match case {
                     "cloud" | "local" => {
+                        if case == "local" {
+                            v.click(A::Pause, w, cx);
+                            assert!(v.paused);
+                            v.meter["agent_speaking"] = json!(false);
+                            v.automate(Duration::ZERO, w, cx);
+                            assert!(v.streams.is_empty());
+                            v.click(A::Pause, w, cx);
+                            assert!(!v.paused);
+                        }
                         // A single quiet packet between words keeps the batch
                         // open. Only 15 quiet packets after the new voice end it.
                         for i in 1..=17 {

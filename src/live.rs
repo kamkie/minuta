@@ -2051,7 +2051,11 @@ impl Captions {
             && self.health[1].failure.is_none()
             && match &self.agent_activity {
                 Some(activity) => continuing_speech(ms, activity.processed, activity.voice_end),
-                None => continuing_speech(ms, self.remote_processed, self.remote_speech_end),
+                // Cohere can be decoding while speech queues. Measure quiet
+                // on processed packets. Its receive timeout clears this clock.
+                None => self.remote_processed.is_some_and(|through| {
+                    continuing_speech(through, Some(through), self.remote_speech_end)
+                }),
             }
     }
 }
