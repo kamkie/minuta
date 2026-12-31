@@ -18,6 +18,8 @@ For a short Windows output recording, set `MINUTA_TEST_HOME` to a directory cont
 
 For the 19:52 Polish recording, set `MINUTA_BOUNDARY_DIR` to the meeting directory and `MINUTA_TEST_HOME` to the folder containing Cohere. Run `cargo test --locked --release --bin minuta polish_boundary_replay -- --ignored`. It replays the computer channel locally, checks the two phrases crossing eight-second boundaries and verifies that the audio spans do not overlap.
 
+For another recording, set `MINUTA_BOUNDARY_EXPECTED` to a local UTF-8 text file containing the expected raw words from the computer channel through the first 204 seconds. This replaces the recording-specific phrase checks with a comparison of every word in order, ignoring case and punctuation. A mismatch reports a count or position without printing the transcript.
+
 The optional `home_office_echo_replay` test reads the December 29 dual-channel Minuta test from `MINUTA_FLOW_DIR` with Cohere installed under `MINUTA_TEST_HOME`. It checks microphone turn starts against commentary, isolated clicks and reflected playback. `single_astra_audio_replay` sends a synthetic mono 24 kHz PCM16 WAV from `MINUTA_ASTRA_WAV` through the local Codex plan. `explicit_topic_route_replay` sends a synthetic Polish command and three topic titles using the personal ChatGPT plan in `MINUTA_PROFILE_ROOT` (the meetings directory).
 
 Other ignored tests have their own prerequisites, including provider credentials or a local meeting archive. Check the individual test before running it.

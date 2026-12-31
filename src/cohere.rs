@@ -182,12 +182,17 @@ impl Reading {
             let word = s.trim_end_matches(['"', '”', '»', ')', ']']);
             !word.ends_with("...") && word.ends_with(['.', '!', '?', '。', '！', '？'])
         };
-        // At the forced edge the decoder may add punctuation to a
-        // fragment. Trust a final stop only if audio followed it.
-        if self.words.last()?.2 < 7900 && stops(self.text.trim_end()) {
+        // A clipped word can acquire punctuation and even end a few packets
+        // early. In that case prefer the latest clear pause, limiting how
+        // much of this window has to stay provisional.
+        let (_, start, end) = *self.words.last()?;
+        let final_stop = end < 7900 && stops(self.text.trim_end());
+        let clipped = end >= 7900 || end >= 7800 && end - start <= 200;
+        if final_stop && !clipped {
             return None;
         }
         let mut best = None;
+        let mut fallback = None;
         let mut longest = 0;
         for (i, pair) in self.words.windows(2).enumerate().rev() {
             let (word, _, end) = &pair[0];
@@ -197,6 +202,12 @@ impl Reading {
             }
             let gap = start - *end;
             let word = word.trim();
+            if clipped && gap >= 300 && fallback.is_none() {
+                fallback = Some((i, *end, start));
+            }
+            if final_stop {
+                continue;
+            }
             if stops(word) && !self.continuations.contains(&i) {
                 best = Some((i, *end, start));
                 break;
@@ -206,7 +217,7 @@ impl Reading {
                 best = Some((i, *end, start));
             }
         }
-        let (i, end, start) = best?;
+        let (i, end, start) = best.or(fallback)?;
         let split = self.text.match_indices(' ').nth(i)?.0;
         // Keep the remainder aligned to the 50 ms packet clock, so
         // repeated cuts never discard samples past the eight-second limit.
@@ -828,6 +839,120 @@ mod tests {
     }
 
     #[test]
+    fn clipped_words_use_a_clear_pause_even_with_decoder_punctuation() {
+        let mut r = Reading {
+            text: "one two three four.".into(),
+            continuations: vec![],
+            ended: true,
+            words: vec![
+                ("one".into(), 0, 3600),
+                ("two".into(), 4300, 6400),
+                ("three".into(), 6750, 7720),
+                ("four.".into(), 7720, 7860),
+            ],
+        };
+        let (at, samples) = r.sentence_cut().unwrap();
+        assert_eq!((&r.text[..at], samples), ("one two", 6600 * 24));
+        // A complete last word, or an earlier stop, still closes the window.
+        r.words[2].2 = 7350;
+        r.words[3].1 = 7350;
+        assert!(r.sentence_cut().is_none());
+        r.words[3].2 = 8000;
+        r.words[1].1 = 3750;
+        r.words[2].1 = 6690;
+        assert!(r.sentence_cut().is_none());
+        r.words[2].1 = 6700;
+        assert_eq!(r.sentence_cut().unwrap().1, 6550 * 24);
+        r.words[1].0 = "other".into();
+        assert!(r.sentence_cut().is_none());
+    }
+
+    async fn split_number_engine() -> Engine {
+        let engine = Engine::new(Arc::new(|| Box::pin(async { Err(failed()) })));
+        let replies = concat!(
+            r#"{"text":"Total was 200.","ended":true,"words":[["Total",0,4740],["was",5050,7510],["200.",7510,7950]]}"#,
+            "\n",
+            r#"{"text":"was 245 very very small units.","ended":true}"#,
+            "\n",
+            r#"{"text":"New input.","ended":true}"#,
+            "\n",
+        );
+        engine.slot.lock().await.worker = Some(Worker {
+            _child: None,
+            input: Box::new(tokio::io::sink()),
+            output: BufReader::new(Box::new(replies.as_bytes())),
+        });
+        engine
+    }
+
+    #[tokio::test]
+    async fn a_split_number_stays_in_the_preview_until_decoded_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        let engine = split_number_engine().await;
+        let mut phrase = Phrase {
+            start: Some(1000),
+            pcm: (0..160)
+                .flat_map(|i| std::iter::repeat_n(i, SECOND / 20))
+                .collect(),
+            ..Default::default()
+        };
+        let tail = phrase.pcm[4900 * 24..].to_vec();
+        phrase
+            .publish(&engine, &feed, dir.path(), 1, true)
+            .await
+            .unwrap();
+        assert_eq!(phrase.start, Some(5900));
+        assert_eq!(phrase.pcm, tail);
+        assert_eq!(phrase.next_preview, tail.len() + SECOND);
+        {
+            let c = feed.lock().unwrap();
+            assert_eq!(c.turns()[0].raw_text, "Total");
+            assert!(c.preview().contains("was 200."));
+            assert_eq!(c.spans[&(1000, 1)].0, 5900);
+        }
+        phrase.pcm.extend(vec![1; SECOND]);
+        phrase
+            .publish(&engine, &feed, dir.path(), 1, true)
+            .await
+            .unwrap();
+        let c = feed.lock().unwrap();
+        assert_eq!(c.turns()[1].raw_text, "was 245 very very small units.");
+        assert_eq!(c.spans[&(5900, 1)].0, 10000);
+        assert!(c.preview().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_source_gap_finishes_the_carried_audio_before_new_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        let (tx, mut rx) = mpsc::channel(161);
+        for n in (0..160).chain([180]) {
+            tx.try_send(Packet {
+                source: 1,
+                ms: n * 50,
+                pcm: vec![1000; SECOND / 20],
+            })
+            .unwrap();
+        }
+        drop(tx);
+        stream(
+            1,
+            &mut rx,
+            &feed,
+            dir.path(),
+            split_number_engine().await,
+            true,
+        )
+        .await
+        .unwrap();
+        let c = feed.lock().unwrap();
+        assert_eq!(c.spans[&(4900, 1)].0, 8000);
+        assert_eq!(c.spans[&(9000, 1)].0, 9050);
+        assert_eq!(c.turns()[2].raw_text, "New input.");
+    }
+
+    #[test]
     fn timed_boundary_uses_a_pause_instead_of_a_short_abbreviation() {
         let mut r = Reading {
             text: "Next we asked Dr. Lee".into(),
@@ -918,10 +1043,32 @@ mod tests {
         .await
         .unwrap();
         let c = feed.lock().unwrap();
-        let text = c.transcript();
-        let speech = crate::notes::speech(&text, &c.turns());
-        for phrase in ["trzyma się twardo", "szybka operacja", "ormus, tkwi"] {
-            assert_eq!(speech.to_lowercase().matches(phrase).count(), 1, "{phrase}");
+        assert!(c.error.is_none());
+        if let Some(path) = std::env::var_os("MINUTA_BOUNDARY_EXPECTED") {
+            let expected = std::fs::read_to_string(path).unwrap();
+            let raw = c
+                .turns()
+                .into_iter()
+                .map(|t| t.raw_text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let words = |s: &str| {
+                s.split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase)
+                    .collect::<Vec<_>>()
+            };
+            let (actual, expected) = (words(&raw), words(&expected));
+            assert!(!expected.is_empty());
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                assert!(a == &b, "unexpected word at position {i}");
+            }
+        } else {
+            let speech = crate::notes::speech(&c.transcript(), &c.turns());
+            for phrase in ["trzyma się twardo", "szybka operacja", "ormus, tkwi"] {
+                assert_eq!(speech.to_lowercase().matches(phrase).count(), 1, "{phrase}");
+            }
         }
         let ranges = c
             .spans
