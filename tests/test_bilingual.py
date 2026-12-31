@@ -191,6 +191,14 @@ class Scoring(unittest.TestCase):
 
 
 class Alignment(unittest.TestCase):
+    def test_only_exclusive_activity_counts_towards_live_splitting(self):
+        def alignment(*activity):
+            return replay.live_alignment(span("x", 0, 4000, activity=activity), "Yes. One moment.")
+
+        self.assertEqual(alignment([0, 3000, "a"], [1000, 1400, "b"]), "bypass")
+        self.assertEqual(alignment([0, 3000, "a"], [2900, 3100, "b"], [3000, 3319, "b"]), "bypass")
+        self.assertEqual(alignment([0, 3000, "a"], [2900, 3100, "b"], [3000, 3320, "b"]), "candidate")
+
     def test_sure_live_and_offline_contexts(self):
         choose = runpy.run_path(str(replay.ROOT / "src/nemotron.py"))["language_selector"]
         rows = [dict(id="opening", channel="system", text="Wróćmy do spotkania."),

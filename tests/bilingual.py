@@ -435,10 +435,18 @@ def live_alignment(span, text):
         return "bypass"
     if "activity" not in span:
         return "unknown"
-    activity = Counter()
+    changes = defaultdict(Counter)
     for a, b, speaker in span["activity"]:
-        activity[speaker] += b - a
-    return "candidate" if sum(ms >= 320 for ms in activity.values()) > 1 else "bypass"
+        changes[a][speaker] += 1
+        changes[b][speaker] -= 1
+    active, exclusive = Counter(), Counter()
+    last = 0
+    for boundary in sorted(changes):
+        if len(active) == 1:
+            exclusive[next(iter(active))] += boundary - last
+        active += changes[boundary]  # Counter drops speakers whose last interval just ended.
+        last = boundary
+    return "candidate" if sum(ms >= 320 for ms in exclusive.values()) > 1 else "bypass"
 
 
 def auto(spans, home, languages):
