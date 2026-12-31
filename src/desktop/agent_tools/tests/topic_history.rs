@@ -345,6 +345,96 @@ fn repeated_citation_through_either_alias_preserves_an_independent_answer() {
     }
 }
 
+#[gpui_kit::test]
+fn undo_keeps_the_answer_behind_a_new_open_question(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{
+        desktop::{
+            A,
+            tests::{Fixture, ID},
+        },
+        store,
+    };
+    use gpui_kit::test::TestWindowExt;
+    let mut live = aligned(&["When?", "Where?", "Hill Fort", "Who?", "943"]);
+    let [a, b] = topics(&mut live);
+    let date = ask(&mut live, &a, "When?", "date", 1);
+    let site = ask(&mut live, &b, "Where?", "site", 2);
+    apply(&mut live, answer(&site, 3, "Hill Fort"));
+    ask(&mut live, &b, "Who?", "owner", 4);
+    merge_topics(&mut live, &a, &b);
+    apply(&mut live, answer(&date, 5, "943"));
+    let f = Fixture::new(cx, false);
+    f.resize(cx, 1360., 1300.);
+    let dir = cx.update(|cx| f.entity().read(cx).backend.root.join(ID));
+    store::recover_transcript(&dir, &live.transcript).unwrap();
+    store::save_turns(&dir, &live.rows).unwrap();
+    store::save_topics(&dir, &live.topics).unwrap();
+    f.run(cx, |v, w, cx| {
+        v.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+    });
+    f.until(cx, |v| v.pending == 0);
+    f.run(cx, |_, w, cx| {
+        w.click("UndoMerge", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("spoken-answer-1-0").label(), Some("Hill Fort"));
+    });
+    live.topics = store::topics(&dir).unwrap();
+    let card = live.topic(&b);
+    assert_eq!(card.questions[0].known, "Hill Fort");
+    assert_eq!(card.questions[1].state, AnswerState::Open);
+    assert_eq!(card.detail, "Hill Fort");
+    assert_eq!(card.fields["evidence"]["turn_id"], 3);
+    check_export(&live);
+}
+
+#[test]
+fn withdrawing_one_shared_citation_keeps_the_other_answer_in_the_export() {
+    use crate::store;
+    let mut live = aligned(&["Who owns the rollout?", "Who is on call?", "Ada"]);
+    let [a, _] = topics(&mut live);
+    let owner = ask(&mut live, &a, "Who owns the rollout?", "owner", 1);
+    let call = ask(&mut live, &a, "Who is on call?", "call", 2);
+    apply(&mut live, answer(&owner, 3, "Ada"));
+    apply(&mut live, answer(&call, 3, "Ada"));
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":owner,"state":"open"}),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20261214120000999".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::recover_transcript(dir, &live.transcript).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    live.topics = store::topics(dir).unwrap();
+    let card = live.topic(&a);
+    assert_eq!(card.questions[0].state, AnswerState::Open);
+    assert_eq!(card.questions[1].known, "Ada");
+    assert_eq!(card.detail, "Ada");
+    assert_eq!(card.fields["known"], "Ada");
+    assert_eq!(card.fields["evidence"]["turn_id"], 3);
+    assert!(
+        card.fields["timeline"][2]["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["question_id"] == owner)
+    );
+    store::export(dir).unwrap();
+    assert!(
+        std::fs::read_to_string(dir.join("Minuta.md"))
+            .unwrap()
+            .contains("  - Ada")
+    );
+}
+
 #[test]
 fn same_turn_correction_clears_the_summary_for_a_different_passage() {
     let mut live = aligned(&["When?", "Friday, sorry, Monday."]);
@@ -418,6 +508,39 @@ fn rephrased_folded_questions_keep_matching_board_entries() {
             assert_eq!(q.text, "When exactly?");
             assert_eq!(q.sources.len(), 2);
             assert_eq!(q.sources[1]["turn_id"], item.related[0].turn_id);
+        }
+    }
+}
+
+#[test]
+fn shared_answer_quote_survives_withdrawing_either_question_or_asking_again() {
+    for i in [0usize, 1] {
+        for reask in [false, true] {
+            let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Again?"]);
+            let [a, _] = topics(&mut live);
+            let prompts = [("When?", "year"), ("Where?", "site")];
+            let ids = prompts.map(|(text, intent)| ask(&mut live, &a, text, intent, 1));
+            let expected = ["941", "Hill Fort"];
+            for (id, text) in ids.iter().zip(expected) {
+                let mut op = answer(id, 2, text);
+                op["answer_quote"] = json!("In 941 at Hill Fort");
+                apply(&mut live, op);
+            }
+            if reask {
+                ask(&mut live, &a, prompts[i].0, prompts[i].1, 3);
+            } else {
+                apply(
+                    &mut live,
+                    json!({"op":"update_question","question_id":ids[i],"state":"open"}),
+                );
+            }
+            let card = live.topic(&a);
+            assert!(card.questions[i].pending());
+            assert_eq!(card.detail, expected[1 - i]);
+            assert_eq!(card.fields["evidence"]["turn_id"], 2);
+            assert_eq!(card.fields["intent"], prompts[1 - i].1);
+            assert_eq!(card.fields["kind"], "observation");
+            assert_eq!(card.quote, "In 941 at Hill Fort");
         }
     }
 }

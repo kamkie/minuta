@@ -128,6 +128,18 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
     {
         return;
     }
+    if let Some((i, _)) = topic.questions.iter().enumerate().find(|(i, other)| {
+        *i != n
+            && other
+                .answer
+                .as_ref()
+                .is_some_and(|proof| same(proof, answer))
+    }) {
+        if topic.fields.get("intent").is_some_and(|id| *id == q.intent) {
+            project_answer(topic, i);
+        }
+        return;
+    }
     if topic
         .fields
         .get("known")
@@ -191,7 +203,16 @@ pub(super) fn folded_fact(
 }
 
 pub(super) fn answer_fields(topic: &Topic) -> Value {
-    json!({"known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
+    let owner = topic.questions.iter().find(|q| {
+        !q.question_id.is_empty()
+            && topic.fields.get("intent").is_some_and(|id| *id == q.intent)
+            && topic
+                .fields
+                .get("evidence")
+                .is_some_and(|e| answers(std::slice::from_ref(q), e))
+    });
+    json!({"question_id":owner.map(|q| &q.question_id),
+        "known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
         "intent":topic.fields.get("intent"),"detail":topic.detail,"evidence":topic.fields.get("evidence"),
         "quote":topic.quote,"kind":topic.fields.get("kind")})
 }
@@ -243,6 +264,24 @@ fn detail(q: &SpokenQuestion) -> String {
     }
 }
 
+fn project_answer(topic: &mut Topic, i: usize) {
+    let q = &topic.questions[i];
+    topic.fields.insert("intent".into(), json!(q.intent));
+    topic.fields.insert("known".into(), json!(q.known));
+    topic.fields.insert("gaps".into(), json!(q.gaps));
+    topic.detail = detail(q);
+    if let Some(answer) = &q.answer {
+        topic.fields.insert("evidence".into(), answer.clone());
+        topic.quote = answer["quote"].as_str().unwrap_or_default().into();
+        let kind = if q.state == crate::store::AnswerState::Deferred {
+            Kind::Deferred
+        } else {
+            Kind::Observation
+        };
+        topic.fields.insert("kind".into(), json!(kind));
+    }
+}
+
 pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuestion) {
     let old = std::mem::replace(&mut source.questions[i], current);
     let q = &source.questions[i];
@@ -256,13 +295,7 @@ pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuest
             .get("intent")
             .is_some_and(|intent| *intent == old.intent)
     {
-        source.fields.insert("known".into(), json!(q.known));
-        source.fields.insert("gaps".into(), json!(q.gaps));
-        source.detail = detail(q);
-        if let Some(answer) = &q.answer {
-            source.fields.insert("evidence".into(), answer.clone());
-            source.quote = answer["quote"].as_str().unwrap_or_default().into();
-        }
+        project_answer(source, i);
     }
 }
 
@@ -282,11 +315,15 @@ fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) 
     // The journal tells us which question used to supply the card. Its
     // answer may have changed before the departing question took its place.
     let mut before = before.clone();
-    if let Some(kept) = topic
-        .questions
-        .iter()
-        .find(|q| before["intent"] == q.intent)
-    {
+    if let Some(kept) = topic.questions.iter().find(|q| {
+        // Older journals have no owner ID. An intent alone can point at
+        // a different open question, so require a matching citation too.
+        if let Some(id) = before["question_id"].as_str() {
+            q.question_id == id
+        } else {
+            before["intent"] == q.intent && answers(std::slice::from_ref(q), &before["evidence"])
+        }
+    }) {
         before["known"] = json!(kept.known);
         before["gaps"] = json!(kept.gaps);
         before["detail"] = json!(detail(kept));
