@@ -6173,6 +6173,60 @@ fn live_answer_can_be_stopped_without_using_audio_drain_time(cx: &mut gpui_kit::
 }
 
 #[gpui_kit::test]
+fn self_anchored_last_detail_keeps_the_draft_current_at_stop(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) =
+        record_with_persistence(cx, AgentAudio::Single, false);
+    let (lines, rows) = backlog(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.temporary_or_resume(false).await;
+        server
+            .speech("first", &(1..=18).filter(|id| *id != 4).collect::<Vec<_>>())
+            .await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        let p = server.speech("last", &[19, 20, 21, 22, 23, 24]).await;
+        assert_eq!(state(&p)["note_due"], true);
+        let mut ops = complete_note();
+        ops[0]["markdown"] = json!("All orders confirmed.");
+        ops[1]["markdown"] = json!("Ada confirmed the orders.");
+        ops[2]["after_section_id"] = json!("order");
+        ops[2]["markdown"] = json!("00:11 · Ada confirmed order 24.");
+        server
+            .answer("last", &update(json!({"note_ops":ops})), 200)
+            .await;
+        assert!(
+            server.receive().await.is_none(),
+            "unexpected final reconciliation"
+        );
+    });
+    spin(&f);
+    for (count, ms) in [(18, 20_000), (24, 75_000)] {
+        act(&f, cx, |v, _, cx| {
+            v.update_captions(lines[..count].join("\n"), rows[..count].to_vec(), cx);
+            v.meter["ms"] = json!(ms);
+        });
+        update_now(&f, cx);
+        f.until(cx, idle);
+    }
+    act(&f, cx, |v, _, _| {
+        let draft = v.session.drafts.ready.as_ref().unwrap();
+        assert!(draft.speech.contains("Order 24"), "{}", draft.speech);
+        assert_eq!(v.session.drafts.updated_ms, Some(75_000));
+    });
+    assert_eq!(agent.listened().len(), 23); // One of the 24 clips is private.
+    stop(&f, cx);
+    f.rt.block_on(script).unwrap();
+    let summary = store::document(&dir).unwrap().summary;
+    let (overview, details) = store::note_parts(&summary);
+    let (tldr, note) = store::note_layers(overview);
+    assert!(tldr.contains("All orders confirmed."));
+    assert!(note.contains("Ada confirmed the orders."));
+    assert!(details.contains("00:11 · Ada confirmed order 24."));
+}
+
+#[gpui_kit::test]
 fn stop_repairs_an_incomplete_note_even_when_all_captions_are_covered(
     cx: &mut gpui_kit::TestAppContext,
 ) {
