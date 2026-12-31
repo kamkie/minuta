@@ -31,7 +31,7 @@ pub(super) struct DeltaLive {
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
     // At least one card must retire when the reader leaves.
-    retire_after_reading: bool,
+    pub(super) retire_after_reading: bool,
     pub(super) retry_requested_hint: bool,
 }
 
@@ -623,11 +623,17 @@ impl Desktop {
         }
         delta.retire_after_reading = false;
         let mut save = false;
+        let mut pins_changed = false;
         for h in &mut self.hints {
-            if h.pinned || h.hidden && !delta.queued.contains(&h.hint_id) {
+            if h.hidden && !delta.queued.contains(&h.hint_id) {
                 continue;
             }
             if !h.retiring && !h.source_turn_ids.iter().any(|id| changed.contains(id)) {
+                continue;
+            }
+            if h.pinned {
+                pins_changed |= !h.retiring;
+                h.retiring = true;
                 continue;
             }
             h.retiring = hold && !h.hidden;
@@ -662,9 +668,16 @@ impl Desktop {
         }
         if save {
             self.retry_corrected_hints(None);
-            if let Err(error) = self.save_topics(cx) {
-                self.message = error;
-            }
+        }
+        let result = if pins_changed {
+            self.persist_pins(cx)
+        } else if save {
+            self.save_topics(cx)
+        } else {
+            return;
+        };
+        if let Err(error) = result {
+            self.message = error;
         }
     }
 

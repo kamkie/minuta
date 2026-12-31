@@ -274,3 +274,78 @@ fn successive_spelling_changes_keep_a_hint_until_a_figure_changes(
         f.rt.block_on(script).unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn unpin_retires_a_corrected_hint_after_reading(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["unpin", "reopen_pin"] {
+        check_restored_hint(cx, case);
+    }
+}
+
+#[gpui_kit::test]
+fn restored_hints_keep_caption_sources_and_accept_legacy_rows(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["legacy", "restore"] {
+        check_restored_hint(cx, case);
+    }
+}
+
+fn check_restored_hint(cx: &mut gpui_kit::TestAppContext, case: &str) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("count").await;
+        server
+            .answer(
+                "count",
+                &update(card("Can they deliver 40 trays?", json!([1]))),
+                100,
+            )
+            .await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_hint(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        v.prefs.automatic = false;
+        let pin = matches!(case, "unpin" | "reopen_pin");
+        if pin {
+            v.change_hint(0, true, cx).unwrap();
+        } else {
+            v.topics = store::topics(&dir).unwrap();
+            if case == "legacy" {
+                v.topics.memory["history"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("source_turn_ids");
+            }
+            v.restore_hints();
+            v.promote(0, cx).unwrap();
+            assert!(!v.hints[0].hidden);
+        }
+        correct_caption(v, cx, 1, "40", "14", false);
+        if pin {
+            v.reveal_queued_hints(cx);
+            assert!(v.hints[0].pinned && !v.hints[0].hidden);
+            if case == "reopen_pin" {
+                v.topics = store::topics(&dir).unwrap();
+                v.restore_hints();
+                assert!(v.hints[0].pinned && !v.hints[0].hidden);
+            }
+            v.hover = true;
+            v.change_hint(0, true, cx).unwrap();
+            v.reveal_queued_hints(cx);
+            assert!(!v.hints[0].hidden);
+            v.hover = false;
+            v.reveal_queued_hints(cx);
+        }
+        assert_eq!(v.hints[0].hidden, case != "legacy", "{case}");
+        assert_eq!(
+            v.topics.memory["history"][0]["state"] == "source_changed",
+            case != "legacy"
+        );
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}

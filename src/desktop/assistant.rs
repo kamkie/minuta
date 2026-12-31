@@ -661,8 +661,10 @@ impl Desktop {
             {
                 h.pinned = true;
                 h.hidden = false;
+                h.retiring = item["source_changed"] == true;
             } else if let Some(mut h) = hint_from(item) {
                 h.pinned = true;
+                h.retiring = item["source_changed"] == true;
                 self.hints.push(h)
             }
         }
@@ -685,7 +687,13 @@ impl Desktop {
             self.hints
                 .iter()
                 .filter(|h| h.pinned && !h.hidden)
-                .map(snapshot)
+                .map(|h| {
+                    let mut pin = snapshot(h);
+                    if h.retiring {
+                        pin["source_changed"] = json!(true);
+                    }
+                    pin
+                })
                 .collect(),
         );
         self.save_topics(cx)

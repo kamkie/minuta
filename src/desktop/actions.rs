@@ -2673,14 +2673,21 @@ impl Desktop {
             // A correction can leave a preview on screen for the reader
             // past the end of its run. A user action still commits it.
             preview |= h.retiring && h.record.is_none();
-            h.retiring = false;
             if pin {
                 h.pinned = !h.pinned;
                 if !h.pinned && !hints::subject_open(&self.topics, h) {
                     self.session.undone = Some(A::Pin(index));
                 }
                 h.hidden = false;
+                if !h.pinned && h.retiring {
+                    if let Some(delta) = &mut self.session.drafts.delta {
+                        delta.retire_after_reading = true;
+                    } else {
+                        h.hidden = true;
+                    }
+                }
             } else {
+                h.retiring = false;
                 h.hidden = !h.hidden;
             }
             if pin && h.pinned && h.topic.is_empty() {
@@ -2734,7 +2741,9 @@ impl Desktop {
             opportunities::change(
                 &mut self.topics,
                 h,
-                if h.hidden {
+                if h.hidden && h.retiring {
+                    Stage::SourceChanged
+                } else if h.hidden {
                     Stage::Dismissed
                 } else {
                     Stage::Live

@@ -32,11 +32,22 @@ pub(super) fn waiting(row: &Value) -> bool {
     matches!(stage(row), Some(Stage::Pending | Stage::Unaddressed))
 }
 
+// Keep the caption links local to history. An unchanged card can acquire
+// different sources without getting a new history row.
+fn save_sources(row: &mut Value, h: &Hint) {
+    if !h.source_turn_ids.is_empty() || row.get("source_turn_ids").is_some() {
+        row["source_turn_ids"] = json!(h.source_turn_ids);
+    }
+}
+
 pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
     if let Some(i) = h.record
         && let Some(row) = state.memory["history"].get_mut(i)
     {
         row["state"] = json!(next);
+        if next == Stage::Live {
+            save_sources(row, h);
+        }
         row["id"] = json!(h.topic);
         row["qa"] = json!(h.qa);
     }
@@ -89,6 +100,7 @@ pub(super) fn record(
     let rows = state.memory["history"].as_array_mut().unwrap();
     let prior = previous.or_else(|| rows.iter().rposition(|v| waiting(v) && matches_row(v, h)));
     let mut row = snapshot(h);
+    save_sources(&mut row, h);
     if status == Stage::Live {
         row["at"] = json!(ms);
     }
