@@ -9,12 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=git-version.txt");
     let version = build_version::version(std::path::Path::new("."), env!("CARGO_PKG_VERSION"));
     println!("cargo:rustc-env=MINUTA_VERSION={version}");
-    let file_version = format!(
-        "{},{},{},0",
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        env!("CARGO_PKG_VERSION_MINOR"),
-        env!("CARGO_PKG_VERSION_PATCH")
-    );
+    let file_version = format!("{},{},{},0", version.major, version.minor, version.patch);
     let icon = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("icons/icon.ico")
         .display()

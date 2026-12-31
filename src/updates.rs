@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path, process::Command, time::Duration};
 use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
 
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const CURRENT: &str = crate::VERSION;
 const LATEST: &str = "https://api.github.com/repos/kamkie/minuta/releases/latest";
 const RELEASES: &str = "https://github.com/kamkie/minuta/releases";
 fn network() -> &'static str {
@@ -309,6 +309,18 @@ mod tests {
         u.verify(b"MZok").unwrap();
         assert!(u.verify(b"MZno").is_err());
         assert!(u.verify(b"MZ").is_err());
+    }
+
+    #[test]
+    fn stable_release_updates_its_development_builds() {
+        for current in [
+            "0.10.0-dev+3.g12ab34cd56",
+            "0.10.0-pr54+3.g12ab34cd56",
+            "0.10.0-rc.1+3.g12ab34cd56",
+        ] {
+            assert!(release("v0.9.9").newer(current).unwrap().is_none());
+            assert!(release("v0.10.0").newer(current).unwrap().is_some());
+        }
     }
 
     #[test]

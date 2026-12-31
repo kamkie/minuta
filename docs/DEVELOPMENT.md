@@ -22,19 +22,24 @@ To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minu
 ### Identify a build
 
 Read the title bar or open Updates. The same version appears in Windows file properties,
-the diagnostic log and the portable filename. For example, `0.9.1+3.g12ab34cd56.dirty`
-means package 0.9.1, three commits since the nearest release tag, commit `12ab34cd56`,
-with local changes to tracked files (staged or unstaged). Run `git show 12ab34cd56`
-to inspect the commit. The ID identifies the base commit of a dirty build.
+the diagnostic log and the portable filename.
 
-- A clean checkout of the matching `v0.9.1` tag produces `Minuta-0.9.1.exe`.
-- A PR or RC package keeps its own prefix, for example `0.9.2-pr54+3.g12ab34cd56`.
-  Use `git archive` with a commit to carry its identity into an exported build.
-- Without a reachable release tag the version includes just the commit after `+`.
-  Without Git or exported metadata it ends in `+unknown`.
+A clean checkout of `v0.13.0` with Cargo version `0.13.0` produces `Minuta-0.13.0.exe`.
+After that tag, builds automatically target the next patch. For example,
+`0.13.1-dev+86.gd2d3c1c9ea` identifies commit `d2d3c1c9ea`, 86 commits past the
+nearest stable tag. Staged or unstaged edits to tracked files append `.dirty`.
+An edited release checkout starts at distance zero.
 
-The updater compares Cargo package versions. CI builds the PR test merge, so its
-commit ID can differ from a portable build made directly from the PR branch.
+To target the next minor, set `version = "0.14.0"` in [Cargo.toml](../Cargo.toml)
+and refresh [Cargo.lock](../Cargo.lock) with `cargo check`. Builds then use
+`0.14.0-dev` until the matching release tag. The updater offers the stable release
+to development, PR and RC builds of that version.
+
+- PR and RC packages keep their own prefixes, such as `0.13.1-pr54` or `0.13.1-rc.2`.
+- Use `git archive` with a commit to preserve its identity in an export. CI builds
+  the PR test merge, so its commit ID can differ from the PR branch tip.
+- Without a reachable stable tag, builds keep the Cargo version and append
+  `+g<commit>`. Without Git or exported metadata they append `+unknown`.
 
 ## Find the relevant code
 
