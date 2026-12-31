@@ -8,17 +8,24 @@ use serde_json::json;
 pub(in crate::desktop) struct Interval {
     start: u64,
     end: Option<u64>,
+    approximate: bool,
 }
 
 impl Interval {
     pub fn label(self) -> String {
-        crate::store::meeting_time(self.start, self.end)
+        let time = crate::store::meeting_time(self.start, self.end);
+        if self.approximate {
+            format!("≈{time}")
+        } else {
+            time
+        }
     }
 
     pub fn through(self, other: Self) -> Self {
         Self {
             start: self.start,
             end: self.end.zip(other.end).map(|(a, b)| a.max(b)),
+            approximate: self.approximate || other.approximate,
         }
     }
 }
@@ -77,7 +84,9 @@ impl Citations<'_> {
     }
 
     pub fn interval(&self, id: u64, quote: &str, lines: &[impl AsRef<str>]) -> Option<Interval> {
-        let indices = self.contributors(id, quote)?;
+        let Some(indices) = self.contributors(id, quote) else {
+            return self.approximate(self.resolve(id, quote)?, lines);
+        };
         let first = *indices.first()?;
         let mut start = caption_ms(&self.rows[first], lines.get(first)?.as_ref())?;
         let mut end = Some(start);
@@ -109,7 +118,24 @@ impl Citations<'_> {
                 }
             }
         }
-        Some(Interval { start, end })
+        Some(Interval {
+            start,
+            end,
+            approximate: false,
+        })
+    }
+
+    fn approximate(&self, index: usize, lines: &[impl AsRef<str>]) -> Option<Interval> {
+        let row = self.rows.get(index)?;
+        let line = lines.get(index)?.as_ref();
+        if row.hidden() || row.private_audio || crate::live::muted_line(line) {
+            return None;
+        }
+        Some(Interval {
+            start: caption_ms(row, line)?,
+            end: None,
+            approximate: true,
+        })
     }
 
     pub fn proof_interval(&self, proof: &Value, lines: &[impl AsRef<str>]) -> Option<Interval> {

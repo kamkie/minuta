@@ -2951,6 +2951,58 @@ fn timeline_citations_use_meeting_offsets_and_avoid_guessing_missing_ends() {
 }
 
 #[test]
+fn timeline_citations_keep_independent_cuts_through_overlay_corrections() {
+    use crate::desktop::citations::Citations;
+    for (input, edits, markers) in [
+        (
+            ["We orderd forty", "trays of salmon", "for Fridy noon"],
+            vec![("orderd", "ordered"), ("Fridy", "Friday")],
+            ["We ordered", "salmon", "Friday noon"],
+        ),
+        (
+            ["We ordered 40", "trays of salmon", "for Friday noon"],
+            vec![("40", "400")],
+            ["400", "trays", "noon"],
+        ),
+    ] {
+        let mut live = aligned(&input);
+        let mut ops = vec![boundary(&[1, 2, 3], &[&input.join(" ")])];
+        for (heard, likely) in edits {
+            ops.push(json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"confidence":0.99,"reason":"Audio"}));
+        }
+        let base = live.rev("transcript_rev");
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":ops}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let sources = Citations::new(&live.rows);
+        for (quote, expected) in
+            markers
+                .into_iter()
+                .zip(["00:00–00:01", "00:01–00:02", "00:02–00:03"])
+        {
+            assert_eq!(
+                sources.details(&format!("[[t1:{quote}]]"), &live.transcript),
+                expected
+            );
+        }
+        assert_eq!(
+            sources
+                .meeting_spans(&live.rows[0])
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        live.rows[0].edit_wording("Changed the order completely for Friday noon".into());
+        let sources = Citations::new(&live.rows);
+        assert_eq!(
+            sources.details("[[t1:Changed]]", &live.transcript),
+            "≈00:00"
+        );
+    }
+}
+
+#[test]
 fn timeline_citations_keep_the_source_when_a_join_grows() {
     use crate::desktop::citations::Citations;
     let mut live = aligned(&["Review", "three entries", "tomorrow"]);

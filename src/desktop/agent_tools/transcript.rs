@@ -294,6 +294,67 @@ impl Wording {
     }
 }
 
+impl Wording {
+    // Whitespace and row breaks delimit the same tokens before and after a join.
+    fn token_edges(&self) -> Vec<usize> {
+        let mut edges = vec![0];
+        edges.extend(
+            self.gaps
+                .iter()
+                .filter_map(|(&at, gap)| gap.contains(char::is_whitespace).then_some(at)),
+        );
+        edges.extend_from_slice(&self.cuts);
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
+    fn corrected_cuts(&self, shown: &Self) -> Vec<Option<usize>> {
+        let old = self.body.as_bytes();
+        let new = shown.body.as_bytes();
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let before = self.token_edges();
+        let after = shown.token_edges();
+        self.cuts
+            .iter()
+            .map(|&cut| {
+                let tail = old.len() - cut;
+                if tail == 0 {
+                    return Some(new.len());
+                }
+                match (cut < prefix, tail < suffix) {
+                    (true, false) => return Some(cut),
+                    (false, true) => return Some(new.len() - tail),
+                    _ => {}
+                }
+                // Separate spelling fixes can straddle a cut, and a digit can
+                // be inserted at the cut itself. Use an unchanged neighboring
+                // token only if its position is unique in both readings.
+                let i = before.binary_search(&cut).ok()?;
+                if before.len() != after.len() || i == 0 {
+                    return None;
+                }
+                for j in [i - 1, i] {
+                    let word = &self.body[before[j]..before[j + 1]];
+                    if word == &shown.body[after[j]..after[j + 1]]
+                        && self.body.find(word) == self.body.rfind(word)
+                        && shown.body.find(word) == shown.body.rfind(word)
+                    {
+                        return Some(after[i]);
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+}
+
 /// Invert the presentation cuts. Work in the same Unicode stream that
 /// resegment checked, so moved punctuation has no effect on word ownership.
 pub(in crate::desktop) fn quote_sources(
@@ -332,32 +393,21 @@ pub(in crate::desktop) fn quote_sources(
     if !shown.body.get(start..)?.starts_with(&words) {
         return None;
     }
-    let mut cuts = physical.cuts;
-    if physical.body != shown.body {
-        // A correction made *after* joining lives only in the overlay. A
-        // cut is still known if unchanged text reaches it from either side.
-        // If both readings place a repeated boundary differently, abstain.
-        let old = physical.body.as_bytes();
-        let new = shown.body.as_bytes();
-        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        let suffix = old
+    let cuts = if physical.body == shown.body {
+        physical.cuts.into_iter().map(Some).collect()
+    } else {
+        physical.corrected_cuts(&shown)
+    };
+    // An uncertain boundary elsewhere need not obscure the two edges
+    // of this excerpt. Each endpoint must be inside a known pair of cuts.
+    let owner = |at| {
+        let i = cuts
             .iter()
-            .rev()
-            .zip(new.iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        for cut in &mut cuts {
-            let tail = old.len() - *cut;
-            *cut = match (*cut <= prefix, tail <= suffix) {
-                (true, false) => *cut,
-                (false, true) => new.len() - tail,
-                (true, true) if new.len() == old.len() => *cut,
-                _ => return None,
-            };
-        }
-    }
-    let first = cuts.iter().position(|&end| end > start)?;
-    let last = cuts.iter().position(|&end| end >= start + words.len())?;
+            .position(|end| end.is_some_and(|end| end > at))?;
+        (i == 0 || cuts[i - 1].is_some_and(|left| left <= at)).then_some(i)
+    };
+    let first = owner(start)?;
+    let last = owner(start + words.len() - 1)?;
     Some(first..last + 1)
 }
 
