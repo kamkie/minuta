@@ -78,3 +78,64 @@ fn folded_tasks_keep_independent_fields_and_receive_later_changes() {
         }
     }
 }
+
+fn ask(live: &mut Live, topic: &str, text: &str, intent: &str, turn: u64) -> String {
+    apply(
+        live,
+        json!({"op":"open_question","topic_id":topic,"text":text,"intent":intent,
+        "turn_ids":[turn]}),
+    )["question_id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn answer(id: &str, turn: u64, text: &str) -> Value {
+    json!({"op":"update_question","question_id":id,"state":"answered","answer":text,
+        "answer_turn_id":turn,"answer_quote":text})
+}
+
+#[test]
+fn folded_answers_keep_disagreements_until_a_correction_through_either_id() {
+    for (prior, correction) in [
+        ("942", None),
+        ("In 941", None),
+        ("In 941", Some(0usize)),
+        ("In 941", Some(1)),
+    ] {
+        let mut live = aligned(&["When?", "In 941", prior, "Actually 943"]);
+        let [a, b] = topics(&mut live);
+        let ids = [&a, &b].map(|topic| ask(&mut live, topic, "When?", "year", 1));
+        apply(&mut live, answer(&ids[0], 2, "941"));
+        apply(&mut live, answer(&ids[1], 3, prior));
+        apply(&mut live, summary(&a, "Beam 941"));
+        merge_topics(&mut live, &a, &b);
+        if let Some(i) = correction {
+            apply(&mut live, answer(&ids[i], 4, "943"));
+        }
+        merge::undo(&mut live.topics).unwrap();
+        for (i, topic) in [&a, &b].iter().enumerate() {
+            let item = live.topic(topic);
+            let q = &item.questions[0];
+            assert_eq!(q.question_id, ids[i]);
+            let (expected, turn) = if correction.is_some() {
+                ("943", 4)
+            } else {
+                [("941", 2), (prior, 3)][i]
+            };
+            assert_eq!(q.known, expected);
+            assert_eq!(q.answer.as_ref().unwrap()["turn_id"], turn);
+            assert!(
+                item.fields["timeline"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["turn_id"] == turn)
+            );
+        }
+        assert_eq!(
+            live.topic(&a).fields.contains_key("summary"),
+            correction.is_none()
+        );
+    }
+}

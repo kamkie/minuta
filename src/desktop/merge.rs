@@ -435,12 +435,12 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let Ok(before) = serde_json::from_value::<store::SpokenQuestion>(pair[1].clone()) else {
             continue;
         };
-        let mut original = source.questions[i].clone();
-        if history::same_answer(&before, current)
-            || (!before.pending() && !original.pending() && before.known != original.known)
-        {
+        // Different original answers survive an unchanged merge. An explicit
+        // later correction applies to either alias of this shared question.
+        if history::same_answer(&before, current) {
             continue;
         }
+        let mut original = source.questions[i].clone();
         questions.insert(current.question_id.clone(), original.question_id.clone());
         original.state = current.state;
         original.known.clone_from(&current.known);
