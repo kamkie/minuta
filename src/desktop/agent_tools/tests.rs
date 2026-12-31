@@ -3565,6 +3565,25 @@ fn timeline_citations_keep_attached_words_and_units_together() {
 }
 
 #[test]
+fn timeline_citations_keep_grouped_amounts_together() {
+    let live = aligned(&["500", "Approved"]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for amount in ["$1,500.75", "$1,234,500.75", "1.500,75", "1\u{202f}500,75"] {
+        let body = format!("Paid {} today.", amount.replace("500", "[[t1:500]]"));
+        let expected = format!("Paid 00:00–00:01 · {amount} today.");
+        assert_eq!(sources.details(&body, &live.transcript), expected);
+        assert_eq!(
+            crate::desktop::render_details(&body, &live.transcript, &live.rows),
+            expected
+        );
+    }
+    assert_eq!(
+        sources.details("[[t2:Approved]],[[t1:500]].75", &live.transcript),
+        "Approved (00:01–00:02), 00:00–00:01 · 500.75"
+    );
+}
+
+#[test]
 fn timeline_citations_wrapped_private_markers_stay_out_of_saved_exports() {
     use crate::store;
     let mut live = aligned(&["Private excerpt", "Muted excerpt", "Shared"]);

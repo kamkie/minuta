@@ -66,6 +66,24 @@ fn repeats(statement: &str, quote: &str) -> bool {
     })
 }
 
+// Look only within the literal text since the previous marker. A comma or
+// nonbreaking space between digits is part of the amount.
+fn attached_prefix_len(before: &str, quote: &str) -> usize {
+    let mut right = quote.chars().next();
+    for (i, c) in before.char_indices().rev() {
+        if (c.is_whitespace() || ",;:!?。！？、，".contains(c))
+            && !right.is_some_and(|r| {
+                r.is_numeric()
+                    && agent_tools::joins_excerpt(r, before[..i + c.len_utf8()].chars().rev())
+            })
+        {
+            return before.len() - i - c.len_utf8();
+        }
+        right = Some(c);
+    }
+    before.len()
+}
+
 // A protected source can start partway through any reading. Follow its
 // longest contiguous run of words across reflow and nested wikilinks.
 fn protected_prefix(body: &str, reading: &str) -> usize {
@@ -387,11 +405,8 @@ impl Citations<'_> {
                 .is_some_and(|last| agent_tools::continues_excerpt(last, after));
             let leading_time = inline && (statement.is_some() || continued);
             if leading_time && let Some(time) = interval {
-                let prefix = before
-                    .rsplit(|c: char| c.is_whitespace() || ",;:!?。！？、，".contains(c))
-                    .next()
-                    .unwrap_or_default();
-                out.insert_str(out.len() - prefix.len(), &format!("{} · ", time.label()));
+                let at = out.len() - attached_prefix_len(before, quote);
+                out.insert_str(at, &format!("{} · ", time.label()));
             }
             if inline {
                 for c in quote.chars() {
