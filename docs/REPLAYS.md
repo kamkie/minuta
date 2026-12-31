@@ -64,6 +64,39 @@ To replay a meeting through [Astra Agent](MEETING_TOOLS.md#astra-agent), set `MI
 
 The run works on a clean copy and fails if the original folder changes. It always starts a new Codex thread, even if the source meeting is linked to one. The meeting copy stays in the temporary folder. With persistence enabled the thread also stays in Codex Desktop. Besides the values listed above, the output gives the time spent in live updates and in any lane, including orientation and audio corrections, and the time spent after the note was saved. For saved threads it prints the thread ID, history size in bytes and entry counts. A thread saved with `single` must contain the clips it received. Audio in the history fails the test in the other modes.
 
+### Real-time Astra Agent comparison
+
+Set `MINUTA_REPLAY_DIR` to a **new private directory** under an existing folder to replay at wall-clock speed, including idle time. Without it the faster replay still skips silence. Each run creates a fresh thread and keeps its own meeting copy, event log and summary. The source recording, derived meeting, hints and edit text can contain private material. The runs use Codex plan quota and send eligible speech and captions to OpenAI.
+
+Use the same recording, build, account, empty context, search, persistence and limit for each arm. A single recording with unique turn IDs and ordered caption ends makes timing and audio coverage comparable. Only the latest recording in a resumed meeting supplies clips. In a separate PowerShell process for each run, set `MINUTA_LIVE_MEETING` to the absolute source directory. Leave `MINUTA_SUSHI_DIR` unset because it takes precedence.
+
+| Arm | `MINUTA_AGENT_AUDIO` | `MINUTA_AGENT_ADAPTIVE` |
+| --- | --- | --- |
+| A, separate audio editor | `ephemeral` | `0` |
+| B, normal single session | `single` | `0` |
+| C, experimental single session | `single` | `1` |
+
+This example stores a temporary thread's replay evidence under an existing private `_scratch` folder. Choose the arm using the table above.
+
+```powershell
+$env:MINUTA_AGENT_PERSIST = '0'
+$env:MINUTA_AGENT_WEB_SEARCH = 'disabled'
+$env:MINUTA_REPLAY_DIR = Join-Path (Resolve-Path _scratch) ([guid]::NewGuid())
+cargo test --locked --release --bin minuta astra_agent_replay -- --ignored --nocapture
+```
+
+Default Fast cadence batches passive speech for up to eight seconds in A and B. Model service tier is a separate setting. The harness reconstructs remote speech activity from source spans. Captions arrive in archive order one second after speech ends, clamped to Stop. This models recognition timing. It does not rerun recognition or speaker identification. Separate directories allow concurrent runs, though serial runs reduce quota contention.
+
+In the app, set `MINUTA_AGENT_ADAPTIVE=1` for the process and start a recording with **1-session audio** to try C. It runs without a passive batching timer. Each accepted live reply can ask Minuta to collect ongoing remote narration. While speech continues and the thread is idle, Minuta sends up to two eligible clips via [thread/inject_items](https://developers.openai.com/codex/app-server/#inject-items-into-a-thread). The clips enter thread history. The next update reviews them together with their captions. A speech boundary, local contribution, question, explicit request, ready batch or Stop can trigger that update. Missing activity data or refused injection falls back to regular turns. During generation new arrivals accumulate locally. Urgent requests can steer the running turn. Injecting into a busy turn can produce an extra reply. The experiment keeps the same Astra model and applies the configured compaction threshold within the thread. Ordinary live replies put hints first and omit private-command and summary fields. Questions, commands and the final note keep their full schema.
+
+Read `summary.json` alongside `events.jsonl`. Times are milliseconds from recording start. `meeting` is relative to the run directory.
+
+- Compare `live_ms` with `config.duration_ms`, and inspect `max_arrival_delay_ms`. `stop_ms` ends at note save. `handover_ms` follows it.
+- Each second, `sample` reports pending count and oldest age since actual caption arrival. Compare the live p50, p95 and maximum for `board`, `audio` and `note` across `quarters[0]` through `quarters[3]`. Empty queues count as zero. The Stop drain is separate. A note review can leave sections unchanged. Partial and rejected note updates stay outstanding.
+- Match `caption.id` and `end_ms` to acknowledged `start.batch.audio` or `inject.audio`, then to `accepted.audio`. Check `missing_clips`, `unexpected_clips`, `duplicate_clips`, `recovered_clips` and each queue's `remaining` and `retired` IDs. Hiding a caption retires pending work without erasing missing delivery. Acknowledgment records receipt by Codex. Only a later valid update counts as acceptance. An ambiguous transport failure can leave delivery uncertain.
+- Match the first relevant visible `hint` and each `edit` against independently marked speech timestamps. `first_hint_ms` measures visibility only. Check accuracy, unsupported suggestions, decisions, owners, timestamps and all three note layers in the copy.
+- Sum costs across tasks including orientation, corrections, retries and final updates. `api_equivalent_usd` estimates the reported usage at API rates. Check `cost_partial`, `missing_costs_by_task`, failed starts and ends before calculating savings. Per-response `usage` records include cached input, output, reasoning and estimated context size. Codex reports no separate cache-write charge here. Inspect `compaction` notifications when available.
+
 ## Providers and live analysis
 
 Some comparisons below exercise the earlier separate paths for hints and topics. For current behavior, compare the live meeting events with [the selected analysis mode](MEETING_TOOLS.md#control-when-suggestions-appear).
