@@ -499,7 +499,8 @@ pub struct Config {
 
 #[derive(Default)]
 struct State {
-    // Keep accepted coverage across a recovery, including a failed launch.
+    // A replacement still needs its background until a turn carries it.
+    // A transport reconnect can resume that same unseeded thread.
     rebuilding: bool,
     bounded: bool,
     injection_refused: bool,
@@ -1528,15 +1529,12 @@ impl Agent {
         // A transport failure can replace a thread again halfway through
         // recovery. Keep completed work and bound every subsequent drain.
         let replacing = state.sequence > 0 || state.started;
-        let keep_audio =
-            self.config.kind == AgentKind::Ephemeral || state.bounded || state.rebuilding;
+        let keep_audio = self.config.kind == AgentKind::Ephemeral || state.bounded;
         if replacing && (new || requested.audio == AgentAudio::Single) {
             state.forget_pending();
         }
-        // A resumed saved thread still has its transcript. Only a new
-        // thread needs Minuta to rebuild the meeting background.
-        state.rebuilding = new && replacing;
         if new {
+            state.rebuilding = replacing;
             // A name is a convenience. The thread works without one.
             if self.config.kind == AgentKind::Persisted {
                 let _ = rpc.set_name(&thread.id, &self.config.name).await;
@@ -2107,7 +2105,6 @@ impl Agent {
         if reconnect {
             // Release the writer before resuming the saved ID. Temporary
             // sessions have no saved ID, so connect starts a fresh thread.
-            state.rebuilding = true;
             state.close().await;
         }
         self.connect(&mut state, app, dir, id).await?;
