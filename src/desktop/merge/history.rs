@@ -99,7 +99,7 @@ pub(super) fn prior_versions(
 }
 
 // Keep superseded answer citations attached to the question across later moves.
-pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
+pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize, withdrawn: bool) {
     let question = &topic.questions[n];
     if !question.question_id.is_empty()
         && let Some(answer) = &question.answer
@@ -109,15 +109,16 @@ pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
             .and_then(Value::as_array_mut)
             .and_then(|rows| rows.iter_mut().find(|row| same(row, answer)))
     {
-        append(
-            row,
-            &json!({"revisions":[{"question_id":question.question_id}]}),
-        );
+        let mut marker = json!({"question_id":question.question_id});
+        if withdrawn {
+            marker["withdrawn"] = json!(true);
+        }
+        append(row, &json!({"revisions":[marker]}));
     }
 }
 
 pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
-    remember_answer(topic, n);
+    remember_answer(topic, n, true);
     let q = &topic.questions[n];
     let Some(answer) = &q.answer else { return };
     if !topic
@@ -196,6 +197,32 @@ pub(super) fn answer_fields(topic: &Topic) -> Value {
 
 pub(super) fn same_content(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
     old.state == q.state && old.known == q.known && old.gaps == q.gaps
+}
+
+// Reconciliation also opens a question when a caption is edited or muted.
+// Only an explicit withdrawal since this merge can retire an independent answer.
+pub(super) fn withdrawn(topic: &Topic, entry: &Value, id: &str) -> bool {
+    let marked = |row: &Value| {
+        row["revisions"].as_array().is_some_and(|versions| {
+            versions
+                .iter()
+                .any(|v| v["question_id"] == id && v["withdrawn"] == true)
+        })
+    };
+    topic
+        .fields
+        .get("timeline")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                marked(row)
+                    && !["prior", "shared", "evidence"].iter().any(|key| {
+                        entry[*key]
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|r| same(row, r) && marked(r)))
+                    })
+            })
+        })
 }
 
 fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {

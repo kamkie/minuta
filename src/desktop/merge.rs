@@ -437,7 +437,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         };
         // A new citation for the same answer only confirms the destination's
         // account. A changed answer applies through either alias.
-        if history::same_content(&before, current) {
+        if history::same_content(&before, current)
+            || current.answer.is_none() && !history::withdrawn(dest, &entry, &current.question_id)
+        {
             continue;
         }
         let mut original = source.questions[i].clone();

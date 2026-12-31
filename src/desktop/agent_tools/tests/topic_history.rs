@@ -344,3 +344,42 @@ fn repeated_citation_through_either_alias_preserves_an_independent_answer() {
         );
     }
 }
+
+#[test]
+fn folded_answers_only_share_explicit_withdrawals() {
+    for mode in ["withdraw", "source", "destination"] {
+        let mut live = aligned(&["When?", "In 941", "In 942"]);
+        let [a, b] = topics(&mut live);
+        let left = ask(&mut live, &a, "When?", "year", 1);
+        let right = ask(&mut live, &b, "When?", "year", 1);
+        apply(&mut live, answer(&left, 2, "In 941"));
+        apply(&mut live, answer(&right, 3, "In 942"));
+        merge_topics(&mut live, &a, &b);
+        if mode == "withdraw" {
+            apply(
+                &mut live,
+                json!({"op":"update_question","question_id":left,"state":"open"}),
+            );
+        } else {
+            let i = if mode == "source" { 1 } else { 2 };
+            live.rows[i] = TranscriptTurn::new(i as u64 + 1, "Unknown");
+            live.transcript = live
+                .transcript
+                .replace(if i == 1 { "In 941" } else { "In 942" }, "Unknown");
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+        }
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        merge::undo(&mut live.topics).unwrap();
+        conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+        for (topic, turn, valid) in [(&a, 2, mode == "destination"), (&b, 3, mode == "source")] {
+            let q = &live.topic(topic).questions[0];
+            assert_eq!(q.pending(), !valid, "{mode} {topic}");
+            if valid {
+                assert_eq!(q.answer.as_ref().unwrap()["turn_id"], turn);
+                assert_eq!(live.topic(topic).fields["evidence"]["turn_id"], turn);
+            } else {
+                assert!(q.answer.is_none());
+            }
+        }
+    }
+}

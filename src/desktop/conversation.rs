@@ -344,7 +344,9 @@ fn update_question(
         // citation with this ID before replacing the stored question.
         match (&item.questions[i].answer, &q.answer) {
             (Some(_), None) => history::withdraw_answer(item, i),
-            (Some(old), Some(new)) if !history::same(old, new) => history::remember_answer(item, i),
+            (Some(old), Some(new)) if !history::same(old, new) => {
+                history::remember_answer(item, i, false)
+            }
             _ => {}
         }
         item.questions[i] = q;
