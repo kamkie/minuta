@@ -6,9 +6,12 @@ Use [the detector replay](DETECTORS.md) to collect one candidate's unrestricted 
 $fixture = '_scratch/lid/fixture.json'
 python -I -B tests/policy_tests.py
 python -I -B tests/language_policy.py $fixture _scratch/lid/tiny.json _scratch/lid/tiny-pilot --sweep
+python -I -B tests/language_policy.py $fixture _scratch/lid/tiny.json _scratch/lid/paired --compare-with _scratch/lid/ecapa.json --strong 0.65
 ```
 
 Use a new output directory each time. `comparison.json` reports four policies for the cache's split. Each named JSON file also contains the full #114 breakdown by meeting, language, speaker, duration, direction and tags.
+
+`--compare-with` adds `paired.json` for two caches with matching fixture, split and window schedule. It compares final-window classifier outputs before smoothing, by fixture kind. For each label set, divide `paired_correct` by `paired_decided` for accuracy and `paired_decided` by `completed_together` for coverage on common completed audio, including late scores. The `paired_timed` counts instead use only windows both detectors finished on time. Divide each arm's `timed_decided` by `clear` to see deadline-limited coverage across the entire group. The direct filter retains only global PL/EN winners at the strong threshold. Missing vectors, including expired work skipped before inference, supply no paired evidence.
 
 | File | Decision |
 |---|---|
@@ -37,6 +40,6 @@ Freeze the chosen parameters and recording split before running the detector wit
 python -I -B tests/language_policy.py $fixture _scratch/lid/tiny-eval.json _scratch/lid/tiny-held-out --strong 0.75 --mass 0.5 --margin 0.2 --exchange-ms 5000
 ```
 
-* `predictions` and `groups` use the final window, with one result per selected ID. Stale, dropped, excluded or missing evidence yields an explicit null. `first_predictions` and `first_groups` preserve the first non-null decision independently, including mistakes later corrected. A later result cannot backdate a switch. Both measurements use the actual completion timestamp including queueing. Scores arriving over 500 ms after window end are discarded. The scorer also checks the next annotated change.
+* `predictions` and `groups` use the final window, with one result per selected ID. Stale, dropped, excluded or missing evidence yields an explicit null. `first_predictions` and `first_groups` preserve the first non-null decision independently, including mistakes later corrected. A later result cannot backdate a switch. Both measurements use the actual completion timestamp including queueing. Scores arriving over 500 ms after window end stay out of timed decisions and history. The scorer also checks the next annotated change.
 * For [Cohere](COHERE_REFERENCE.md) and [WhisperX](WHISPERX_REFERENCE.md) supply the named file, for example `--labels _scratch/lid/tiny-stress/direct.json`. Use the same fixture and select the corresponding split when reading the reports. Each v1 result records the fixture and cache digests. Only unconflicted direct evidence has `strong: true`. Context-only decisions remain observational and cannot trigger a retry or override alignment. A non-null `detected_ms` is the absolute meeting time when the score became usable. Live consumers apply their own earlier deadlines, including span end plus measured AUTO latency for the selective retry.
 * `reply_success` counts abstentions as misses on clear first replies. Read `delay_ms` alongside `on_time`, `late`, `untimed` and `missed`. A correct label first arriving after the next marked switch contributes a late delay. A missed switch has no correct label. Check unmarked transitions and report `false_per_hour` with `exposure_ms`. No transcription or alignment runs during this comparison.

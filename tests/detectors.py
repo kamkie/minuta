@@ -104,7 +104,7 @@ def observe(worker, settings, batch, clock=None):
             start = load.now()
             at = row["end_ms"]
             dispatch = max(at, previous) if clock is None else max(at, start - clock)
-            if dispatch - at >= MAX_AGE:
+            if clock is not None and dispatch - at >= MAX_AGE:
                 row["status"] = "stale"
                 return
             # The pipe watchdog kills a wedged native process. Never retry a failed model.
@@ -116,11 +116,10 @@ def observe(worker, settings, batch, clock=None):
                 return
             probs = distribution(settings["labels"], result["scores"])
             settings.update(cpu_ms=result["cpu_ms"], peak_bytes=result["peak_bytes"])
-            row.update(ready_ms=previous, inference_ms=result["inference_ms"])
-            if previous - at > MAX_AGE:
-                row["status"] = "stale"
-            else:
-                row.update(status="ok", scores=result["scores"], **alternatives(probs))
+            # Retain late computations for offline classification, never for timed decisions.
+            row.update(ready_ms=previous, inference_ms=result["inference_ms"],
+                       status="stale" if previous - at > MAX_AGE else "ok",
+                       scores=result["scores"], **alternatives(probs))
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
             settings["failure"] = type(error).__name__
             row["status"] = "failed"
@@ -176,7 +175,7 @@ def predictions(rows, subset):
     for row in rows:
         if not row["final"]:
             continue
-        label = row.get(subset)
+        label = row.get(subset) if row["status"] == "ok" else None
         # Keep model-specific labels in the cache. v1 accepts only ISO language codes.
         if label:
             label = label.split("-")[0]

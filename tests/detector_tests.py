@@ -66,13 +66,27 @@ class DetectorTests(unittest.TestCase):
                 patch.object(d.replay, "worker_read", return_value=fake_reply()):
             d.observe(True, dict(labels=LABELS), [(row, b"x")])
         self.assertEqual(row["status"], "stale")
-        self.assertNotIn("scores", row)
+        self.assertEqual(row["scores"], json.loads(fake_reply())["scores"])
+        self.assertEqual(row["pair"], "en")
+        self.assertIsNone(next(d.predictions([row], "pair"))["language"])
         self.assertNotIn("detected_ms", next(d.predictions([row], "pair")))
         rows = [dict(end_ms=100), dict(end_ms=200)]
         with patch.object(d.replay, "worker_read", side_effect=RuntimeError) as infer:
             d.observe(True, {}, [(r, b"x") for r in rows])
         self.assertEqual(infer.call_count, 1)
         self.assertEqual([r["status"] for r in rows], ["failed", "unavailable"])
+
+    def test_offline_completes_backlog_but_paced_replay_skips_expired_work(self):
+        rows = [dict(end_ms=1000), dict(end_ms=1000)]
+        with patch.object(d.load, "now", side_effect=[0, 501, 501, 510]), \
+                patch.object(d.replay, "worker_read", return_value=fake_reply()):
+            d.observe(True, dict(labels=LABELS), [(r, b"x") for r in rows])
+        self.assertTrue(all(r["status"] == "stale" and r["scores"] for r in rows))
+        expired = dict(end_ms=1000)
+        with patch.object(d.load, "now", return_value=1501), patch.object(d.replay, "worker_read") as call:
+            d.observe(True, dict(labels=LABELS), [(expired, b"x")], 0)
+        call.assert_not_called()
+        self.assertEqual(expired, dict(end_ms=1000, status="stale"))
 
     def test_nonblocking_capacity(self):
         # Release inference only after submission of the third job.

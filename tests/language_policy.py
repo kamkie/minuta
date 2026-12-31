@@ -1,6 +1,6 @@
 """Observational language policies for cached detector scores. See docs/LANGUAGE_POLICY.md."""
 import argparse
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass
 import itertools
 from pathlib import Path
@@ -108,19 +108,52 @@ def index_cache(spans, cache):
                 raise ValueError("contradictory duplicate window")
             continue
         seen[key] = row
-        if row["status"] == "ok":
+        if row["status"] == "ok" or (row["status"] == "stale" and "scores" in row):
             ready = row["ready_ms"]
             if type(ready) is not int or ready < row["end_ms"]:
                 raise ValueError("impossible completion time")
-            probs = detectors.distribution(labels, row["scores"])
+            row = dict(row, probs=detectors.distribution(labels, row["scores"]))
             if ready - row["end_ms"] > detectors.MAX_AGE:
-                row = dict(row, status="stale")
-            else:
-                row = dict(row, probs=probs)
+                row["status"] = "stale"
         grouped[row["id"]].append(row)
     if seen.keys() != expected.keys():
         raise ValueError("incomplete cache")
     return grouped
+
+
+def paired_final_scores(spans, left, right, thresholds):
+    """Compare final-window classifiers without changing either cache's clock."""
+    groups = {}
+    for span in spans:
+        target = span["language"]
+        if not replay.language(target):
+            continue
+        group = groups.setdefault(span["kind"], dict(clear=0, completed_together=0,
+                                                     on_time_together=0, arms={}))
+        group["clear"] += 1
+        finals = [next(r for r in cache[span["id"]] if r["final"]) for cache in (left, right)]
+        completed = all("probs" in r for r in finals)
+        timely = all(r["status"] == "ok" for r in finals)
+        group["completed_together"] += completed
+        group["on_time_together"] += timely
+        for side, row in zip(("left", "right"), finals):
+            arm = group["arms"].setdefault(side, dict(completed=0, on_time=0, scores={}))
+            arm["completed"] += "probs" in row
+            arm["on_time"] += row["status"] == "ok"
+            if "probs" not in row:
+                continue
+            choices = detectors.alternatives(row["probs"])
+            winner = choices["full"]
+            choices["direct"] = (winner if winner in detectors.PAIR and
+                                 row["probs"][winner] >= thresholds.strong else None)
+            for mode in ("full", "cohere", "pair", "direct"):
+                label = (choices[mode] or "").split("-")[0]
+                counts = arm["scores"].setdefault(mode, Counter())
+                for sample, include in (("paired", completed), ("paired_timed", timely),
+                                        ("timed", row["status"] == "ok")):
+                    counts[sample + "_decided"] += int(include and replay.language(label))
+                    counts[sample + "_correct"] += int(include and label == target)
+    return groups
 
 
 def meeting_decisions(spans, grouped, mode, thresholds):
@@ -212,7 +245,20 @@ def run(args):
     thresholds = Thresholds(args.strong, args.mass, args.margin, args.exchange_ms)
     metadata = dict(thresholds=asdict(thresholds), detector=settings,
                     cache_sha256=replay.file_hash(args.cache), policy_sha256=replay.file_hash(Path(__file__)))
+    if args.compare_with:
+        other = replay.read_json(args.compare_with)
+        peer = other["settings"]
+        if (other["version"] != 1 or other["fixture_sha256"] != digest or "failure" in peer
+                or peer["backend"] not in ("tiny", "ecapa") or peer["split"] != split
+                or peer["sliding"] != settings["sliding"]):
+            raise ValueError("need a successful cache with matching fixture, split and windows")
+        paired = paired_final_scores(spans, grouped, index_cache(spans, other), thresholds)
     args.output.mkdir(parents=True)
+    if args.compare_with:
+        replay.write_json(args.output / "paired.json", dict(
+            fixture_sha256=digest, split=split, strong=thresholds.strong, groups=paired,
+            left=dict(backend=settings["backend"], sha256=metadata["cache_sha256"]),
+            right=dict(backend=peer["backend"], sha256=replay.file_hash(args.compare_with))))
     report = {}
     for mode in MODES:
         result = compare(spans, grouped, mode, thresholds)
@@ -247,4 +293,5 @@ if __name__ == "__main__":
     parser.add_argument("--margin", type=float, default=Thresholds.margin)
     parser.add_argument("--exchange-ms", type=int, default=Thresholds.exchange_ms)
     parser.add_argument("--sweep", action="store_true")
+    parser.add_argument("--compare-with", type=Path, help="another cache for paired final-window accuracy")
     run(parser.parse_args())

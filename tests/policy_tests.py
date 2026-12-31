@@ -124,6 +124,29 @@ class PolicyTests(unittest.TestCase):
         cache["observations"][0]["ready_ms"] = 1500
         self.assertEqual(compare(spans, cache)["predictions"][1]["reason"], "exchange")
 
+    def test_paired_accuracy_keeps_completed_stale_scores_out_of_timed_history(self):
+        spans = [span("a", 0), span("b", 1000), span("c", 2000), span("d", 3000)]
+        left, right = [cache_for(spans, scores) for scores in ([PL] * 4, [EN, CLOSE, PL, PL])]
+        for cache in (left, right):
+            extra = [c for c in policy.detectors.COHERE if c not in cache["settings"]["labels"]]
+            cache["settings"]["labels"].extend(extra)
+            for r in cache["observations"]:
+                r["scores"] = r["scores"] + [0.] * len(extra)
+        late, _, dropped, _ = right["observations"]
+        late.update(status="stale", ready_ms=1501)
+        dropped.update(status="dropped")
+        del dropped["scores"], dropped["ready_ms"]
+        decisions = compare(spans, right)["predictions"]
+        self.assertEqual([r["reason"] for r in decisions], ["stale", "uncertain", "dropped", "direct"])
+        paired = policy.paired_final_scores(spans, policy.index_cache(spans, left),
+                                            policy.index_cache(spans, right), policy.Thresholds())["synthetic"]
+        self.assertEqual((paired["clear"], paired["completed_together"], paired["on_time_together"]),
+                         (4, 3, 2))
+        a, b = [v["scores"]["pair"] for v in paired["arms"].values()]
+        self.assertEqual((a["paired_correct"], b["paired_correct"]), (3, 2))
+        self.assertEqual((a["paired_timed_correct"], b["paired_timed_correct"]), (2, 2))
+        self.assertEqual((a["timed_decided"], b["timed_decided"]), (4, 2))
+
     def test_excluded_audio_new_meeting_and_simultaneous_sources(self):
         spans = [span("a", 0, private_dictation=True), span("b", 1000, tags=["muted"]),
                  span("c", 2000, command=True), span("d", 3000), span("e", 4000),
