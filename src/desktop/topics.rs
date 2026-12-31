@@ -711,7 +711,7 @@ impl Desktop {
                 .items_start()
                 .gap_1p5()
                 .when(!questions_only, |d| {
-                    d.child(disclosure(!closed, cx).mt(px(3.)))
+                    d.child(disclosure(!closed, cx).mt_0p5())
                 })
                 .child(
                     div()
@@ -719,10 +719,10 @@ impl Desktop {
                         .test_support()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
                         .whitespace_normal()
-                        .line_height(px(22.))
+                        .line_height(px(20.))
                         .child(item.title.clone()),
                 )
                 .child(Self::tag(status, color));
@@ -747,8 +747,13 @@ impl Desktop {
                 } else {
                     A::ToggleSubject(n)
                 };
+                let hint = if closed {
+                    tr("Expand topic", "Rozwiń temat")
+                } else {
+                    tr("Collapse topic", "Zwiń temat")
+                };
                 card = card.child(
-                    self.control(action, item.title.clone(), false, true, cx)
+                    self.control(action, format!("{hint} · {}", item.title), false, true, cx)
                         .toggled(!closed)
                         .aria_expanded(!closed)
                         .w_full()

@@ -256,13 +256,18 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Button {
         let label = label.into();
+        let size = if matches!(action, A::ToggleNotes(_)) {
+            15.
+        } else {
+            13.
+        };
         self.control(action, label.clone(), false, true, cx)
             .toggled(expanded)
             .aria_expanded(expanded)
             .px_0()
             .min_h(px(24.))
             .child(disclosure(expanded, cx))
-            .child(label)
+            .child(div().text_size(px(size)).child(label))
     }
 
     fn note_section(
@@ -279,6 +284,16 @@ impl Desktop {
             .flex_wrap()
             .child(
                 self.disclosure_button(A::ToggleNotes(id), title, !closed, cx)
+                    .when(id == NotesSection::Topics, |button| {
+                        let hint = if closed {
+                            tr("Expand Topics section", "Rozwiń sekcję Tematy")
+                        } else {
+                            tr("Collapse Topics section", "Zwiń sekcję Tematy")
+                        };
+                        button
+                            .tooltip(hint)
+                            .accessibility_label(format!("{hint} · {}", self.topics.topics.len()))
+                    })
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(div().flex_1().h(px(1.)).bg(c.border))
@@ -502,7 +517,13 @@ impl Desktop {
         }
         body = body.child(topics);
         if !state.topics_closed {
-            body = body
+            let mut contents = column()
+                .flex_shrink_0()
+                .gap_1p5()
+                .ml_2()
+                .border_l_1()
+                .border_color(c.border)
+                .pl_2p5()
                 .child(
                     self.topic_editor(cx)
                         .id("topic-editor")
@@ -511,8 +532,9 @@ impl Desktop {
                 )
                 .child(self.topic_list(cx));
             if ai && !self.summary.is_empty() {
-                body = body.child(self.legacy_notes(cx));
+                contents = contents.child(self.legacy_notes(cx));
             }
+            body = body.child(contents);
         }
         if ai && self.live_drafts(cx) {
             let writing = self

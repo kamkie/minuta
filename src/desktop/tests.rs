@@ -1907,7 +1907,12 @@ fn topic_disclosures_keep_wrapped_peers_separate_across_filters(cx: &mut TestApp
         });
         w.render_frame(cx);
         assert_eq!(w.find("ToggleNotes(Personal)").expanded(), Some(false));
-        assert_eq!(w.find("ToggleNotes(Topics)").expanded(), Some(true));
+        let section = w.find("ToggleNotes(Topics)");
+        assert_eq!(section.expanded(), Some(true));
+        assert_eq!(section.label(), Some("Collapse Topics section · 4"));
+        let left = section.bounds().left();
+        assert_eq!(left, w.find("ToggleNotes(Personal)").bounds().left());
+        assert!(w.find("FilterTopics(0)").bounds().left() >= left + px(18.));
         w.click(("topic-title", 1usize), cx);
         w.click("ToggleSubject(2)", cx);
         w.click("FilterTopics(1)", cx);
@@ -1918,6 +1923,10 @@ fn topic_disclosures_keep_wrapped_peers_separate_across_filters(cx: &mut TestApp
             let button = toggle.bounds();
             let title = w.find(("topic-title", i)).bounds();
             let card = w.find(("topic-card", i)).bounds();
+            assert!(button.left() >= left + px(18.));
+            let action = if open { "Collapse" } else { "Expand" };
+            let label = format!("{action} topic · Weekend opening hours at library branch {i}");
+            assert_eq!(toggle.label(), Some(label.as_str()));
             assert_eq!(toggle.expanded(), Some(open));
             assert_eq!(w.try_find(("topic-detail", i)).is_some(), open);
             assert_eq!(w.try_find(("topic-actions", i)).is_some(), open);
@@ -1928,6 +1937,13 @@ fn topic_disclosures_keep_wrapped_peers_separate_across_filters(cx: &mut TestApp
             }
         }
         w.click("ToggleNotes(Topics)", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("ToggleNotes(Topics)").label(),
+            Some("Expand Topics section · 4")
+        );
+        assert!(w.try_find("FilterTopics(0)").is_none());
+        assert!(w.try_find("ToggleSubject(0)").is_none());
         w.click("ToggleNotes(Topics)", cx);
         w.render_frame(cx);
         assert_eq!(w.find("ToggleSubject(2)").expanded(), Some(false));
@@ -1947,6 +1963,7 @@ fn topic_disclosures_keep_wrapped_peers_separate_across_filters(cx: &mut TestApp
         w.render_frame(cx);
         for i in 0..4usize {
             let toggle = w.find(format!("ToggleCovered({i})"));
+            assert!(toggle.bounds().left() >= left + px(18.));
             let title = w.find(("topic-title", i)).bounds();
             assert_eq!(toggle.expanded(), Some(i == 3));
             assert_eq!(w.try_find(("topic-detail", i)).is_some(), i == 3);
@@ -2009,6 +2026,7 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
             );
         }
         assert!(w.find_all("topic-0/proof-1/TurnEvidence(1)").is_empty());
+        assert!(w.find("TopicHistory(0)").bounds().left() >= w.find("ToggleSubject(0)").bounds().left() + px(20.));
         w.click("TopicHistory(0)",cx);
         w.render_frame(cx);
         let bar=w.find(("topic-actions",0usize)).bounds();
