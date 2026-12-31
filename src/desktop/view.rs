@@ -3,6 +3,7 @@ use gpui_kit::component::{checkbox::Checkbox, switch::Switch};
 /// One height for every button in the recording bar.
 pub(super) const DECK_BUTTON: f32 = 28.;
 pub(super) const RAIL_WIDTH: f32 = 40.;
+const RAIL_BUTTON_WIDTH: f32 = 35.;
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
@@ -17,12 +18,45 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
 
+// GPUI positions the scrollbar overlay inside its parent. Keep it beside the
+// scrolling content so both the thumb and its hit target stay in the viewport.
+#[track_caller] // GPUI uses the call site as the scrollbar ID.
+pub(super) fn scroll_panel(
+    body: impl IntoElement + Styled + StatefulInteractiveElement,
+    scroll: &ScrollHandle,
+) -> Div {
+    column()
+        .relative()
+        .flex_1()
+        .child(
+            body.flex_1()
+                .pr(gpui_kit::component::scroll::Scrollbar::width())
+                .overflow_y_scroll()
+                .track_scroll(scroll),
+        )
+        .vertical_scrollbar(scroll)
+}
+
 pub(super) fn icon(id: Glyph, size: f32, cx: &App) -> Svg {
     svg()
         .data(&resources::icon_svg(&id.path()))
         .text_color(cx.theme().muted_foreground)
         .size(px(size))
         .flex_shrink_0()
+}
+fn icon_button(button: Button, glyph: Glyph, active: bool, cx: &App) -> Button {
+    button
+        .w(px(RAIL_BUTTON_WIDTH))
+        .p_0()
+        .child(icon(glyph, 20., cx).when(active, |i| i.text_color(cx.theme().colors.primary)))
+}
+pub(super) fn disclosure(expanded: bool, cx: &App) -> Svg {
+    let glyph = if expanded {
+        Glyph::ChevronDown
+    } else {
+        Glyph::ChevronRight
+    };
+    icon(glyph, 16., cx)
 }
 pub(super) fn heading(label: impl Into<String>, color: Hsla) -> Div {
     div()
@@ -196,12 +230,20 @@ impl Desktop {
         let idle = self.idle();
         let mut list = column().id("list").flex_1();
         if self.history.is_empty() {
+            let note = t(match self.library {
+                Library::Loading => "Loading meetings…",
+                Library::Ready => "Your recordings and notes will appear here.",
+                Library::Failed => "Could not load meetings.",
+            });
             list = list.child(
                 div()
+                    .id("library-status")
+                    .test_support()
+                    .aria_label(note)
                     .p_2()
                     .text_color(c.muted_foreground)
                     .text_size(px(13.))
-                    .child(t("Your recordings and notes will appear here.")),
+                    .child(note),
             );
         }
         for m in &self.history {
@@ -402,13 +444,11 @@ impl Desktop {
             .py(px(6.));
         for (action, glyph, label, active) in top {
             let enabled = self.ui.can_toggle_pane(&action, analysis);
+            let control = self.control_in("rail/", action, t(label), active, enabled, cx);
             rail = rail.child(
-                self.control_in("rail/", action, t(label), active, enabled, cx)
-                    .w(px(35.))
+                icon_button(control, glyph, active, cx)
                     .h(px(button))
-                    .mb(px(gap))
-                    .p_0()
-                    .child(icon(glyph, 20., cx).text_color(color(active))),
+                    .mb(px(gap)),
             );
         }
         rail = rail
@@ -465,7 +505,7 @@ impl Desktop {
             }
             rail = rail.child(
                 self.control_in("rail/", action, panels::name(page), active, true, cx)
-                    .w(px(35.))
+                    .w(px(RAIL_BUTTON_WIDTH))
                     .h(px(button + if labels { length } else { 0. }))
                     .mt(px(gap))
                     .p_0()
@@ -534,13 +574,7 @@ impl Desktop {
     }
     /// Both themes, or only the other one where space is short.
     pub(super) fn theme_switch(&self, both: bool, cx: &Context<Self>) -> Div {
-        let c = cx.theme().colors;
-        let mut themes = row()
-            .flex_shrink_0()
-            .border_1()
-            .border_color(c.border)
-            .rounded_lg()
-            .p_1();
+        let mut themes = row().flex_shrink_0().gap(px(3.));
         for (id, glyph, name, active) in [
             (
                 A::Theme(true),
@@ -558,16 +592,8 @@ impl Desktop {
         .into_iter()
         .filter(|(.., active)| both || !active)
         {
-            themes = themes.child(
-                self.control(id, t(name), active, true, cx)
-                    .size(px(25.))
-                    .p_0()
-                    .child(icon(glyph, 16., cx).text_color(if active {
-                        c.primary
-                    } else {
-                        c.muted_foreground
-                    })),
-            );
+            let control = self.control(id, t(name), active, true, cx);
+            themes = themes.child(icon_button(control, glyph, active, cx).h(px(32.)));
         }
         themes
     }
@@ -722,11 +748,6 @@ impl Desktop {
             .id("deck-status")
             .test_support()
             .aria_label(label);
-        let clock = div()
-            .text_size(px(if narrow { 17. } else { 22. }))
-            .font_family("Consolas")
-            .font_weight(FontWeight::MEDIUM)
-            .child(clock(self.ms()));
         let mut deck = div()
             .flex()
             .flex_shrink_0()
@@ -778,7 +799,7 @@ impl Desktop {
                 .h(px(if tight { 49. } else { 63. }))
                 .px(px(if narrow { 8. } else { 12. }))
                 .child(status)
-                .child(clock);
+                .child(self.live_clock(narrow));
             if let Some(talk) = &self.session.talk {
                 deck = deck.child(
                     self.talk_status(talk, cx)
@@ -787,7 +808,7 @@ impl Desktop {
                         .overflow_hidden(),
                 );
             } else {
-                deck = deck.child(self.energy_graph(wave_h, narrow, cx).flex_1());
+                deck = deck.child(self.live_graph(wave_h, narrow, cx));
             }
             deck.child(actions)
         } else {
@@ -799,7 +820,7 @@ impl Desktop {
                         .justify_between()
                         .h(px(26.))
                         .child(status)
-                        .child(clock),
+                        .child(self.clock_face(narrow)),
                 )
                 .child(self.energy_graph(wave_h, false, cx).mt_2().mb_4())
                 .child(
@@ -1055,6 +1076,11 @@ impl Render for Desktop {
         let width = f32::from(w.viewport_size().width);
         let h = f32::from(w.viewport_size().height);
         self.refresh_lanes(cx);
+        self.slots.clear(w.is_a11y_active());
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
         self.ui.width = Workspace::width(width, self.prefs.panel_width);
         let side = if self.sidebar {
             self.ui.sidebar(width)

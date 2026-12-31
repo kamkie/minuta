@@ -1,6 +1,6 @@
 //! Shared recording surface. Manual text, topic evidence and generated
 //! Markdown keep their existing storage and refresh lifecycles.
-use super::view::{column, heading, icon, row};
+use super::view::{column, disclosure, heading, row};
 use super::*;
 use gpui_kit::component::text::TextView;
 
@@ -40,20 +40,17 @@ impl Default for NotesView {
     }
 }
 impl Workspace {
-    pub(super) fn show_actions(&mut self) {
+    pub(super) fn show_topics(&mut self) {
         self.no_notes = false;
-        self.folded = false;
         self.notes.topics_closed = false;
     }
     pub fn start_notes(&mut self) {
         let goal_visible = self.visible(Page::Topics);
         self.remove(Page::Topics);
         self.notes = NotesView::default();
-        self.folded = false;
         self.notes.goal_open = goal_visible || self.goal;
         if self.notes.goal_open || self.references || self.add_topic {
             self.no_notes = false;
-            self.folded = false;
         }
     }
 }
@@ -118,8 +115,11 @@ fn highlights<'a>(
 
 // The overview and details of a live draft. A layer without anything below its
 // headings counts as missing.
-fn working_layers(text: &str) -> (Option<String>, Option<String>) {
-    let (overview, details) = text
+fn working_layers(
+    text: &str,
+    has_topic_evidence: impl FnOnce() -> bool,
+) -> (Option<String>, Option<String>) {
+    let (intro, details) = text
         .trim_start()
         .strip_prefix(store::DETAIL_MARKER)
         .map_or_else(|| store::note_parts(text), |details| ("", details));
@@ -128,10 +128,28 @@ fn working_layers(text: &str) -> (Option<String>, Option<String>) {
             .replace(store::NOTE_MARKER, "")
             .replace(store::DETAIL_MARKER, "");
         text.lines()
-            .any(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
             .then_some(text)
     };
-    (layer(overview), layer(details))
+    if details.is_empty() {
+        return (layer(intro), None);
+    }
+    // note_parts can move later sections of a long draft into Details.
+    // Only the explicit marker separates evidence from the working note.
+    let full = text
+        .split_once(store::DETAIL_MARKER)
+        .map_or(text, |(note, _)| note)
+        .trim();
+    let overview = layer(full);
+    if overview.is_some() && has_topic_evidence() {
+        return (overview, None);
+    }
+    let overview = if full == intro {
+        overview
+    } else {
+        layer(intro)
+    };
+    (overview, layer(details))
 }
 
 // GPUI runs frame callbacks before drawing. Give a newly opened panel
@@ -164,7 +182,6 @@ impl Desktop {
         };
         *toggle = !*toggle;
         if section == NotesSection::Goal {
-            self.ui.folded = false;
             state.scroll.set_offset(Default::default());
         }
         if section == NotesSection::Personal && !*toggle {
@@ -172,9 +189,7 @@ impl Desktop {
         }
     }
     pub(super) fn reveal_topic(&mut self, i: usize, w: &Window) {
-        self.ui.no_notes = false;
-        self.ui.folded = false;
-        self.ui.notes.topics_closed = false;
+        self.ui.show_topics();
         self.session.selected = Some(i);
         self.session.topic_filter = 0;
         if let Some(item) = self.topics.topics.get(i) {
@@ -227,6 +242,28 @@ impl Desktop {
         self.edit_topic(w, cx);
     }
 
+    pub(super) fn disclosure_button(
+        &self,
+        action: A,
+        label: impl Into<String>,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let label = label.into();
+        let size = if matches!(action, A::ToggleNotes(_)) {
+            15.
+        } else {
+            13.
+        };
+        self.control(action, label.clone(), false, true, cx)
+            .toggled(expanded)
+            .aria_expanded(expanded)
+            .px_0()
+            .min_h(px(24.))
+            .child(disclosure(expanded, cx))
+            .child(div().text_size(px(size)).child(label))
+    }
+
     fn note_section(
         &self,
         id: NotesSection,
@@ -240,22 +277,18 @@ impl Desktop {
             .flex_shrink_0()
             .flex_wrap()
             .child(
-                self.control(A::ToggleNotes(id), title.clone(), false, true, cx)
-                    .px_0()
-                    .child(
-                        row()
-                            .gap_1p5()
-                            .child(icon(
-                                if closed {
-                                    Glyph::ChevronDown
-                                } else {
-                                    Glyph::ChevronUp
-                                },
-                                14.,
-                                cx,
-                            ))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
-                    ),
+                self.disclosure_button(A::ToggleNotes(id), title, !closed, cx)
+                    .when(id == NotesSection::Topics, |button| {
+                        let hint = if closed {
+                            tr("Expand Topics section", "Rozwiń sekcję Tematy")
+                        } else {
+                            tr("Collapse Topics section", "Zwiń sekcję Tematy")
+                        };
+                        button
+                            .tooltip(hint)
+                            .accessibility_label(format!("{hint} · {}", self.topics.topics.len()))
+                    })
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(div().flex_1().h(px(1.)).bg(c.border))
     }
@@ -352,32 +385,17 @@ impl Desktop {
             .gap_1p5()
             .flex_shrink_0()
             .flex_wrap()
-            .child(heading(t("Live notes"), c.primary))
+            .min_h(px(26.))
+            .child(
+                heading(t("Live notes"), c.primary)
+                    .id("live-notes-title")
+                    .test_support(),
+            )
             .child(div().flex_1())
             .when(ai && self.ui.no_hints, |h| {
                 h.child(self.analysis_status(cx))
                     .children(self.header_stop(cx))
-            })
-            .child(
-                self.control(
-                    A::Fold,
-                    t(if self.ui.folded { "Expand" } else { "Collapse" }),
-                    false,
-                    self.ui.can_toggle_pane(&A::Fold, ai),
-                    cx,
-                )
-                .p_0()
-                .size(px(26.))
-                .child(icon(
-                    if self.ui.folded {
-                        Glyph::ChevronDown
-                    } else {
-                        Glyph::ChevronUp
-                    },
-                    16.,
-                    cx,
-                )),
-            );
+            });
         let panel = column()
             .px_3()
             .py_2p5()
@@ -388,18 +406,10 @@ impl Desktop {
                 c.popover
             })
             .child(header.id("live-notes").test_support());
-        if self.ui.folded || self.session.stopping {
+        if self.session.stopping {
             return panel;
         }
-        let mut body = column()
-            .id("notes-body")
-            .test_support()
-            .flex_1()
-            .gap_1p5()
-            .pr_1()
-            .overflow_y_scroll()
-            .vertical_scrollbar(&state.scroll)
-            .track_scroll(&state.scroll);
+        let mut body = column().id("notes-body").test_support().gap_1p5();
         body = body.child(self.note_section(
             NotesSection::Goal,
             if self.get("goal", cx).is_empty() && self.goal_suggestion().is_some() {
@@ -483,7 +493,13 @@ impl Desktop {
         }
         body = body.child(topics);
         if !state.topics_closed {
-            body = body
+            let mut contents = column()
+                .flex_shrink_0()
+                .gap_1p5()
+                .ml_2()
+                .border_l_1()
+                .border_color(c.border)
+                .pl_2p5()
                 .child(
                     self.topic_editor(cx)
                         .id("topic-editor")
@@ -492,8 +508,9 @@ impl Desktop {
                 )
                 .child(self.topic_list(cx));
             if ai && !self.summary.is_empty() {
-                body = body.child(self.legacy_notes(cx));
+                contents = contents.child(self.legacy_notes(cx));
             }
+            body = body.child(contents);
         }
         if ai && self.live_drafts(cx) {
             let writing = self
@@ -502,7 +519,9 @@ impl Desktop {
                 .writing
                 .then(|| self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
             let (overview, details) =
-                working_layers(&self.session.drafts.working().unwrap_or_default());
+                working_layers(&self.session.drafts.working().unwrap_or_default(), || {
+                    self.has_topic_evidence()
+                });
             if let Some(text) = overview {
                 body = body.child(
                     self.note_section(
@@ -549,7 +568,7 @@ impl Desktop {
                 )));
             }
         }
-        panel.child(body)
+        panel.child(view::scroll_panel(body, &state.scroll))
     }
 }
 
@@ -564,16 +583,34 @@ mod tests {
             format!("{more}\n\n{details}"),
             format!("{note}\n\n{more}\n\n{details}"),
             format!("# Party plan\n\n{note}\n\n{more}\n\n{details}"),
+            format!("## TL;DR\n\n{note}\n\n  ### Menu\n\n{more}\n\n{details}"),
         ] {
-            let (overview, evidence) = working_layers(&text);
+            let (overview, evidence) = working_layers(&text, || unreachable!());
             assert_eq!(overview, None, "{text}");
             assert_eq!(evidence.unwrap().trim(), details);
         }
-        assert_eq!(working_layers(""), (None, None));
+        assert_eq!(working_layers("", || unreachable!()), (None, None));
         assert_eq!(
-            working_layers("Rice is ordered."),
+            working_layers("Rice is ordered.", || unreachable!()),
             (Some("Rice is ordered.".into()), None)
         );
+    }
+
+    #[test]
+    fn topic_evidence_keeps_all_working_sections_before_explicit_details() {
+        let intro = "We reviewed the lunch order. ".repeat(22);
+        let sections = "### Decisions\nRice is ordered.\n\n### Next steps\nAda will collect it.";
+        let note = format!("{}\n\n{sections}", intro.trim());
+        let evidence = "- 00:05 Ada confirms the order.";
+        let mixed = format!("{note}\n\n{}\n\n{evidence}", store::DETAIL_MARKER);
+        for draft in [&note, &mixed] {
+            assert_eq!(working_layers(draft, || true), (Some(note.clone()), None));
+            let (summary, fallback) = working_layers(draft, || false);
+            assert_eq!(summary.as_deref(), Some(intro.trim()));
+            let fallback = fallback.unwrap();
+            assert!(fallback.starts_with(sections));
+            assert_eq!(fallback.contains(evidence), draft == &mixed);
+        }
     }
 
     #[test]

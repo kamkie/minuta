@@ -1,4 +1,4 @@
-use super::{Event, Fault, Request, ToolCall, ToolHandler, nonempty};
+use super::{Event, Fault, Request, ResumeOutcome, ToolCall, ToolHandler, nonempty};
 use crate::quality::astra_codex::usage_delta;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -46,12 +46,41 @@ async fn write(
     writer.shutdown().await
 }
 
-// Start responses have effects on this connection even after the caller
+// Start and resume responses have effects on this connection even after the caller
 // stops waiting. Keep those IDs until the server answers or disconnects.
 enum FollowUp {
     TurnStart(String),
     ThreadStart,
+    ThreadResume(String),
     None,
+}
+
+// Subscriptions are per connection, not per request. A retry can acquire the
+// same writer before an abandoned resume answers, or fail after it succeeds.
+#[derive(Default)]
+struct Subscription {
+    opening: usize,
+    active: bool,
+    needs_release: bool,
+}
+
+fn release_orphan(
+    subscriptions: &mut HashMap<String, Subscription>,
+    thread: &str,
+    next_id: &mut u64,
+    out: &UnboundedSender<Value>,
+) {
+    let state = &subscriptions[thread];
+    if state.opening == 0 && !state.active {
+        if state.needs_release {
+            // Best effort only. Ignore the eventual response.
+            *next_id += 1;
+            let _ = out.send(json!({
+                "id":*next_id, "method":"thread/unsubscribe", "params":{"threadId":thread}
+            }));
+        }
+        subscriptions.remove(thread);
+    }
 }
 
 async fn read(
@@ -66,6 +95,7 @@ async fn read(
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     let mut pending = HashMap::new();
+    let mut subscriptions = HashMap::<String, Subscription>::new();
     let mut usage: HashMap<String, Usage> = HashMap::new();
     let mut tools = JoinSet::new();
     let mut next_id = 0_u64;
@@ -74,26 +104,54 @@ async fn read(
         let mut frame = (&mut reader).take((MAX_LINE - line.len()) as u64);
         tokio::select! {
             request = requests.recv() => {
-                let Some(request) = request else { break };
-                let mut message = json!({"method":request.method});
-                message["params"] = request.params;
-                if let Some(reply) = request.reply {
+                let (method, params, reply) = match request {
+                    None => break,
+                    Some(Request::EndResume { thread, outcome }) => {
+                        let state = subscriptions.get_mut(&thread).unwrap();
+                        state.opening -= 1;
+                        match outcome {
+                            ResumeOutcome::Accepted => state.active = true,
+                            ResumeOutcome::TimedOut => state.needs_release = true,
+                            ResumeOutcome::Abandoned => {}
+                        }
+                        release_orphan(&mut subscriptions, &thread, &mut next_id, &out);
+                        continue;
+                    }
+                    Some(Request::Call { method, params, reply }) => (method, params, reply),
+                };
+                let mut message = json!({"method":method});
+                message["params"] = params;
+                if let Some(reply) = reply {
+                    let thread = message["params"]["threadId"].as_str();
+                    // Balance EndResume even if cancelled before dispatch.
+                    if let ("thread/resume", Some(id)) = (method, thread) {
+                        subscriptions.entry(id.to_owned()).or_default().opening += 1;
+                    }
                     if reply.is_closed() {
                         continue;
                     }
                     next_id += 1;
-                    message["id"] = json!(next_id);
-                    let thread = message["params"]["threadId"].as_str();
-                    // A replay can precede the resume response. Mark the thread
-                    // before sending anything to the child.
-                    if request.method == "thread/resume" && let Some(id) = thread {
-                        usage.insert(id.to_owned(), Usage::resumed());
-                    }
-                    let follow_up = match (request.method, thread) {
+                    let follow_up = match (method, thread) {
                         ("turn/start", Some(id)) => FollowUp::TurnStart(id.to_owned()),
                         ("thread/start", _) => FollowUp::ThreadStart,
+                        ("thread/resume", Some(id)) => {
+                            // History can be replayed before the response.
+                            if !subscriptions[id].active {
+                                usage.insert(id.to_owned(), Usage::resumed());
+                            }
+                            FollowUp::ThreadResume(id.to_owned())
+                        }
+                        ("thread/unsubscribe", Some(id)) => {
+                            if let Some(state) = subscriptions.get_mut(id) {
+                                state.active = false;
+                                state.needs_release = false;
+                                release_orphan(&mut subscriptions, id, &mut next_id, &out);
+                            }
+                            FollowUp::None
+                        }
                         _ => FollowUp::None,
                     };
+                    message["id"] = json!(next_id);
                     pending.insert(next_id, (reply, follow_up));
                     pending.retain(|_, (tx, action)| !tx.is_closed() || !matches!(action, FollowUp::None));
                 }
@@ -133,16 +191,22 @@ async fn read(
                                 &json!({"threadId":thread,"turn":response["turn"]}),
                             );
                         }
-                        if let Err(Ok(orphan)) = reply.send(result)
-                            && matches!(action, FollowUp::ThreadStart)
-                            && let Ok(thread) = nonempty(&orphan["thread"]["id"], "thread.id")
-                        {
-                            // Best effort only. Allocate a distinct request ID
-                            // and let the reader ignore its eventual response.
-                            next_id += 1;
-                            let _ = out.send(json!({
-                                "id":next_id, "method":"thread/unsubscribe", "params":{"threadId":thread}
-                            }));
+                        let opened = result.as_ref().ok().and_then(|response| {
+                            let id = nonempty(&response["thread"]["id"], "thread.id").ok();
+                            match &action {
+                                FollowUp::ThreadStart => id.map(str::to_owned),
+                                FollowUp::ThreadResume(thread) => Some(id.unwrap_or(thread).to_owned()),
+                                _ => None,
+                            }
+                        });
+                        let delivered = reply.send(result).is_ok();
+                        if let Some(thread) = opened {
+                            let state = subscriptions.entry(thread.clone()).or_default();
+                            state.needs_release = true;
+                            if delivered && matches!(action, FollowUp::ThreadStart) {
+                                state.active = true;
+                            }
+                            release_orphan(&mut subscriptions, &thread, &mut next_id, &out);
                         }
                     }
                     continue;

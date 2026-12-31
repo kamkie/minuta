@@ -791,6 +791,7 @@ mod tests {
             launched: Instant::now(),
             echo: crate::audio::echo_control(true),
             preload: Default::default(),
+            cohere: Default::default(),
             probe: Default::default(),
             recording: Default::default(),
             processing: Default::default(),

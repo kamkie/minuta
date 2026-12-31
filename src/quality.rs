@@ -21,12 +21,37 @@ mod astra_delta;
 mod listener;
 pub use astra::{read_clip, reinterpret_astra, rolling::Rolling};
 pub use astra_agent::{
-    Activity, Agent, AgentAudio, AgentOptions, Config as AgentConfig, thread_name,
+    Activity, Agent, AgentAudio, AgentOptions, Command, Config as AgentConfig, DrainReview,
+    LiveInterruption, thread_name,
 };
 pub use astra_agent_rpc::{AgentKind, Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
 pub use astra_codex::review_login;
-pub use astra_delta::{Bill, ToolRequest};
+pub use astra_delta::{Bill, ToolRequest, ToolSource};
 pub use listener::Listener;
+
+#[cfg(test)]
+pub(crate) fn replay_clip_ids(dir: &Path) -> Vec<u64> {
+    let doc = store::document(dir).unwrap();
+    let meeting = store::read(dir).unwrap();
+    let archive = Archive::load(dir, &doc.transcript, meeting.duration, &meeting.language).unwrap();
+    archive
+        .sheet
+        .turns
+        .iter()
+        .filter(|t| {
+            t.file == archive.latest
+                && astra::eligible(t)
+                && !t.masked_speech()
+                && t.end - t.start <= 30_000
+        })
+        .filter_map(|t| {
+            t.layer
+                .as_ref()
+                .filter(|r| !r.private_audio && !r.hidden())
+                .map(|r| r.turn_id)
+        })
+        .collect()
+}
 
 #[cfg(test)]
 pub(crate) const LIVE_NOTE_GUIDES: [&str; 3] =

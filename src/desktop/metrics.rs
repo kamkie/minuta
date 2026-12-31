@@ -1,6 +1,6 @@
 //! Live gauges: the mirrored energy graph in the recording bar and the
 //! METRICS panel with analysis lanes and costs.
-use super::view::{clock, column, heading, icon, left_row, row};
+use super::view::{clock, column, disclosure, heading, icon, left_row, row};
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -16,6 +16,11 @@ const TILE: f32 = 44.;
 const CLOCK: f32 = 60.;
 /// Shorter waits are normal batching.
 const SETTLED: u64 = 15;
+
+pub(super) enum TileLocation {
+    Live(f32),
+    Details,
+}
 
 /// One background session and the oldest speech it still owes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,8 +101,9 @@ fn wave_points(peaks: &[f32; SAMPLES], area: Bounds<Pixels>, up: bool) -> Vec<Po
 }
 
 /// Only the available space chooses the layout, never the values.
+const FOUR_TILES: f32 = 516.;
 fn kpi_columns(width: f32) -> usize {
-    if width >= 516. { 4 } else { 2 }
+    if width >= FOUR_TILES { 4 } else { 2 }
 }
 fn kpi_height(width: f32) -> f32 {
     (4 / kpi_columns(width)) as f32 * (TILE + GAP) - GAP
@@ -161,7 +167,162 @@ fn wave(peaks: [f32; SAMPLES], up: bool, color: Hsla) -> impl IntoElement {
     .size_full()
 }
 
+/// Room the recording bar leaves for the gauges, measured with the window.
+#[derive(Clone, Copy, Default)]
+struct Room {
+    clock: Option<Bounds<Pixels>>,
+    graph: Option<Bounds<Pixels>>,
+    narrow: bool,
+    /// The window draws the gauges in place.
+    inline: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Slots(std::rc::Rc<std::cell::Cell<Room>>);
+
+impl Slots {
+    pub fn clear(&self, inline: bool) {
+        self.0.set(Room {
+            inline,
+            ..Default::default()
+        });
+    }
+    /// Whether a new level has to draw the whole window.
+    pub fn inline(&self) -> bool {
+        self.0.get().inline
+    }
+    fn measure(&self, set: impl Fn(&mut Room, Bounds<Pixels>) + 'static) -> impl IntoElement {
+        let slots = self.0.clone();
+        canvas(
+            move |area, _, _| {
+                let mut room = slots.get();
+                set(&mut room, area);
+                slots.set(room);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+/// The clock and the energy graph of a running recording. They refresh eight
+/// times a second on their own, over the space the window left for them.
+pub(super) struct Gauges {
+    desktop: WeakEntity<Desktop>,
+    slots: Slots,
+    #[cfg(test)]
+    drawn: usize,
+}
+
+impl Gauges {
+    pub fn new(slots: &Slots, cx: &mut Context<Desktop>) -> Entity<Self> {
+        let (desktop, slots) = (cx.entity().downgrade(), slots.clone());
+        cx.new(|_| Self {
+            desktop,
+            slots,
+            #[cfg(test)]
+            drawn: 0,
+        })
+    }
+}
+
+impl Render for Gauges {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
+        let (desktop, slots) = (self.desktop.clone(), self.slots.0.clone());
+        canvas(
+            // The window comes first, so its bar has been measured by now or
+            // is where it was in the last frame.
+            move |_, w, cx| {
+                let room = slots.get();
+                let Some(desktop) = desktop.upgrade().filter(|_| !room.inline) else {
+                    return vec![];
+                };
+                let v = desktop.read(cx);
+                let clock = room
+                    .clock
+                    .map(|area| (area, v.clock_face(room.narrow).into_any_element()));
+                let graph = room.graph.map(|area| {
+                    let height = f32::from(area.size.height);
+                    let graph = v.energy_graph(height, room.narrow, cx);
+                    (area, graph.into_any_element())
+                });
+                let ink = cx.theme().colors.foreground;
+                clock
+                    .into_iter()
+                    .chain(graph)
+                    .map(|(area, gauge)| {
+                        let mut gauge = div()
+                            .size_full()
+                            .text_color(ink)
+                            .text_sm()
+                            .font_family("Segoe UI")
+                            .child(gauge)
+                            .into_any_element();
+                        gauge.layout_as_root(area.size.into(), w, cx);
+                        gauge.prepaint_at(area.origin, w, cx);
+                        gauge
+                    })
+                    .collect()
+            },
+            |_, gauges, w, cx| {
+                for mut gauge in gauges {
+                    gauge.paint(w, cx);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 impl Desktop {
+    pub(super) fn clock_face(&self, narrow: bool) -> Div {
+        Self::clock_text(narrow, clock(self.ms()))
+    }
+    fn clock_text(narrow: bool, text: String) -> Div {
+        div()
+            .text_size(px(if narrow { 17. } else { 22. }))
+            .font_family("Consolas")
+            .font_weight(FontWeight::MEDIUM)
+            .child(text)
+    }
+    /// The clock of a recording, or the space for it.
+    pub(super) fn live_clock(&self, narrow: bool) -> Div {
+        if self.slots.inline() {
+            return self.clock_face(narrow);
+        }
+        // Every digit has the same width.
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(Self::clock_text(narrow, clock(0)).invisible())
+            .child(self.slots.measure(move |room, area| {
+                room.clock = Some(area);
+                room.narrow = narrow;
+            }))
+    }
+    /// The graph of a recording, or the space for it.
+    pub(super) fn live_graph(&self, height: f32, narrow: bool, cx: &App) -> AnyElement {
+        if self.slots.inline() {
+            let graph = self.energy_graph(height, narrow, cx);
+            return graph.flex_1().into_any_element();
+        }
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(height))
+            .child(self.slots.measure(move |room, area| {
+                room.graph = Some(area);
+                room.narrow = narrow;
+            }))
+            .into_any_element()
+    }
     pub(super) fn sample_levels(&mut self) {
         for i in 0..2 {
             let level = self.level(i);
@@ -210,7 +371,7 @@ impl Desktop {
         &self,
         height: f32,
         narrow: bool,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> impl IntoElement + Styled + use<> {
         let c = cx.theme().colors;
         let live = self.recording;
@@ -342,7 +503,6 @@ impl Desktop {
         let notes = board && self.prefs.auto_notes && !astra;
         let draft = !astra && self.live_drafts(cx) && !drafts.unavailable();
         let editor = analysis && self.audio_lane();
-        let serial = editor && self.prefs.agent_audio == agent::AgentAudio::Single;
         let [mut main, mut noted, mut drafted, mut heard] = [(); 4].map(|_| Queue::default());
         let mut now = self.ms();
         for (i, (row, line)) in self.turns.iter().zip(self.lines.iter()).enumerate() {
@@ -360,17 +520,14 @@ impl Desktop {
             for (queue, waiting) in [
                 (
                     &mut main,
-                    board
-                        && !skipped
-                        && (!drafts.covered.contains(&row.turn_id)
-                            || serial && self.audio_pending(row)),
+                    board && !skipped && !drafts.covered.contains(&row.turn_id),
                 ),
                 (&mut noted, notes && !drafts.noted.contains(&row.turn_id)),
                 (
                     &mut drafted,
                     draft && !drafts.drafted.contains(&row.turn_id),
                 ),
-                (&mut heard, editor && !serial && self.audio_pending(row)),
+                (&mut heard, editor && self.audio_pending(row)),
             ] {
                 if waiting {
                     queue.add(i, start);
@@ -441,8 +598,9 @@ impl Desktop {
             let name = tr("Draft", "Szkic");
             lanes.push(text("draft-lag", name, &drafted, 285));
         }
-        if editor && !serial {
-            lanes.push(audio("audio-lag", "Audio", heard.oldest, SETTLED));
+        if editor {
+            // A batch collects up to 30 seconds of recording.
+            lanes.push(audio("audio-lag", "Audio", heard.oldest, 45));
         } else if let Some(lane) = self.meter["audio_lane"].as_object() {
             // A pass every 20 seconds reads speech settled for six.
             let start = lane.get("from").and_then(Value::as_u64);
@@ -531,11 +689,22 @@ impl Desktop {
             (format!("{updating} · {elapsed} s"), c.primary)
         } else if self.session.failed.contains(&"memory") {
             (tr("Update failed", "Błąd aktualizacji").into(), c.danger)
+        } else if !self.paused && self.agent().is_some_and(crate::quality::Agent::delayed) {
+            (
+                tr("Live updates delayed", "Opóźnione aktualizacje na żywo").into(),
+                c.warning,
+            )
         } else if self.session.retry_analysis_at.is_some() {
             (tr("Retrying", "Ponawiam").into(), c.warning)
         } else if self.paused {
             (t("Paused").into(), c.muted_foreground)
         } else if self.session.note_due.is_some()
+            || self
+                .session
+                .drafts
+                .delta
+                .as_ref()
+                .is_some_and(|delta| delta.review_at.is_some())
             || (self.last_analysis != self.transcript && self.has_meeting_speech())
         {
             let pending = tr("Update pending", "Oczekuję na aktualizację");
@@ -630,9 +799,9 @@ impl Desktop {
         let full = short + line + GAP + kpi_height(inner);
         let open = !self.ui.metrics_collapsed && short <= room;
         let tiles = open && full <= room;
-        let title = format!("{} {}", if open { "▾" } else { "▸" }, t("Metrics"));
-        let mut name = left_row().gap_2().child(
-            heading(title.clone(), c.muted_foreground)
+        let title = t("Metrics");
+        let mut name = left_row().gap_1().child(disclosure(open, cx)).child(
+            heading(title, c.muted_foreground)
                 .id("metrics-title")
                 .test_support()
                 .aria_label(title.to_uppercase()),
@@ -652,8 +821,9 @@ impl Desktop {
             );
         }
         let mut header = row().h(px(HEADER)).flex_shrink_0().gap_1p5().child(
-            self.control(A::FoldMetrics, t("Metrics"), false, true, cx)
+            self.control(A::FoldMetrics, title, false, true, cx)
                 .toggled(open)
+                .aria_expanded(open)
                 .flex_1()
                 .min_w_0()
                 .h(px(HEADER))
@@ -761,23 +931,57 @@ impl Desktop {
         (d, count * 24. - 4.)
     }
 
-    fn kpi_grid(&self, width: f32, cx: &Context<Self>) -> Button {
+    pub(super) fn cost_tiles(
+        &self,
+        location: TileLocation,
+        metrics: [(&'static str, String); 4],
+        cx: &App,
+    ) -> Div {
+        let (columns, metric, number, bar, fill) = match location {
+            TileLocation::Live(width) => (
+                kpi_columns(width),
+                "bill-metric",
+                "bill-value",
+                "cache-bar",
+                "cache-fill",
+            ),
+            TileLocation::Details => (
+                2,
+                "cost-metric",
+                "cost-value",
+                "cost-cache-bar",
+                "cost-cache-fill",
+            ),
+        };
         let c = cx.theme().colors;
-        let data = &self.meter["costs"];
-        let metrics = super::billing::meeting_metrics(data, self.ms());
-        let hit = super::billing::cache_share(data);
-        let columns = kpi_columns(width);
-        let mut grid = column().w_full().gap(px(GAP));
+        let hit = super::billing::cache_share(&self.meter["costs"]);
+        // The dock can be dragged independently of its initial width. Wrap whole
+        // pairs there, while the live panel needs a known height before layout.
+        let docked = matches!(location, TileLocation::Details);
+        let mut grid = if docked { row().flex_wrap() } else { column() }
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(GAP));
         for (r, group) in metrics.chunks(columns).enumerate() {
-            let mut line = row().w_full().gap(px(GAP));
+            let mut line = row().min_w_0().gap(px(GAP)).map(|d| {
+                if docked {
+                    d.flex_grow_1()
+                        .flex_basis(px((FOUR_TILES - GAP) / 2.))
+                        .items_stretch()
+                } else {
+                    d.w_full()
+                }
+            });
             for (j, (name, value)) in group.iter().enumerate() {
                 let i = r * columns + j;
                 line = line.child(
                     column()
-                        .id(("bill-metric", i))
+                        .id((metric, i))
                         .test_support()
+                        .aria_label(format!("{name} · {value}"))
                         .flex_1()
-                        .h(px(TILE))
+                        .min_h(px(TILE))
+                        .when(!docked, |d| d.h(px(TILE)))
                         .px_1p5()
                         .py(px(4.))
                         .rounded_md()
@@ -786,20 +990,24 @@ impl Desktop {
                             div()
                                 .text_size(px(11.))
                                 .line_height(px(14.))
-                                .truncate()
+                                .when(!docked, |d| d.truncate())
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(c.muted_foreground)
                                 .child(*name),
                         )
                         .child(
                             div()
-                                .id(("bill-value", i))
+                                .id((number, i))
                                 .test_support()
                                 .aria_label(value.clone())
                                 .w_full()
-                                .truncate()
+                                .when(!docked, |d| d.truncate())
                                 .font_family("Consolas")
-                                .text_size(px(13.))
+                                .text_size(px(if docked && value.chars().count() > 13 {
+                                    12.
+                                } else {
+                                    13.
+                                }))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.foreground)
@@ -808,7 +1016,7 @@ impl Desktop {
                         .when_some(hit.filter(|_| i == 2), |d, share| {
                             d.child(
                                 div()
-                                    .id("cache-bar")
+                                    .id(bar)
                                     .test_support()
                                     .w_full()
                                     .h(px(3.))
@@ -816,7 +1024,7 @@ impl Desktop {
                                     .bg(c.secondary)
                                     .child(
                                         div()
-                                            .id("cache-fill")
+                                            .id(fill)
                                             .test_support()
                                             .h_full()
                                             .rounded_full()
@@ -829,6 +1037,10 @@ impl Desktop {
             }
             grid = grid.child(line);
         }
+        grid
+    }
+
+    fn kpi_grid(&self, width: f32, cx: &Context<Self>) -> Button {
         let details = t("Costs and response times");
         let shown = self.ui.visible(Page::Costs) && self.ui.bill;
         self.control(A::Bill, details, false, true, cx)
@@ -836,7 +1048,11 @@ impl Desktop {
             .w_full()
             .h(px(kpi_height(width)))
             .p_0()
-            .child(grid)
+            .child(self.cost_tiles(
+                TileLocation::Live(width),
+                super::billing::meeting_metrics(&self.meter["costs"], self.ms()),
+                cx,
+            ))
     }
 
     /// A missing or replaced device. Mere silence is shown in the graph.

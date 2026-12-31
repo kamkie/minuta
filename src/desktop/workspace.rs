@@ -40,6 +40,12 @@ pub(super) enum Split {
     Tools,
     Live,
 }
+#[derive(Clone)]
+pub(super) enum TopicUndo {
+    Removed(usize, Box<store::Topic>),
+    Status(Vec<store::Topic>),
+}
+
 #[derive(Default)]
 pub(super) struct MeetingSession {
     pub mode: Option<Mode>,
@@ -56,6 +62,8 @@ pub(super) struct MeetingSession {
     pub reinterpret: Option<reinterpret::RetryTurn>,
     pub reinterpret_error: Option<(u64, String)>,
     pub lanes: Vec<metrics::Lane>,
+    pub show_cost_tokens: bool,
+    pub show_pricing: bool,
     pub recheck: Option<u64>,
     pub recheck_request: Option<u64>,
     pub recheck_retried: bool,
@@ -72,6 +80,8 @@ pub(super) struct MeetingSession {
     pub rename: bool,
     /// Stop reported an error, even if the message is gone by now.
     pub stop_failed: bool,
+    /// The last update after Stop had its one repeat.
+    pub stop_retried: bool,
     pub suggested: String,
     pub image: Option<Vec<u8>>,
     pub files: Vec<documents::Reference>,
@@ -99,7 +109,7 @@ pub(super) struct MeetingSession {
     pub waiting: BTreeMap<&'static str, u64>,
     pub initial_text: String,
     pub expanded_covered: Option<String>,
-    pub undo_topic: Option<(usize, store::Topic, bool)>,
+    pub undo_topic: Option<TopicUndo>,
     pub ignored: Vec<String>,
     pub learned: Vec<(&'static str, String)>,
     pub undone: Option<A>,
@@ -184,7 +194,6 @@ pub(super) struct Workspace {
     pub no_hints: bool,
     pub no_notes: bool,
     pub notes: live_notes::NotesView,
-    pub folded: bool,
     pub metrics_collapsed: bool,
     pub width: f32,
     pub tool_share: f32,
@@ -242,7 +251,7 @@ impl Workspace {
         match action {
             A::HideTranscript => hints || notes,
             A::HideHints => transcript || notes,
-            A::HideNotes | A::Fold => transcript || hints,
+            A::HideNotes => transcript || hints,
             _ => true,
         }
     }
@@ -590,11 +599,8 @@ impl Desktop {
                     self.ui.zoom = !self.ui.zoom;
                 }
             }
-            A::HideTranscript | A::HideHints | A::HideNotes | A::Fold
+            A::HideTranscript | A::HideHints | A::HideNotes
                 if !self.ui.can_toggle_pane(&action, self.analysis_enabled()) => {}
-            A::Fold if self.analysis_enabled() && !self.ui.no_hints => {
-                self.ui.folded = !self.ui.folded
-            }
             A::HideTranscript => {
                 self.ui.no_transcript = !self.ui.no_transcript;
                 if self.ui.no_transcript {
@@ -603,13 +609,9 @@ impl Desktop {
             }
             A::HideHints => {
                 self.ui.no_hints = !self.ui.no_hints;
-                self.ui.folded = false;
                 self.hover = false;
             }
-            A::HideNotes | A::Fold => {
-                self.ui.no_notes = !self.ui.no_notes;
-                self.ui.folded = false;
-            }
+            A::HideNotes => self.ui.no_notes = !self.ui.no_notes,
             A::ToggleNotes(section) => self.toggle_notes(section, w, cx),
             A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
             A::FoldMetrics => self.ui.metrics_collapsed = !self.ui.metrics_collapsed,
@@ -827,31 +829,40 @@ impl Desktop {
                 self.commit_topics(next, cx)?;
             }
             A::UndoTopic => {
-                if let Some((index, old, removed)) = self.session.undo_topic.clone() {
+                if let Some(undo) = self.session.undo_topic.clone() {
                     let mut current = self.topics.clone();
-                    if removed {
-                        if !current
-                            .topics
-                            .iter()
-                            .any(|t| hint_key(&t.title) == hint_key(&old.title))
-                        {
-                            if let Some(list) = current.memory["removed"].as_array_mut() {
-                                list.retain(|v| v.as_str() != Some(&hint_key(&old.title)));
+                    match undo {
+                        TopicUndo::Removed(index, old) => {
+                            if !current
+                                .topics
+                                .iter()
+                                .any(|t| hint_key(&t.title) == hint_key(&old.title))
+                            {
+                                if let Some(list) = current.memory["removed"].as_array_mut() {
+                                    list.retain(|v| v.as_str() != Some(&hint_key(&old.title)));
+                                }
+                                current.topics.insert(index.min(current.topics.len()), *old);
                             }
-                            current.topics.insert(index.min(current.topics.len()), old);
                         }
-                    } else if let Some(topic) = current.topics.iter_mut().find(|t| {
-                        if let Some(id) = old.fields.get("id") {
-                            t.fields.get("id") == Some(id)
-                        } else {
-                            t.title == old.title
-                        }
-                    }) {
-                        topic.status = old.status;
-                        if let Some(value) = old.fields.get("manual") {
-                            topic.fields.insert("manual".into(), value.clone());
-                        } else {
-                            topic.fields.remove("manual");
+                        TopicUndo::Status(previous) => {
+                            // A command can touch one topic twice. Unwind in reverse
+                            // and leave all intervening evidence and titles intact.
+                            for old in previous.into_iter().rev() {
+                                if let Some(topic) = current.topics.iter_mut().find(|t| {
+                                    if let Some(id) = old.fields.get("id") {
+                                        t.fields.get("id") == Some(id)
+                                    } else {
+                                        t.title == old.title
+                                    }
+                                }) {
+                                    topic.status = old.status;
+                                    if let Some(value) = old.fields.get("manual") {
+                                        topic.fields.insert("manual".into(), value.clone());
+                                    } else {
+                                        topic.fields.remove("manual");
+                                    }
+                                }
+                            }
                         }
                     }
                     self.commit_topics(current, cx)?;
@@ -871,7 +882,7 @@ impl Desktop {
                 removed.push(json!(hint_key(&item.title)));
                 updated.memory["removed"] = json!(removed);
                 self.commit_topics(updated, cx)?;
-                self.session.undo_topic = Some((i, item, true));
+                self.session.undo_topic = Some(TopicUndo::Removed(i, Box::new(item)));
                 self.session.selected = None;
             }
             A::ToggleCovered(n) => {
@@ -903,8 +914,7 @@ impl Desktop {
                     if let Some(n) = item
                         .fields
                         .get("evidence")
-                        .and_then(|v| v["turn_id"].as_u64())
-                        .and_then(|id| store::TranscriptTurn::presentation_index(&self.turns, id))
+                        .and_then(|v| citations::Citations::new(&self.turns).proof(v))
                     {
                         self.reveal_evidence(n);
                     }

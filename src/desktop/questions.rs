@@ -5,12 +5,7 @@ use gpui_kit::component::text::TextView;
 impl Desktop {
     pub(super) fn qa(&self, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
-        let mut answers = column()
-            .id("answers")
-            .track_scroll(&self.ui.answer_scroll)
-            .gap_2p5()
-            .overflow_y_scroll()
-            .flex_1();
+        let mut answers = column().id("answers").gap_2p5();
         let pending = self.session.active_question.as_ref();
         if self.questions.is_empty()
             && pending.is_none()
@@ -175,7 +170,7 @@ impl Desktop {
         let mut d = column()
             .flex_1()
             .gap_1p5()
-            .child(answers.vertical_scrollbar(&self.ui.answer_scroll))
+            .child(view::scroll_panel(answers, &self.ui.answer_scroll))
             .child(self.merge_tools(true, cx))
             .on_drop(cx.listener(|v, drop: &ExternalPaths, _, cx| {
                 if let Some(file) = drop.paths().first()

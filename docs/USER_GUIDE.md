@@ -46,7 +46,7 @@ For more control, see [meeting goals and reference files](MEETING_TOOLS.md#meeti
 
 ### History and follow-ups
 
-Reopen the meeting from the list to read it or ask a follow-up. **Resume** adds a new recording segment to the same meeting. The two overlapping sheets before the title copy the folder path. To check a speaker or compare a Teams transcript, see [review tools](MEETING_TOOLS.md#review-a-transcript).
+Reopen the meeting from the list to read it or ask a follow-up. **Resume** adds a new recording segment to the same meeting. Select the two overlapping sheets beside **Meeting files** to copy the folder path. To check a speaker or compare a Teams transcript, see [review tools](MEETING_TOOLS.md#review-a-transcript).
 
 ## If something looks wrong
 

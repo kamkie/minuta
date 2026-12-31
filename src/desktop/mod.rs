@@ -7,6 +7,7 @@ mod astra_review;
 mod billing;
 mod board;
 mod chat_account;
+mod citations;
 mod conversation;
 mod delta;
 mod devices;
@@ -51,7 +52,7 @@ use crate::{
 use assistant::Hint;
 use gpui_kit::{
     assets::{Assets, IconName as Glyph},
-    base::{SelectableText, TextSelectionHandle},
+    base::SelectableText,
     component::{
         ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
@@ -78,6 +79,9 @@ const APP_ID: &str = "io.github.kamkie.minuta";
 struct Preferences {
     #[serde(skip)]
     temporary: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    slow_disk: Duration,
     light: Option<bool>,
     polish: bool,
     teams: bool,
@@ -125,6 +129,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             temporary: false,
+            #[cfg(test)]
+            slow_disk: Duration::ZERO,
             light: None,
             polish: false,
             teams: true,
@@ -228,6 +234,8 @@ impl Preferences {
         }
     }
     fn save(&self, root: &Path) -> Result<()> {
+        #[cfg(test)]
+        std::thread::sleep(self.slow_disk);
         if self.temporary {
             return Ok(());
         }
@@ -282,6 +290,15 @@ impl Reply {
     }
 }
 
+/// The meeting list on screen. An empty list means something only once read.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Library {
+    #[default]
+    Loading,
+    Ready,
+    Failed,
+}
+
 struct Desktop {
     backend: Arc<Backend>,
     runtime: tokio::runtime::Handle,
@@ -289,6 +306,9 @@ struct Desktop {
     fields: BTreeMap<&'static str, Entity<InputState>>,
     areas: BTreeMap<&'static str, Entity<TextareaState>>,
     history: Vec<store::Meeting>,
+    library: Library,
+    // Only the latest request may replace the list.
+    history_request: u64,
     devices: devices::DeviceWatch,
     accounts: Value,
     id: Option<String>,
@@ -304,15 +324,18 @@ struct Desktop {
     meter: Value,
     meter_width: [f32; 2],
     peaks: metrics::Peaks,
+    gauges: Entity<metrics::Gauges>,
+    slots: metrics::Slots,
+    #[cfg(test)]
+    drawn: usize,
     last_signal: [u64; 2],
     sampling: bool,
     generation: u64,
-    turns: std::rc::Rc<Vec<store::TranscriptTurn>>,
+    turns: Arc<Vec<store::TranscriptTurn>>,
     overlaps: std::rc::Rc<Vec<Option<(u64, u64)>>>,
     transcript: String,
     lines: std::rc::Rc<Vec<String>>,
     list: ListState,
-    selection: TextSelectionHandle,
     summary: String,
     questions: Vec<store::Question>,
     reply: Option<usize>,
@@ -338,6 +361,38 @@ struct Desktop {
     progress: Option<mpsc::Receiver<(usize, usize)>>,
 }
 
+/// The window and the gauges over it. A level or a second on the clock draws
+/// the gauges again and reuses the last frame of everything else.
+struct Shell {
+    desktop: Entity<Desktop>,
+    gauges: Entity<metrics::Gauges>,
+}
+
+impl Shell {
+    fn new(desktop: Entity<Desktop>, cx: &App) -> Self {
+        let gauges = desktop.read(cx).gauges.clone();
+        Self { desktop, gauges }
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let shell = div().relative().size_full();
+        if w.is_a11y_active() {
+            // GPUI drops reused views from the accessibility tree. The window
+            // then draws its gauges itself, in reading order.
+            return shell.child(self.desktop.clone());
+        }
+        shell
+            .child(
+                self.desktop
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .child(self.gauges.clone())
+    }
+}
+
 fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     let launched = Instant::now();
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -345,6 +400,7 @@ fn backend(root: PathBuf) -> Result<Arc<Backend>> {
     crate::diagnostics::timing(&root, "startup_setup", launched, None);
     Ok(Arc::new(Backend {
         preload: Default::default(),
+        cohere: Default::default(),
         root,
         launched,
         echo: crate::audio::echo_control(true),
@@ -554,6 +610,7 @@ impl Desktop {
         // The final row holds the evolving partial transcript, even before the first turn.
         let list = ListState::new(1, ListAlignment::Top, px(160.));
         list.set_follow_mode(FollowMode::Tail);
+        let slots = metrics::Slots::default();
         let mut v = Self {
             backend,
             runtime,
@@ -561,6 +618,8 @@ impl Desktop {
             fields,
             areas,
             history: vec![],
+            library: Library::Loading,
+            history_request: 0,
             devices: Default::default(),
             accounts: Value::Null,
             id: None,
@@ -580,6 +639,10 @@ impl Desktop {
             meter: json!({}),
             meter_width: [0.; 2],
             peaks: [[0.; metrics::SAMPLES]; 2],
+            gauges: metrics::Gauges::new(&slots, cx),
+            slots,
+            #[cfg(test)]
+            drawn: 0,
             last_signal: [0; 2],
             sampling: false,
             generation: 0,
@@ -588,7 +651,6 @@ impl Desktop {
             transcript: String::new(),
             lines: Default::default(),
             list,
-            selection: TextSelectionHandle::new("", cx),
             summary: String::new(),
             questions: vec![],
             reply: None,
@@ -623,19 +685,12 @@ impl Desktop {
         cx.observe_window_appearance(window, |v, w, cx| v.apply_theme(w, cx))
             .detach();
         window.focus(&v.focus, cx);
-        for name in [
-            "title",
-            "topic",
-            "term_input",
-            "term_filter",
-            "language_search",
-            "model_search",
-            "hint_filter",
-            "title_edit",
-            "speech",
-            "languages",
-        ] {
-            cx.observe(&v.fields[name], |_, _, cx| cx.notify()).detach();
+        // The window is reused between frames unless it is notified.
+        for field in v.fields.values() {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
+        for area in v.areas.values() {
+            cx.observe(area, |_, _, cx| cx.notify()).detach();
         }
         cx.subscribe(
             &v.areas["manual"],
@@ -651,9 +706,6 @@ impl Desktop {
             },
         )
         .detach();
-        for name in ["manual", "goal_suggestion", "question", "edit"] {
-            cx.observe(&v.areas[name], |_, _, cx| cx.notify()).detach();
-        }
         v.refresh(window, cx);
         v.refresh_sources(window, cx);
         if !cfg!(test) {
@@ -707,6 +759,23 @@ impl Desktop {
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
+        self.quiet_task(w, cx, run, |v, outcome, w, cx| {
+            finish(v, outcome, w, cx);
+            cx.notify();
+        });
+    }
+
+    /// Like `task`, but `finish` decides whether the window is drawn again.
+    fn quiet_task<T, F>(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(Arc<Backend>) -> F,
+        finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) + 'static,
+    ) where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
         self.pending += 1;
         let job = self.runtime.spawn(run(self.backend.clone()));
         cx.spawn_in(w, async move |view, cx| {
@@ -715,9 +784,9 @@ impl Desktop {
                 v.pending -= 1;
                 if let Err(e) = &outcome {
                     v.message = e.clone();
+                    cx.notify();
                 }
                 finish(v, outcome, w, cx);
-                cx.notify();
             });
         })
         .detach();
@@ -740,23 +809,64 @@ impl Desktop {
         }
     }
 
-    fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_history(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.history_request += 1;
+        let request = self.history_request;
         self.task(
             w,
             cx,
             |b| async move {
-                let devices = crate::devices(&b);
-                let accounts = crate::accounts(&b);
-                let meetings = crate::history(&b);
-                Ok((devices, accounts, meetings))
+                tokio::task::spawn_blocking(move || crate::history(&b))
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |v, r, _, _| v.show_history(request, r.flatten()),
+        );
+    }
+
+    fn show_history(&mut self, request: u64, result: Result<Vec<store::Meeting>>) {
+        if request != self.history_request {
+            return;
+        }
+        match result {
+            Ok(meetings) => {
+                self.history = meetings;
+                self.library = Library::Ready;
+            }
+            Err(e) => {
+                // Keep the last list that could be read.
+                if self.library == Library::Loading {
+                    self.library = Library::Failed;
+                }
+                self.message = e;
+            }
+        }
+    }
+
+    // Recording needs devices and accounts. The meeting list arrives on its own.
+    fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_history(w, cx);
+        self.task(
+            w,
+            cx,
+            |b| async move {
+                let other = b.clone();
+                let (devices, accounts) = tokio::join!(
+                    tokio::task::spawn_blocking(move || crate::devices(&b)),
+                    tokio::task::spawn_blocking(move || crate::accounts(&other)),
+                );
+                Ok((
+                    devices.map_err(|e| e.to_string())?,
+                    accounts.map_err(|e| e.to_string())?,
+                ))
             },
             |v, r, w, cx| {
-                if let Ok((devices, accounts, meetings)) = r {
+                if let Ok((devices, accounts)) = r {
                     let initial = v.accounts.is_null();
                     v.inventory(devices);
                     v.accounts = accounts;
                     if initial {
-                        crate::startup_ready(&v.backend);
+                        crate::startup(&v.backend, "startup_ready");
                         let configured = ["personal", "work"]
                             .into_iter()
                             .filter(|key| {
@@ -784,10 +894,6 @@ impl Desktop {
                     }
                     if !cfg!(test) && v.ui.catalog_checked.is_none() {
                         v.sync_models(w, cx);
-                    }
-                    match meetings {
-                        Ok(h) => v.history = h,
-                        Err(e) => v.message = e,
                     }
                 }
             },
@@ -916,6 +1022,7 @@ fn launch() -> Result<()> {
         .build()
         .map_err(|e| e.to_string())?;
     let runtime = rt.handle().clone();
+    crate::startup(&app, "startup_runtime");
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -927,12 +1034,15 @@ fn launch() -> Result<()> {
         };
         gpui_kit::open_window(options, cx, move |w, cx| {
             w.set_window_title(crate::WINDOW_TITLE);
-            let view = cx.new(|cx| Desktop::new(app, runtime, w, cx));
+            let view = cx.new(|cx| Desktop::new(app.clone(), runtime, w, cx));
+            crate::startup(&app, "startup_window");
+            // Runs once the window has drawn its first frame.
+            w.on_next_frame(move |_, _| crate::startup(&app, "startup_first_frame"));
             let weak = view.downgrade();
             w.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
             });
-            view
+            cx.new(|cx| Shell::new(view, cx))
         })
         .detach_and_log_err(cx);
     });

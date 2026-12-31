@@ -13,7 +13,7 @@ Minuta is a portable meeting assistant for **Windows x64**. Follow a mixed-langu
 
 ## Get started
 
-Download the EXE to a writable folder. Choose [local speech recognition](docs/SETUP.md#local-transcription) or [connect an account](docs/SETUP.md#accounts-and-models) for cloud features. The [first meeting guide](docs/USER_GUIDE.md) covers the new meeting modes in 0.13.0 and the older setup in 0.12.0.
+Download the EXE to a writable folder. Choose [local speech recognition](docs/SETUP.md#local-transcription) or [connect an account](docs/SETUP.md#accounts-and-models) for cloud features. The [first meeting guide](docs/USER_GUIDE.md) explains how to choose a meeting mode in 0.14.0 and how to use the Transcript picker in 0.12.0.
 
 | I want to… | Start here |
 | --- | --- |

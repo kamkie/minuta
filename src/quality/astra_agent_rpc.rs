@@ -112,16 +112,47 @@ pub struct Event {
 
 pub type Events = mpsc::UnboundedReceiver<Event>;
 
-struct Request {
-    method: &'static str,
-    params: Value,
-    reply: Option<oneshot::Sender<Result<Value>>>,
+enum Request {
+    Call {
+        method: &'static str,
+        params: Value,
+        reply: Option<oneshot::Sender<Result<Value>>>,
+    },
+    EndResume {
+        thread: String,
+        outcome: ResumeOutcome,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ResumeOutcome {
+    Abandoned,
+    TimedOut,
+    Accepted,
+}
+
+// Keep the claim through verification, including the gap between a successful
+// oneshot send and the caller polling the response.
+struct ResumeGuard<'a> {
+    rpc: &'a Rpc,
+    thread: &'a str,
+    outcome: ResumeOutcome,
+}
+
+impl Drop for ResumeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.rpc.requests.send(Request::EndResume {
+            thread: self.thread.to_owned(),
+            outcome: self.outcome,
+        });
+    }
 }
 
 pub struct Rpc {
     requests: mpsc::UnboundedSender<Request>,
     pump: JoinHandle<()>,
     child: Option<Child>,
+    call_timeout: Duration,
 }
 
 pub struct LaunchOptions {
@@ -184,6 +215,7 @@ pub enum AgentKind {
 pub enum ThreadMode<'a> {
     Agent {
         kind: AgentKind,
+        compact_at: Option<u64>,
         allowed_mcp: &'a [&'a str],
         web_search: WebSearch,
         fast: bool,
@@ -330,13 +362,20 @@ impl Rpc {
                 requests,
                 pump,
                 child: None,
+                call_timeout: CALL_TIMEOUT,
             },
             receiver,
         )
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
-        self.call_with_timeout(method, params, CALL_TIMEOUT).await
+        self.call_with_timeout(method, params, self.call_timeout)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_calls(&mut self, limit: Duration) {
+        self.call_timeout = limit;
     }
 
     async fn call_with_timeout(
@@ -347,7 +386,7 @@ impl Rpc {
     ) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         self.requests
-            .send(Request {
+            .send(Request::Call {
                 method,
                 params,
                 reply: Some(reply),
@@ -367,7 +406,7 @@ impl Rpc {
                 "capabilities":{
                     "experimentalApi":true, "requestAttestation":false,
                     "optOutNotificationMethods":[
-                        "item/agentMessage/delta","item/reasoning/summaryTextDelta",
+                        "item/reasoning/summaryTextDelta",
                         "item/reasoning/summaryPartAdded","item/reasoning/textDelta"
                     ]
                 }
@@ -375,7 +414,7 @@ impl Rpc {
         )
         .await?;
         self.requests
-            .send(Request {
+            .send(Request::Call {
                 method: "initialized",
                 params: json!({}),
                 reply: None,
@@ -514,6 +553,7 @@ impl Rpc {
         let policy = match &options.mode {
             ThreadMode::Agent {
                 kind,
+                compact_at,
                 allowed_mcp,
                 web_search,
                 fast,
@@ -529,6 +569,9 @@ impl Rpc {
                 // A nested features table replaces the launch-time overrides
                 // on Codex 0.180, re-enabling apps and plugins.
                 params["config"]["features.fast_mode"] = json!(true);
+                if let Some(limit) = compact_at {
+                    params["config"]["model_auto_compact_token_limit"] = json!(limit);
+                }
                 params["serviceTier"] = json!(fast.then_some("fast"));
                 params["config"]["web_search"] = json!(web_search);
                 if !disabled.is_empty() {
@@ -560,10 +603,15 @@ impl Rpc {
             }
         };
 
+        let mut claim = resume.map(|thread| ResumeGuard {
+            rpc: self,
+            thread,
+            outcome: ResumeOutcome::Abandoned,
+        });
         let response = match self.call_with_timeout(method, params, limit).await {
             Err(Fault::Timeout) => {
-                if let Some(id) = resume {
-                    let _ = self.unsubscribe(id).await;
+                if let Some(claim) = &mut claim {
+                    claim.outcome = ResumeOutcome::TimedOut;
                 }
                 return Err(Fault::Timeout);
             }
@@ -588,11 +636,18 @@ impl Rpc {
         }
         .await;
         match verified {
-            Ok(thread) => Ok(thread),
+            Ok(thread) => {
+                if let Some(claim) = &mut claim {
+                    claim.outcome = ResumeOutcome::Accepted;
+                }
+                Ok(thread)
+            }
             Err(cause) => {
                 // Preserve the persisted thread and its ID for recovery, even
                 // when the server also fails to release our subscription.
-                let _ = self.unsubscribe(&id).await;
+                if resume.is_none() {
+                    let _ = self.unsubscribe(&id).await;
+                }
                 Err(Fault::Verification {
                     thread_id: id,
                     cause: Box::new(cause),
@@ -701,6 +756,7 @@ impl Rpc {
             requests,
             mut pump,
             mut child,
+            ..
         } = self;
         drop(requests);
         // Draining the writer closes stdin. Allow the server to release its

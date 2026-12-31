@@ -57,22 +57,27 @@ pub(super) fn voice_color(mic: bool, cx: &App) -> Hsla {
     if mic { c.primary } else { c.success }
 }
 
+fn short_time(ms: u64) -> String {
+    format!("{:02}:{:02}", ms / 60000, ms / 1000 % 60)
+}
+
 fn time_range(
     turn: &store::TranscriptTurn,
     span: store::TurnSpan,
     (start, end): (u64, u64),
+    first_part: Option<String>,
     cx: &App,
 ) -> impl IntoElement {
     let c = cx.theme().colors;
     let color = voice_color(span.source == 0, cx);
-    let short = |ms: u64| format!("{:02}:{:02}", ms / 60000, ms / 1000 % 60);
-    let at = |ms: u64| format!("{}.{:03}", short(ms), ms % 1000);
+    let at = |ms: u64| format!("{}.{:03}", short_time(ms), ms % 1000);
     let tip = format!(
         "{} · {} – {}",
         t("Overlapping audio"),
         at(span.start),
         at(span.end)
     );
+    let split = first_part.is_some();
     let scale = 48. / (end - start) as f32;
     let width = ((span.end - span.start) as f32 * scale).clamp(3., 48.);
     let left = ((span.start - start) as f32 * scale).min(48. - width);
@@ -87,7 +92,7 @@ fn time_range(
         .text_xs()
         .line_height(px(14.))
         .text_color(color)
-        .child(short(span.start))
+        .child(first_part.unwrap_or_else(|| short_time(span.start)))
         .child(
             div().w_full().h(px(4.)).rounded_full().bg(c.border).child(
                 div()
@@ -98,12 +103,14 @@ fn time_range(
                     .bg(color),
             ),
         )
-        .child(
-            div()
-                .text_right()
-                .text_color(c.muted_foreground)
-                .child(short(span.end)),
-        )
+        .when(!split, |d| {
+            d.child(
+                div()
+                    .text_right()
+                    .text_color(c.muted_foreground)
+                    .child(short_time(span.end)),
+            )
+        })
         .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
 }
 
@@ -203,11 +210,10 @@ fn amount(value: f64) -> String {
 }
 pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
     let audio = crate::costs::AudioCharges::from_costs(cost);
+    let partial_transcript = super::billing::partial_transcript(cost, &audio);
     let speech = audio.transcription;
     let llm = cost["llm_usd"].as_f64().unwrap_or_default();
-    let partial = speech.is_none()
-        || cost["partial_audio"] == true
-        || cost["missing"].as_u64().unwrap_or_default() > 0;
+    let partial = partial_transcript || cost["missing"].as_u64().unwrap_or_default() > 0;
     let total = audio.total + llm;
     let costs = crate::costs::ModelCosts::from_tasks(
         llm,
@@ -223,18 +229,19 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
         }),
     );
     let live = speech.unwrap_or_default() + costs.live.usd;
-    let partial_live = speech.is_none()
-        || cost["partial_audio"] == true
-        || costs.live.missing > 0
-        || costs.other.present;
+    let partial_live = partial_transcript || costs.live.missing > 0 || costs.other.present;
     let mut rows = Vec::new();
     rows.push((
-        t(if cost["partial_audio"] == true {
+        t(if partial_transcript {
             "Transcript segment"
         } else {
             "Transcript"
         }),
-        speech.map_or_else(|| t("rate unavailable").into(), amount),
+        match speech {
+            Some(0.) if partial_transcript => t("unpriced").into(),
+            Some(usd) => amount(usd),
+            None => t("rate unavailable").into(),
+        },
     ));
     if cost["repair_ms"].as_u64().unwrap_or_default() > 0 {
         rows.push((t("Transcript repair"), format!("{:.5} USD", audio.repair)));
@@ -591,15 +598,14 @@ impl Desktop {
         let overlaps = self.overlaps.clone();
         let lang = crate::i18n::current();
         let local_name = tasks::local_owner(&self.topics).to_owned();
-        let selection = self.selection.clone();
         let editable = self.busy.is_none();
         let weak = cx.entity().downgrade();
         let evidence = self
             .session
             .selected
             .and_then(|i| self.topics.topics.get(i))
-            .and_then(|t| t.fields.get("evidence")?["turn_id"].as_u64())
-            .and_then(|id| store::TranscriptTurn::presentation_index(&turns, id));
+            .and_then(|t| t.fields.get("evidence"))
+            .and_then(|v| citations::Citations::new(&turns).proof(v));
         let local_draft = self.meter["local_draft"] == true;
         let stable =
             [0, 1].map(|i: usize| self.meter["stable"][i].as_u64().unwrap_or_default() as usize);
@@ -623,17 +629,25 @@ impl Desktop {
                 .push((index, entry.clone()));
         }
         if private.is_empty() && lines.is_empty() && preview.is_empty() {
-            d = d.child(self.small(if live {
+            let note = if live && self.meter["starting"] == true {
+                t("Recording. Transcription is starting…")
+            } else if live {
                 t("Waiting for the first turn…")
             } else {
                 t("No transcript.")
-            }));
+            };
+            d = d.child(
+                self.small(note)
+                    .id("transcript-empty")
+                    .test_support()
+                    .aria_label(note),
+            );
         }
         let generation = self.generation;
         let selected = self.session.correction;
         let open_turn = self.session.turn_menu;
         // Drafts and final rows share the same columns, even as corrections arrive.
-        let speaker_width = px(if width < 420. { 68. } else { 96. });
+        let speaker_width = px(if width < 420. { 88. } else { 96. });
         let speaker_cell = move || div().w(speaker_width).max_w(relative(0.35)).flex_shrink_0();
         let marker_cell = || div().w(px(16.)).flex_shrink_0();
         let frontiers = self
@@ -878,38 +892,91 @@ impl Desktop {
                 );
             }
             let (stamp, speaker, text) = actions::split_line(line);
-            let mut r = div()
-                .flex()
-                .gap_2p5()
-                .px_1p5()
-                .pb_2()
-                .line_height(px(22.))
-                .w_full()
-                .when(Some(i) == evidence, |d| {
+            let turn = turns.get(i);
+            let parts = turn.map(|row| row.parts(line)).unwrap_or_default();
+            let split = !parts.is_empty();
+            let mut group = column().px_1p5().pb_2().line_height(px(22.)).w_full().when(
+                Some(i) == evidence,
+                |d| {
                     d.bg(c.secondary)
                         .border_l_2()
                         .pl(px(4.))
                         .border_color(c.primary)
-                });
-            if let Some(turn) = turns.get(i)
-                && let Some(span) = turn.span
-                && let Some(group) = overlaps.get(i).copied().flatten()
-            {
-                r = r.child(time_range(turn, span, group, cx));
+                },
+            );
+            let caption_row = || div().flex().gap_2p5().w_full().flex_shrink_0();
+            let time_cell = || div().w(px(48.)).flex_shrink_0();
+            let timestamp = |stamp: String, part: usize| {
+                if part == 0
+                    && let Some(turn) = turn
+                    && let Some(span) = turn.span
+                    && let Some(range) = overlaps.get(i).copied().flatten()
+                {
+                    return time_range(turn, span, range, split.then_some(stamp), cx)
+                        .into_any_element();
+                }
+                time_cell()
+                    .id(if split {
+                        ("part-time", part)
+                    } else {
+                        ("caption-time", i)
+                    })
+                    .test_support()
+                    .aria_label(stamp.clone())
+                    .font_family("Consolas")
+                    .text_color(c.muted_foreground)
+                    .text_xs()
+                    .child(stamp)
+                    .into_any_element()
+            };
+            let mic = turn
+                .and_then(|row| row.span)
+                .map_or_else(|| live::local(speaker), |span| span.source == 0);
+            let speaker_label = || {
+                div()
+                    .text_color(voice_color(mic, cx))
+                    .font_weight(FontWeight::BOLD)
+            };
+            // A shared GPUI handle only retains the last painted run for copy.
+            let caption = |part: usize, words: &str| {
+                let id = if split {
+                    ("part-body", part)
+                } else {
+                    ("caption-body", i)
+                };
+                div().id(id).test_support().min_w_0().flex_1().child(
+                    SelectableText::new("caption", lang.caption(words).into_owned())
+                        .in_paint_order(),
+                )
+            };
+            let mut r = caption_row();
+            if split {
+                let mut dialogue = column().id(("dialogue", i)).w_full();
+                for (j, part) in parts.iter().enumerate() {
+                    let name = lang.speaker(&part.speaker).to_owned();
+                    dialogue = dialogue.child(
+                        caption_row()
+                            .child(timestamp(short_time(part.start), j))
+                            .child(
+                                speaker_cell().child(
+                                    speaker_label()
+                                        .id(("part-speaker", j))
+                                        .test_support()
+                                        .aria_label(name.clone())
+                                        .truncate()
+                                        .child(name),
+                                ),
+                            )
+                            .child(marker_cell())
+                            .child(caption(j, part.text.trim())),
+                    );
+                }
+                group = group.child(dialogue);
+                // Both controls apply to the entire turn, never to an individual speaker.
+                r = r.child(time_cell()).child(speaker_cell());
             } else if !stamp.is_empty() {
-                r = r.child(
-                    div()
-                        .w(px(48.))
-                        .flex_shrink_0()
-                        .font_family("Consolas")
-                        .text_color(c.muted_foreground)
-                        .text_xs()
-                        .child(stamp.to_owned()),
-                );
+                r = r.child(timestamp(stamp.to_owned(), 0));
             }
-            let dialogue = turns.get(i).and_then(|row| row.dialogue_text(line, "\n"));
-            // A split turn names its speakers in the text, so its menu goes below.
-            let split = dialogue.is_some();
             let mut edit_whole = None;
             if !speaker.is_empty() && (!split || editable) {
                 let name = if split {
@@ -927,20 +994,14 @@ impl Desktop {
                 let person = if split {
                     div().text_xs().text_color(c.muted_foreground)
                 } else {
-                    let mic = turns
-                        .get(i)
-                        .and_then(|row| row.span)
-                        .map_or_else(|| live::local(speaker), |span| span.source == 0);
-                    div()
-                        .text_color(voice_color(mic, cx))
-                        .font_weight(FontWeight::BOLD)
+                    speaker_label()
                 }
                 .id(("speaker-label", i))
                 .test_support()
                 .when(!split, |d| d.w(speaker_width))
                 .truncate()
                 .child(name.clone());
-                if let Some(turn) = turns.get(i).filter(|_| editable) {
+                if let Some(turn) = turn.filter(|_| editable) {
                     let id = turn.turn_id;
                     let view = weak.clone();
                     let content = weak.clone();
@@ -1005,32 +1066,22 @@ impl Desktop {
                     r = r.child(speaker_cell().child(person));
                 }
             }
-            let marker = turns.get(i).filter(|turn| {
+            let marker = turn.filter(|turn| {
                 turn.resegment.is_some() || turn.correction.is_some() || turn.manual_edit.is_some()
             });
-            if marker.is_some() || !split && !speaker.is_empty() {
+            if !speaker.is_empty() || marker.is_some() {
                 r = r.child(marker_cell().children(marker.map(|turn| {
                     correction_marker(turn, &turns, generation, selected, weak.clone(), cx)
                 })));
             }
-            let body = dialogue
-                .map(|s| lang.transcript(&s))
-                .unwrap_or_else(|| lang.caption(text).into_owned());
-            slot.child(
-                r.child(
-                    div()
-                        .id(("caption-body", i))
-                        .test_support()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            SelectableText::with_handle(("caption", i), selection.clone(), body)
-                                .document_order(i as u64),
-                        )
-                        .children(edit_whole),
-                ),
-            )
-            .into_any_element()
+            if split {
+                if edit_whole.is_some() || marker.is_some() {
+                    group = group.child(r.children(edit_whole));
+                }
+            } else {
+                group = group.child(r.child(caption(0, text)));
+            }
+            slot.child(group).into_any_element()
         })
         .min_h_0()
         .flex_1()
@@ -1200,10 +1251,6 @@ impl Desktop {
         let mut items = column()
             .id("hint-list")
             .test_support()
-            .overflow_y_scroll()
-            .vertical_scrollbar(&self.ui.hint_scroll)
-            .track_scroll(&self.ui.hint_scroll)
-            .flex_1()
             .on_hover(cx.listener(|v, hover, _, cx| {
                 v.hover = *hover;
                 cx.notify();
@@ -1389,7 +1436,7 @@ impl Desktop {
             .py_2p5()
             .gap_1p5()
             .child(header.id("live-hints").test_support())
-            .child(items.min_h_0())
+            .child(view::scroll_panel(items, &self.ui.hint_scroll))
             .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
@@ -1399,8 +1446,7 @@ impl Desktop {
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
         let stacked = narrow && transcript_visible && (a || n);
-        let columns =
-            a && n && !self.ui.folded && (width >= 1200. || !transcript_visible && !narrow);
+        let columns = a && n && (width >= 1200. || !transcript_visible && !narrow);
         let mut head = column().flex_shrink_0().child(self.deck(width, h, cx));
         let mut header_height = if h <= 700. { 89. } else { 107. };
         if let Some(warning) = self.audio_warning(cx) {
@@ -1419,11 +1465,7 @@ impl Desktop {
         let side_width = width * side_share;
         let body = (h - header_height).max(1.);
         // The panes keep their minimum height and some travel for the divider.
-        let panes = if a && n && !self.ui.folded && !columns {
-            222. + 16.
-        } else {
-            112.
-        };
+        let panes = if a && n && !columns { 222. + 16. } else { 112. };
         let most = if stacked { 0.75 } else { 1. };
         let room = body * most - panes - 2.;
         let (metrics, metrics_height) = match self.metrics_panel(side_width, room, cx) {
@@ -1482,29 +1524,19 @@ impl Desktop {
                 .when(!narrow, |d| d.w(relative(side_share)))
                 .when(!transcript_visible, |d| d.flex_1())
                 .children(metrics);
-            let total = (body * share - metrics_height).max(1.);
-            let hints = || self.advice(side_width, cx);
-            if a && n && !self.ui.folded {
+            if a && n {
+                let total = (body * share - metrics_height).max(1.);
                 side = side.child(column().flex_1().bg(c.background).child(self.split(
                     Split::Live,
                     total * self.prefs.hint_share,
-                    hints().size_full(),
+                    self.advice(side_width, cx).size_full(),
                     self.live_notes(cx).size_full(),
                     cx,
                 )));
+            } else if a {
+                side = side.child(self.advice(side_width, cx).flex_1());
             } else {
-                let mut rest = column().flex_1().bg(c.background);
-                if a {
-                    rest = rest.child(hints().flex_1());
-                }
-                if n {
-                    rest = rest.child(
-                        self.live_notes(cx)
-                            .when(!a, |d| d.flex_1())
-                            .when(a, |d| d.min_h(px(44.)).flex_shrink_0()),
-                    );
-                }
-                side = side.child(rest);
+                side = side.child(self.live_notes(cx).flex_1());
             }
             panes = panes.child(side);
         } else {

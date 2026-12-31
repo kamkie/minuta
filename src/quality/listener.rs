@@ -110,7 +110,8 @@ fn audio(
     dir: &Path,
     turns: Vec<Turn>,
     ids: &BTreeSet<u64>,
-) -> store::Result<(Vec<u8>, Vec<Value>)> {
+    limit: usize,
+) -> store::Result<(Vec<u8>, Vec<Value>, bool)> {
     let mut wav = Cursor::new(Vec::new());
     let mut writer = hound::WavWriter::new(
         &mut wav,
@@ -122,6 +123,7 @@ fn audio(
     .map_err(|e| e.to_string())?;
     let mut map = Vec::new();
     let mut cursor = 0;
+    let mut more = false;
     for t in turns {
         let Some(row) = &t.layer else { continue };
         if !ids.contains(&row.turn_id) || t.end <= t.start || t.end - t.start > 30_000 {
@@ -134,6 +136,12 @@ fn audio(
         // The last capture packet may have been padded to the 50 ms grid.
         if clip.pcm.is_empty() || clip.pcm.len() + 1200 < samples {
             continue;
+        }
+        // Count only readable, eligible speech. A missing clip at the front
+        // of a backlog must not prevent the rest of the queue from draining.
+        if map.len() == limit {
+            more = true;
+            break;
         }
         clip.pcm.resize(samples, 0);
         for sample in clip.pcm {
@@ -151,6 +159,7 @@ fn audio(
             wav.into_inner()
         },
         map,
+        more,
     ))
 }
 
@@ -195,6 +204,19 @@ pub(super) async fn prepare_clips(
     heard: &BTreeSet<u64>,
     pending: &std::sync::atomic::AtomicBool,
 ) -> Result<(Vec<u8>, Vec<Value>), notes::Failure> {
+    let (wav, map, _) = prepare_batch(app, dir, id, batch, heard, pending, usize::MAX).await?;
+    Ok((wav, map))
+}
+
+pub(super) async fn prepare_batch(
+    app: &App,
+    dir: &Path,
+    id: &str,
+    batch: &[Value],
+    heard: &BTreeSet<u64>,
+    pending: &std::sync::atomic::AtomicBool,
+    limit: usize,
+) -> Result<(Vec<u8>, Vec<Value>, bool), notes::Failure> {
     let ids = batch
         .iter()
         .filter(|t| {
@@ -218,14 +240,14 @@ pub(super) async fn prepare_clips(
         .count();
     let switching = live && turns.is_empty() && !ids.is_empty() && *app.processing.lock().unwrap();
     let folder = dir.to_owned();
-    let (wav, map) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids))
+    let (wav, map, more) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids, limit))
         .await
         .map_err(|e| e.to_string())??;
     pending.store(
         live && (switching || map.len() < expected),
         std::sync::atomic::Ordering::Release,
     );
-    Ok((wav, map))
+    Ok((wav, map, more))
 }
 
 pub(super) fn transport(error: Fault) -> notes::Failure {
@@ -602,12 +624,14 @@ mod tests {
             layer: Some(store::TranscriptTurn::new(id, "speech")),
             ..Default::default()
         };
-        let (wav, map) = audio(
+        let (wav, map, more) = audio(
             dir.path(),
             vec![turn(1, 0), turn(2, 50)],
             &BTreeSet::from([2]),
+            usize::MAX,
         )
         .unwrap();
+        assert!(!more);
         assert_eq!(map, vec![json!({"turn_id":2,"start":0,"end":50})]);
         let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
         let samples = reader

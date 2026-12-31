@@ -1,7 +1,58 @@
 use super::settings::norm;
-use super::view::{clock, column, heading, left_row, row};
+use super::view::{clock, column, disclosure, heading, left_row, row};
 use super::*;
+
+#[derive(Default)]
+struct Proof<'a> {
+    scope: String,
+    quotes: Vec<&'a str>,
+    revisions: Vec<&'a str>,
+    facts: Vec<&'a str>,
+}
+
+// Keep the original indices for transcript jump controls, even when some
+// records don't contain a quotation.
+fn history_sources(item: &store::Topic) -> impl Iterator<Item = (usize, &Value, &str)> {
+    ["question", "asked", "evidence", "timeline"]
+        .iter()
+        .filter_map(|k| item.fields.get(*k))
+        .flat_map(|v| {
+            v.as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(v))
+        })
+        .chain(
+            item.questions
+                .iter()
+                .flat_map(|q| q.sources.iter().chain(q.answer.iter())),
+        )
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let quote = r["quote"].as_str().or_else(|| r["text"].as_str())?;
+            Some((i, r, quote))
+        })
+}
+
 impl Desktop {
+    pub(super) fn has_topic_evidence(&self) -> bool {
+        // A quotation always appears, even if its link went stale. Only a
+        // blank quote needs a visible turn to contribute to the timeline.
+        let usable = |quote: &str, id: Option<u64>| {
+            !quote.trim().is_empty()
+                || id
+                    .and_then(|id| store::TranscriptTurn::presentation_index(&self.turns, id))
+                    .is_some_and(|i| i < self.lines.len())
+        };
+        self.topics.topics.iter().any(|item| {
+            !item.quote.trim().is_empty()
+                || item
+                    .related
+                    .iter()
+                    .any(|f| usable(&f.quote, Some(f.turn_id)))
+                || history_sources(item).any(|(_, r, quote)| usable(quote, r["turn_id"].as_u64()))
+        })
+    }
+
     pub(super) fn topics_view(&self, cx: &Context<Self>) -> Div {
         column()
             .gap_2()
@@ -248,12 +299,7 @@ impl Desktop {
         let c = cx.theme().colors;
         let open = self.session.expanded_qa.contains(key);
         let older = self.session.earlier_qa.contains(key);
-        let title = format!(
-            "{}  {} · {}",
-            if open { "▾" } else { "▸" },
-            t("Private Q&A"),
-            indices.len()
-        );
+        let title = format!("{} · {}", t("Private Q&A"), indices.len());
         let mut d = column()
             .gap_1p5()
             .p_2p5()
@@ -271,7 +317,7 @@ impl Desktop {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        self.button(A::ToggleQa(key.into()), title, cx)
+                        self.disclosure_button(A::ToggleQa(key.into()), title, open, cx)
                             .text_xs()
                             .px_0p5()
                             .text_color(c.primary),
@@ -308,13 +354,14 @@ impl Desktop {
         if indices.len() > 1 {
             d = d.child(
                 row().child(
-                    self.button(
+                    self.disclosure_button(
                         A::EarlierQa(key.into()),
                         t(if older {
                             "Hide earlier exchanges"
                         } else {
                             "Show earlier exchanges"
                         }),
+                        older,
                         cx,
                     )
                     .text_xs()
@@ -377,6 +424,7 @@ impl Desktop {
 
     fn topic_opportunities(
         &self,
+        sources: &citations::Citations,
         key: &str,
         expanded: bool,
         open: bool,
@@ -456,10 +504,15 @@ impl Desktop {
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD),
                 );
-            if let Some(quote) = r["resolution"]["quote"].as_str() {
-                line = line.child(div().child(quote.to_owned()));
-                if let Some(turn) = r["resolution"]["turn_id"].as_u64()
-                    && let Some(n) = self.turns.iter().position(|t| t.turn_id == turn)
+            if let Some((quote, target)) = sources.resolution(&r["resolution"]) {
+                line = line.child(
+                    div()
+                        .id(("resolution-quote", i))
+                        .test_support()
+                        .aria_label(quote.clone())
+                        .child(quote),
+                );
+                if let Some(n) = target
                     && let Some(raw) = self.lines.get(n)
                 {
                     let (time, speaker, _) = actions::split_line(raw);
@@ -468,7 +521,7 @@ impl Desktop {
                         row().child(
                             self.control_in(
                                 &format!("resolution-{i}/"),
-                                A::TurnEvidence(turn),
+                                A::TurnEvidence(self.turns[n].turn_id),
                                 title.clone(),
                                 false,
                                 true,
@@ -594,11 +647,12 @@ impl Desktop {
         if self.session.topic_filter == 4 && questions == 0 {
             return d.child(self.small(tr("No spoken questions yet.", "Brak pytań z rozmowy.")));
         }
+        let sources = citations::Citations::new(&self.turns);
         if self.session.topic_filter == 0 {
             if let Some(q) = threads.get("") {
                 d = d.child(self.private_thread("", q, cx));
             }
-            d = d.child(self.topic_opportunities("", false, true, cx));
+            d = d.child(self.topic_opportunities(&sources, "", false, true, cx));
         }
         if let Some(notes) = self.topics.memory["spoken_notes"]
             .as_array()
@@ -616,15 +670,11 @@ impl Desktop {
                 }
             }
         }
-        let sources = self
-            .turns
-            .iter()
-            .zip(self.lines.iter())
-            .map(|(turn, line)| {
-                let (time, speaker, _) = actions::split_line(line);
-                (turn.turn_id, (time, speaker))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let location = |v: &Value| {
+            let i = sources.proof(v)?;
+            let (time, speaker, _) = actions::split_line(self.lines.get(i)?);
+            Some((self.turns[i].turn_id, time, speaker))
+        };
         for (n, item) in self.topics.topics.iter().enumerate() {
             let group = &item.status;
             let questions_only = self.session.topic_filter == 4;
@@ -633,32 +683,20 @@ impl Desktop {
                 continue;
             }
             let selected = self.session.selected == Some(n);
-            if matches!(group, Covered) && !questions_only {
-                let expanded =
-                    self.session.expanded_covered.as_ref() == Some(&super::board::topic_key(item));
-                d = d.child(
-                    self.control(A::ToggleCovered(n), item.title.clone(), expanded, true, cx)
-                        .w_full()
-                        .justify_start()
-                        .child(self.small(if expanded { "▾" } else { "▸" }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .child(item.title.clone()),
-                        )
-                        .child(Self::tag(t("Covered"), c.success)),
-                );
-                if !expanded {
-                    continue;
-                }
-            }
             let key = board::topic_key(item);
             let expanded = self.session.topic_history.contains(&key);
-            let closed = !questions_only && self.session.collapsed.contains(&key);
+            let covered = matches!(group, Covered);
+            let closed = if questions_only {
+                false
+            } else if covered {
+                self.session.expanded_covered.as_ref() != Some(&key)
+            } else {
+                self.session.collapsed.contains(&key)
+            };
             let partial = item.fields.get("progress").is_some_and(|s| s == "partial");
-            let (status, color) = if closed
+            let (status, color) = if covered {
+                (t("Covered"), c.success)
+            } else if closed
                 && item
                     .questions
                     .iter()
@@ -667,8 +705,6 @@ impl Desktop {
                 (tr("Unanswered", "Bez odpowiedzi"), c.warning)
             } else if informational {
                 (tr("Informational", "Informacja"), c.muted_foreground)
-            } else if matches!(group, Covered) {
-                (t("Covered"), c.success)
             } else if matches!(group, Deferred) {
                 (t("Later"), c.warning)
             } else if partial {
@@ -679,24 +715,20 @@ impl Desktop {
             let header = left_row()
                 .id(("topic-header", n))
                 .items_start()
-                .when(selected && self.recording, |d| {
-                    d.anchor_scroll(Some(self.ui.notes.selected.clone()))
+                .gap_1p5()
+                .when(!questions_only, |d| {
+                    d.child(disclosure(!closed, cx).mt_0p5())
                 })
-                .child(
-                    self.button(A::ToggleSubject(n), if closed { "▸" } else { "▾" }, cx)
-                        .p_0()
-                        .size(px(19.)),
-                )
                 .child(
                     div()
                         .id(("topic-title", n))
                         .test_support()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
                         .whitespace_normal()
-                        .line_height(px(22.))
+                        .line_height(px(20.))
                         .child(item.title.clone()),
                 )
                 .child(Self::tag(status, color));
@@ -706,15 +738,38 @@ impl Desktop {
                 .w_full()
                 .flex_shrink_0()
                 .gap_2()
-                .py_2p5()
-                .border_b_1()
+                .pt_1p5()
+                .border_t_1()
                 .border_color(c.border)
-                .when(!matches!(group, Covered), |d| d.child(header))
-                .when(
-                    selected && self.recording && matches!(group, Covered),
-                    |d| d.anchor_scroll(Some(self.ui.notes.selected.clone())),
+                .when(selected && self.recording, |d| {
+                    d.anchor_scroll(Some(self.ui.notes.selected.clone()))
+                });
+            // The Questions filter always shows its answers, independent of the topic folds.
+            if questions_only {
+                card = card.child(header);
+            } else {
+                let action = if covered {
+                    A::ToggleCovered(n)
+                } else {
+                    A::ToggleSubject(n)
+                };
+                let hint = if closed {
+                    tr("Expand topic", "Rozwiń temat")
+                } else {
+                    tr("Collapse topic", "Zwiń temat")
+                };
+                card = card.child(
+                    self.control(action, format!("{hint} · {}", item.title), false, true, cx)
+                        .toggled(!closed)
+                        .aria_expanded(!closed)
+                        .w_full()
+                        .h_auto()
+                        .p_1()
+                        .when(!closed, |b| b.bg(c.primary.opacity(0.08)))
+                        .child(header),
                 );
-            if closed && !matches!(group, Covered) {
+            }
+            if closed {
                 d = d.child(card);
                 continue;
             }
@@ -736,7 +791,7 @@ impl Desktop {
                 .id(("topic-detail", n))
                 .test_support()
                 .gap_2()
-                .pl_3()
+                .pl_6()
                 .flex_shrink_0();
             let summary = ["summary", "known"]
                 .iter()
@@ -768,11 +823,7 @@ impl Desktop {
             let open = conversation::open(item);
             if matches!(group, Covered)
                 && item.fields.get("manual") != Some(&Value::Bool(true))
-                && let Some(id) = item
-                    .fields
-                    .get("evidence")
-                    .and_then(|v| v["turn_id"].as_u64())
-                && let Some(&(time, speaker)) = sources.get(&id)
+                && let Some((id, time, speaker)) = item.fields.get("evidence").and_then(location)
             {
                 let label = format!("{} · {time}", crate::i18n::current().speaker(speaker));
                 details = details.child(
@@ -840,16 +891,8 @@ impl Desktop {
                         );
                     }
                 }
-                if let Some(first) = q.sources.first()
-                    && let Some(id) = first["turn_id"].as_u64()
-                    && let Some(&(time, speaker)) = sources.get(&id)
-                {
-                    let end = q
-                        .sources
-                        .last()
-                        .and_then(|v| v["turn_id"].as_u64())
-                        .and_then(|i| sources.get(&i))
-                        .map(|(at, _)| *at);
+                if let Some((id, time, speaker)) = q.sources.first().and_then(location) {
+                    let end = q.sources.last().and_then(location).map(|(_, at, _)| at);
                     let span = match end {
                         Some(end) if end != time => format!("{time}–{end}"),
                         _ => time.to_string(),
@@ -937,12 +980,23 @@ impl Desktop {
                     shown.push(hint_key(gap));
                 }
             }
-            let mut proofs = BTreeMap::new();
+            // Group after resolving each quote. One physical turn can now
+            // contribute to several visible captions and vice versa.
+            let mut proofs = BTreeMap::<usize, Proof>::new();
+            let mut legacy = vec![];
+            let mut unlinked_revisions = BTreeMap::<&str, Vec<&str>>::new();
             let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
-                proofs
-                    .entry(fact.turn_id)
-                    .or_insert_with(|| (fact.quote.clone(), format!("topic-{n}/fact-{i}/")));
+                if let Some(index) = sources.resolve(fact.turn_id, &fact.quote) {
+                    let proof = proofs.entry(index).or_insert_with(|| Proof {
+                        scope: format!("topic-{n}/fact-{i}/"),
+                        ..Default::default()
+                    });
+                    proof.quotes.push(&fact.quote);
+                    proof.facts.push(&fact.text);
+                } else if !legacy.contains(&fact.quote.as_str()) {
+                    legacy.push(fact.quote.as_str());
+                }
                 if conversation::duplicates_note(&fact.text, &manual)
                     || shown.contains(&hint_key(&fact.text))
                     || (fact.kind == store::Kind::Question
@@ -1011,14 +1065,13 @@ impl Desktop {
                 }
                 let show = self.session.topic_issues.contains(&key);
                 let label = format!(
-                    "{} {} · {}",
-                    if show { "▾" } else { "▸" },
+                    "{} · {}",
                     tr("Reported issues", "Zgłoszone problemy"),
                     issues.len()
                 );
                 details = details.child(
                     row().child(
-                        self.button(A::TopicIssues(n), label, cx)
+                        self.disclosure_button(A::TopicIssues(n), label, show, cx)
                             .text_color(c.warning),
                     ),
                 );
@@ -1031,38 +1084,29 @@ impl Desktop {
             if let Some(indices) = threads.get(&key) {
                 details = details.child(self.private_thread(&key, indices, cx));
             }
-            details = details.child(self.topic_opportunities(&key, expanded, open, cx));
-            let mut legacy = vec![];
-            for (i, r) in ["question", "asked", "evidence", "timeline"]
-                .iter()
-                .filter_map(|k| item.fields.get(*k))
-                .flat_map(|v| {
-                    v.as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_else(|| std::slice::from_ref(v))
-                })
-                .chain(
-                    item.questions
-                        .iter()
-                        .flat_map(|q| q.sources.iter().chain(q.answer.iter())),
-                )
-                .enumerate()
-            {
-                let Some(quote) = r["quote"].as_str().or_else(|| r["text"].as_str()) else {
-                    continue;
-                };
-                if let Some(id) = r["turn_id"].as_u64()
-                    && sources.contains_key(&id)
-                {
-                    proofs.entry(id).or_insert_with(|| {
-                        (quote.to_owned(), format!("topic-{n}/proof-{}/", i + 1))
+            details = details.child(self.topic_opportunities(&sources, &key, expanded, open, cx));
+            for (i, r, quote) in history_sources(item) {
+                let revisions = if let Some(index) = sources.proof(r) {
+                    let proof = proofs.entry(index).or_insert_with(|| Proof {
+                        scope: format!("topic-{n}/proof-{}/", i + 1),
+                        ..Default::default()
                     });
-                } else if !legacy.contains(&quote) {
-                    legacy.push(quote);
+                    proof.quotes.push(quote);
+                    &mut proof.revisions
+                } else {
+                    if !legacy.contains(&quote) {
+                        legacy.push(quote);
+                    }
+                    unlinked_revisions.entry(quote).or_default()
+                };
+                if let Some(previous) = r["revisions"].as_array() {
+                    revisions.extend(previous.iter().filter_map(Value::as_str));
                 }
             }
             if !item.quote.is_empty()
-                && !proofs.values().any(|(q, _)| q == &item.quote)
+                && !proofs
+                    .values()
+                    .any(|p| p.quotes.contains(&item.quote.as_str()))
                 && !legacy.contains(&item.quote.as_str())
             {
                 legacy.push(&item.quote);
@@ -1078,56 +1122,38 @@ impl Desktop {
                         ))
             });
             if total > 0 || has_history {
-                let title = format!(
-                    "{} {}",
-                    if expanded { "▾" } else { "▸" },
-                    t("Discussion history")
-                );
+                let title = t("Discussion history");
                 let label = if total > 0 {
                     format!("{title} · {total}")
                 } else {
-                    title
+                    title.to_owned()
                 };
                 card = card.child(
-                    row().pl_3().child(
-                        self.button(A::TopicHistory(n), label, cx)
-                            .text_xs()
-                            .px_0p5(),
+                    row().pl_6().child(
+                        self.disclosure_button(A::TopicHistory(n), label, expanded, cx)
+                            .text_xs(),
                     ),
                 );
                 if expanded {
-                    let mut log = column().gap_1().pl_3().border_l_1().border_color(c.border);
-                    let mut ordered = proofs.into_iter().collect::<Vec<_>>();
-                    ordered.sort_by_key(|(id, _)| {
-                        self.turns
-                            .iter()
-                            .position(|t| t.turn_id == *id)
-                            .unwrap_or(usize::MAX)
-                    });
-                    for (id, (quote, scope)) in ordered {
-                        let Some(&(time, who)) = sources.get(&id) else {
-                            log = log.child(self.small(quote));
+                    let mut log = column()
+                        .gap_1()
+                        .ml_8()
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(c.border);
+                    for (index, proof) in proofs {
+                        let Some(line) = self.lines.get(index) else {
+                            log = log.child(self.small(proof.quotes.join(" · ")));
                             continue;
                         };
+                        let (time, who, _) = actions::split_line(line);
+                        let id = self.turns[index].turn_id;
                         let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
-                        let mut facts = Vec::new();
-                        for previous in item
-                            .fields
-                            .get("timeline")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter(|v| v["turn_id"] == id)
-                            .filter_map(|v| v["revisions"].as_array())
-                            .flatten()
-                            .filter_map(Value::as_str)
-                        {
-                            facts.push(previous);
-                        }
-                        for fact in item.related.iter().filter(|h| h.turn_id == id) {
-                            if !facts.contains(&fact.text.as_str()) {
-                                facts.push(fact.text.as_str());
+                        let mut facts = proof.revisions;
+                        for fact in proof.facts {
+                            if !facts.contains(&fact) {
+                                facts.push(fact);
                             }
                         }
                         let line = if facts.is_empty() {
@@ -1143,7 +1169,10 @@ impl Desktop {
                                 true,
                                 cx,
                             )
-                            .label(format!("{} {time}", if reveal { "▾" } else { "▸" }))
+                            .aria_expanded(reveal)
+                            .child(disclosure(reveal, cx))
+                            .child(time.to_owned())
+                            .min_h(px(24.))
                             .text_xs()
                             .px_0p5()
                             .text_color(c.primary);
@@ -1152,10 +1181,16 @@ impl Desktop {
                                 .items_start()
                                 .gap_1()
                                 .child(toggle)
-                                .child(self.small(line).flex_1().min_w_0().whitespace_normal())
+                                .child(
+                                    self.small(line)
+                                        .pt_1()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal(),
+                                )
                                 .child(
                                     self.control_in(
-                                        &scope,
+                                        &proof.scope,
                                         A::TurnEvidence(id),
                                         format!("{} {time}", t("Show in transcript")),
                                         false,
@@ -1168,9 +1203,7 @@ impl Desktop {
                                 ),
                         );
                         if reveal {
-                            let raw = store::TranscriptTurn::presentation_index(&self.turns, id)
-                                .map(|i| self.turns[i].visible())
-                                .unwrap_or(&quote);
+                            let raw = self.turns[index].visible();
                             log = log.child(
                                 div()
                                     .id(format!("quote-{n}-{id}"))
@@ -1184,7 +1217,19 @@ impl Desktop {
                             );
                         }
                     }
-                    for quote in legacy {
+                    for (i, quote) in legacy.into_iter().enumerate() {
+                        if let Some(revisions) =
+                            unlinked_revisions.get(quote).filter(|r| !r.is_empty())
+                        {
+                            let text = revisions.join(" · ");
+                            log = log.child(
+                                self.small(text.clone())
+                                    .id(format!("topic-{n}/revisions-{i}"))
+                                    .aria_label(text)
+                                    .test_support()
+                                    .whitespace_normal(),
+                            );
+                        }
                         log = log.child(self.small(quote.to_owned()));
                     }
                     card = card.child(log);

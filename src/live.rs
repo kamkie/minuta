@@ -1,12 +1,16 @@
-use crate::{audio::Packet, store::Result};
+use crate::{
+    audio::{Clock, Incoming, Packet},
+    store::Result,
+    teams::Reading,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -16,12 +20,22 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type Feed = Arc<Mutex<Captions>>;
-pub type Lanes = Vec<(usize, Option<Socket>)>;
+/// Opens one provider session for a source.
+pub type Dial =
+    Arc<dyn Fn(Settings, usize) -> BoxFuture<'static, LaneResult<Socket>> + Send + Sync>;
+pub enum Lane {
+    Local,
+    /// Connects while its audio already queues. Counts from the given moment.
+    Remote(Dial, std::time::Instant),
+}
+pub type Lanes = Vec<(usize, Lane)>;
+/// 90 seconds of 50 ms packets, about 4.3 MB for each source.
+const LANE_PACKETS: usize = 1800;
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 pub const MUTED: &str = "Ja (muted)";
 pub const COMMAND: &str = "Ja → Minuta";
@@ -49,18 +63,115 @@ pub fn local(name: &str) -> bool {
 #[derive(Default)]
 pub struct MuteHistory {
     pub state: Option<bool>,
+    /// Teams is being read. Audio without a reading is then of unknown origin.
+    pub tracked: bool,
     read: Option<std::time::Instant>,
+    // Samples describe the audio before this time. All ranges are half-open, so
+    // without a sample not even the first packet is covered.
+    sampled: u64,
     intervals: Vec<(u64, u64)>,
+    // When the reading that found each mute began. The mute is only confirmed once
+    // it has finished, but the saved audio is already excluded from here.
+    found: BTreeMap<u64, u64>,
     labels: BTreeMap<u64, String>,
     pending: BTreeMap<u64, String>,
+    doubts: BTreeMap<u64, Doubt>,
+    // From the last muted sample until it was known that the mute had ended or
+    // that the signal was lost. Also other audio that no sample ever covered.
+    unclear: Vec<(u64, u64)>,
+    // The signal was lost, and no reading has finished since.
+    lost: bool,
+}
+/// All microphone audio that one caption may have come from, for a provider that
+/// does not say which speech it answers.
+#[derive(Default)]
+pub struct Doubt {
+    pub ranges: Vec<(u64, u64)>,
+    // Muted and command as last published. Later evidence can change both.
+    shown: (bool, bool),
+}
+impl From<Vec<(u64, u64)>> for Doubt {
+    fn from(ranges: Vec<(u64, u64)>) -> Self {
+        Self {
+            ranges,
+            ..Self::default()
+        }
+    }
 }
 impl MuteHistory {
+    fn touches(&self, start: u64, end: u64) -> bool {
+        let i = self.intervals.partition_point(|&(from, _)| from < end);
+        i > 0 && self.intervals[i - 1].1 > start
+            || self.unclear.iter().any(|&(a, b)| a < end && b > start)
+    }
+    // Audio captured between two muted samples.
+    fn inside(&self, start: u64, end: u64) -> bool {
+        let i = self.intervals.partition_point(|&(from, _)| from <= start);
+        i > 0 && self.intervals[i - 1].1 >= end
+    }
+    // The microphone is muted, but no sample confirms it through the end yet.
+    fn awaits(&self, start: u64, end: u64) -> bool {
+        self.state == Some(true)
+            && self
+                .intervals
+                .last()
+                .is_some_and(|&(from, through)| start >= from && end > through)
+    }
+    // Muted audio may be behind this caption.
+    fn exposed(&self, start: u64) -> bool {
+        !self.labels.contains_key(&start)
+            && self
+                .doubts
+                .get(&start)
+                .is_some_and(|d| d.ranges.iter().any(|&(a, b)| self.touches(a, b)))
+    }
+    // Audio that was not muted may be behind this caption.
+    fn open(&self, start: u64) -> bool {
+        self.doubts
+            .get(&start)
+            .is_some_and(|d| !d.ranges.iter().all(|&(a, b)| self.inside(a, b)))
+    }
+    /// Whether samples describe all audio before this time, or none is expected.
+    pub(crate) fn settled(&self, end: u64) -> bool {
+        self.state.is_none() && !self.tracked || self.sampled >= end
+    }
+    /// Whether this audio should not share a Gemini session with the audio already
+    /// sent. A later answer could not be told apart. Audio from the moment a mute
+    /// began or ended may be either. It stays with the audio before it, unless speech
+    /// there is still `owed` an answer.
+    pub(crate) fn divides(&self, sent: &[(u64, u64)], start: u64, end: u64, owed: bool) -> bool {
+        let muted = |a, b| self.inside(a, b) || self.awaits(a, b);
+        let exposed = |a, b| self.touches(a, b) || self.awaits(a, b);
+        if sent.is_empty() {
+            false
+        } else if muted(start, end) {
+            !sent.iter().all(|&(a, b)| muted(a, b))
+        } else if exposed(start, end) {
+            owed && (sent.iter().all(|&(a, b)| muted(a, b))
+                || !sent.iter().any(|&(a, b)| exposed(a, b)))
+        } else {
+            sent.iter().any(|&(a, b)| exposed(a, b))
+        }
+    }
     // Only extend the covered audio interval on a new UIA sample. Missing
     // samples, a paused clock or an unreadable control break continuity.
+    #[cfg(test)]
     fn observe(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) {
+        // Without a sample this is the start of the last packet, and nothing is
+        // known about the whole of it.
+        let ms = if sample.is_some() { ms } else { ms + 50 };
+        self.observe_until(ms, ms, sample);
+    }
+    // The value was seen at some point between `ms` and `done`. It holds for all
+    // audio in between only if the readings on both sides agree.
+    fn observe_until(&mut self, ms: u64, done: u64, sample: Option<(std::time::Instant, bool)>) {
         let Some((at, muted)) = sample else {
-            self.state = None;
-            self.read = None;
+            self.lose(ms);
+            if self.state == Some(false) || self.state.is_none() && self.tracked {
+                self.unknown(ms);
+            }
+            self.forget(ms);
+            self.lost = self.tracked;
             return;
         };
         if self.read == Some(at) {
@@ -68,8 +179,17 @@ impl MuteHistory {
         }
         // The audio clock can stall while UIA keeps polling. A later
         // observation must never shorten already confirmed coverage.
-        let ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
+        let mut ms = ms.max(self.intervals.last().map_or(0, |p| p.1));
+        let done = done.max(ms);
+        if std::mem::take(&mut self.lost) {
+            // A mute may have gone on until now.
+            self.unknown(done);
+        }
         if muted {
+            // The mute began somewhere between the two readings.
+            if self.state == Some(false) || self.state.is_none() && self.tracked {
+                self.unknown(done);
+            }
             if self.state == Some(true)
                 && self.read.is_some_and(|prev| {
                     at.saturating_duration_since(prev) <= Duration::from_millis(2000)
@@ -79,11 +199,49 @@ impl MuteHistory {
             {
                 *end = ms;
             } else {
-                self.intervals.push((ms, ms));
+                self.lose(done);
+                self.intervals.push((done, done));
+                // A pause can give two mutes the same place. The first began earlier.
+                self.found.entry(done).or_insert(ms);
+                ms = done;
             }
+        }
+        if !muted {
+            self.lose(done);
         }
         self.state = Some(muted);
         self.read = Some(at);
+        self.sampled = self.sampled.max(ms);
+    }
+    /// Teams was read, but it shows no mute button. Nothing is known from here on,
+    /// so speech is ordinary again.
+    fn unreadable(&mut self, ms: u64, done: u64) {
+        self.lose(done);
+        if self.state == Some(false) || std::mem::take(&mut self.lost) {
+            self.unknown(done);
+        }
+        self.forget(ms);
+    }
+    fn forget(&mut self, ms: u64) {
+        self.state = None;
+        self.read = None;
+        self.sampled = self.sampled.max(ms);
+    }
+    // No sample covers the audio since the last one.
+    fn unknown(&mut self, end: u64) {
+        let start = self.sampled;
+        match self.unclear.last_mut() {
+            _ if start >= end => {}
+            Some(last) if last.1 >= start => last.1 = last.1.max(end),
+            _ => self.unclear.push((start, end)),
+        }
+    }
+    fn lose(&mut self, ms: u64) {
+        if self.state == Some(true)
+            && let Some(&(_, through)) = self.intervals.last()
+        {
+            self.unclear.push((through, ms.max(through)));
+        }
     }
     fn covers(&self, start: u64, end: u64) -> bool {
         let i = self
@@ -103,9 +261,9 @@ impl MuteHistory {
         let mut ranges = Vec::new();
         for &(a, b) in self.intervals[first..]
             .iter()
-            .take_while(|&&(a, _)| a < limit)
+            .take_while(|&&(a, _)| self.found.get(&a).map_or(a, |&ms| ms) < limit)
         {
-            let a = a.max(begin);
+            let a = self.found.get(&a).map_or(a, |&ms| ms).max(begin);
             let b = b.saturating_add(50).min(limit);
             if explicit {
                 if a < start {
@@ -121,6 +279,9 @@ impl MuteHistory {
         ranges
     }
 }
+// Devices place their samples within a few milliseconds. A mute counts as this
+// much longer.
+const MUTE_MARGIN: Duration = Duration::from_millis(50);
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
 pub(crate) fn unattributed(name: &str) -> bool {
@@ -357,6 +518,18 @@ async fn send(ws: &mut Socket, v: Value) -> LaneResult<()> {
         ))
     })
 }
+fn authorization(s: &Settings) -> Result<HeaderValue> {
+    let mut auth: HeaderValue = format!("Bearer {}", key(&s.account)?.trim())
+        .parse()
+        .map_err(|_| {
+            crate::i18n::tr("Invalid OpenAI key format.", "Błędny format klucza OpenAI.")
+        })?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
+pub(crate) fn direct() -> Dial {
+    Arc::new(|s, source| Box::pin(async move { connect(&s, source).await }))
+}
 async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
     if s.model.starts_with("gemini-") {
         return crate::gemini::connect(s).await;
@@ -365,13 +538,7 @@ async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
     let mut req = ENDPOINT
         .into_client_request()
         .map_err(|_| crate::i18n::tr("Invalid API address.", "Błąd adresu API."))?;
-    let mut auth = format!("Bearer {}", key(&s.account)?.trim())
-        .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
-        .map_err(|_| {
-            crate::i18n::tr("Invalid OpenAI key format.", "Błędny format klucza OpenAI.")
-        })?;
-    auth.set_sensitive(true);
-    req.headers_mut().insert("Authorization", auth);
+    req.headers_mut().insert("Authorization", authorization(s)?);
     let handshake = async {
         let (mut ws, _) = connect_async(req).await.map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(r) => LaneError::http(
@@ -411,31 +578,37 @@ async fn connect(s: &Settings, source: usize) -> LaneResult<Socket> {
         })?
 }
 
-pub async fn open(s: &Settings, mic: bool, system: bool) -> Result<Lanes> {
-    if crate::cohere::local(&s.model) {
-        if s.model == crate::cohere::ID {
-            crate::cohere::check()?;
-        } else {
-            crate::whisper::check()?;
-        }
-        return Ok([mic, system]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, active)| active.then_some((i, None)))
-            .collect());
+/// Check the configuration and prepare a lane for each enabled source. Nothing
+/// here waits for a provider or a model, so capture can start right away.
+pub fn open(s: &Settings, mic: bool, system: bool, since: std::time::Instant) -> Result<Lanes> {
+    // Switching devices within a connected channel needs no new lane.
+    if !mic && !system {
+        return Ok(vec![]);
     }
-    let lane = |source, enabled| async move {
-        if enabled {
-            connect(s, source).await.map(Some)
-        } else {
-            Ok(None)
-        }
-    };
-    let (a, b) = tokio::try_join!(lane(0, mic), lane(1, system)).map_err(|e| e.message)?;
-    Ok([a, b]
+    let local = crate::cohere::local(&s.model);
+    if s.model == crate::cohere::ID {
+        crate::cohere::check()?;
+    } else if local {
+        crate::whisper::check()?;
+    } else if s.model.starts_with("gemini-") {
+        crate::gemini::check(s)?;
+    } else {
+        session(s, 0)?;
+        authorization(s)?;
+    }
+    let dial = direct();
+    Ok([mic, system]
         .into_iter()
         .enumerate()
-        .filter_map(|(i, w)| w.map(|w| (i, Some(w))))
+        .filter(|(_, enabled)| *enabled)
+        .map(|(i, _)| {
+            let lane = if local {
+                Lane::Local
+            } else {
+                Lane::Remote(dial.clone(), since)
+            };
+            (i, lane)
+        })
         .collect())
 }
 
@@ -498,8 +671,49 @@ fn script_guard(row: &mut TranscriptTurn, languages: &[String]) {
 
 mod attribution;
 
+/// What one source's transcript lacks. Another source failing or recovering
+/// never changes it.
+#[derive(Default)]
+struct Health {
+    /// The reason and whether another attempt follows. Cleared on connection.
+    failure: Option<(String, bool)>,
+    /// Speech that may be missing. Stays until the recording has been saved.
+    gap: Option<&'static str>,
+}
+impl Health {
+    fn notice(&self, source: usize, recording: bool) -> Option<String> {
+        let mut parts = vec![];
+        if let Some((reason, retrying)) = &self.failure {
+            parts.push(format!("{}.", reason.trim_end_matches('.')));
+            parts.push(
+                if !recording {
+                    crate::i18n::tr(
+                        "Some speech may be missing from the transcript. The audio is saved.",
+                        "W transkrypcji może brakować wypowiedzi. Dźwięk jest zapisany.",
+                    )
+                } else if *retrying {
+                    crate::i18n::tr(
+                        "Audio recording continues. Reconnecting…",
+                        "Nagrywanie trwa. Łączę ponownie…",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "Audio recording continues without live text. Check the account and speech model.",
+                        "Nagrywanie trwa bez tekstu na żywo. Sprawdź konto i model mowy.",
+                    )
+                }
+                .into(),
+            );
+        }
+        parts.extend(self.gap.map(str::to_owned));
+        let name = crate::i18n::current().speaker(LABELS[source]);
+        (!parts.is_empty()).then(|| format!("{name} • {}", parts.join(" ")))
+    }
+}
+
 #[derive(Default)]
 pub struct Captions {
+    pub(crate) agent_activity: Option<RemoteActivity>,
     pub preload: Option<crate::voices::Preload>,
     pub stable: [usize; 2],
     pub defer_turn: Option<u64>,
@@ -527,6 +741,9 @@ pub struct Captions {
     pub assigned: Option<String>,
     participants: BTreeSet<String>,
     pub connected: [bool; 2],
+    /// Sources whose recognizer is still loading or connecting.
+    pub starting: [bool; 2],
+    health: [Health; 2],
     pub prefix: String,
     pub offset_ms: u64,
     pub sent_ms: [u64; 2],
@@ -543,6 +760,8 @@ pub struct Captions {
     draft_starts: HashMap<String, u64>,
     open_remote: Option<(u64, u64)>,
     gemini_preview: [Option<(u64, u64)>; 2],
+    /// For the next microphone caption from Gemini.
+    pub gemini_doubt: Option<Doubt>,
     pub revision: u64,
     write_error: Option<String>,
     pub error: Option<String>,
@@ -665,6 +884,7 @@ impl Captions {
                 }
                 row.audio_file.clone_from(&self.audio_file);
                 row.private_audio = self.private
+                    || source == 0 && self.mute.exposed(start)
                     || source == 0
                         && self.spans.get(&(start, source)).is_some_and(|&(end, _)| {
                             self.mute
@@ -684,11 +904,49 @@ impl Captions {
             }))
             .collect()
     }
-    fn observe_mute(&mut self, ms: u64, sample: Option<(std::time::Instant, bool)>) -> bool {
+    #[cfg(test)]
+    pub(crate) fn observe_mute(
+        &mut self,
+        ms: u64,
+        sample: Option<(std::time::Instant, bool)>,
+    ) -> bool {
         self.mute.observe(ms, sample);
-        if self.mute.pending.is_empty() {
-            return false;
+        self.settle_mute(ms)
+    }
+    /// Apply a reading of the Teams microphone. It can be ahead of the packets.
+    fn read_mute(&mut self, reading: Reading, clock: &Clock) -> bool {
+        match reading {
+            Reading::Stale => self.lose_mute(clock.at(std::time::Instant::now())),
+            Reading::Taken { read, done, muted } => {
+                let ms = clock.at(read);
+                match muted {
+                    Some(true) => {
+                        let sample = Some((read, true));
+                        self.mute.observe_until(ms, clock.at(done), sample);
+                    }
+                    // A mute may have lasted until the reading had finished.
+                    Some(false) => {
+                        let sample = Some((read, false));
+                        let done = clock.at(done + MUTE_MARGIN);
+                        self.mute.observe_until(ms, done, sample);
+                    }
+                    None => self.mute.unreadable(ms, clock.at(done + MUTE_MARGIN)),
+                }
+                self.settle_mute(ms)
+            }
         }
+    }
+    /// Close the evidence after Stop. Speech that no reading covers stays private.
+    fn finish_mute(&mut self, end: u64) -> bool {
+        let changed = self.lose_mute(end);
+        self.mute.tracked = false;
+        changed
+    }
+    fn lose_mute(&mut self, end: u64) -> bool {
+        self.mute.observe_until(end, end, None);
+        self.settle_mute(end)
+    }
+    fn settle_mute(&mut self, ms: u64) -> bool {
         let mut changed = false;
         for (start, line) in std::mem::take(&mut self.mute.pending) {
             if self.awaiting_mute(start) {
@@ -696,6 +954,18 @@ impl Captions {
             } else {
                 self.commit_line((start, 0), line);
                 changed = true;
+            }
+        }
+        // A sample can also describe the moments before a published caption.
+        let recent = |d: &Doubt| d.ranges.iter().any(|r| r.1.saturating_add(2000) >= ms);
+        let doubts = self.mute.doubts.iter();
+        let starts: Vec<_> = doubts.filter(|(_, d)| recent(d)).map(|d| *d.0).collect();
+        for start in starts {
+            let shown = (self.mic_label(start) == MUTED, self.may_command(start));
+            if let Some(doubt) = self.mute.doubts.get_mut(&start)
+                && std::mem::replace(&mut doubt.shown, shown) != shown
+            {
+                changed |= self.lines.contains_key(&(start, 0));
             }
         }
         if changed {
@@ -713,27 +983,47 @@ impl Captions {
             || self.mute.labels.contains_key(&previous)
     }
     fn awaiting_mute(&self, start: u64) -> bool {
-        self.mute.state == Some(true)
-            && self.mute.intervals.last().is_some_and(|&(from, through)| {
-                start >= from.saturating_add(600)
-                    && self
-                        .spans
-                        .get(&(start, 0))
-                        .is_some_and(|&(end, _)| end > through)
-            })
+        let span = self.spans.get(&(start, 0));
+        span.is_some_and(|&(end, _)| {
+            self.mute.state == Some(true)
+                && self.mute.intervals.last().is_some_and(|&(from, through)| {
+                    start >= from.saturating_add(600) && end > through
+                })
+        }) || self
+            .mute
+            .doubts
+            .get(&start)
+            .is_some_and(|d| !d.ranges.iter().all(|r| self.mute.settled(r.1)))
     }
     pub(crate) fn mic_label(&self, start: u64) -> &str {
         if let Some(label) = self.mute.labels.get(&start) {
             return label;
         }
-        if self
-            .spans
-            .get(&(start, 0))
-            .is_some_and(|&(end, _)| self.mute.covers(start, end))
-        {
+        // Words that may have been spoken while muted stay out of the analysis.
+        if self.spoken_muted(start) || self.mute.exposed(start) {
             MUTED
         } else {
             LABELS[0]
+        }
+    }
+    fn spoken_muted(&self, start: u64) -> bool {
+        self.spans
+            .get(&(start, 0))
+            .is_some_and(|&(end, _)| self.mute.covers(start, end))
+    }
+    // Speech of unknown origin is private, but it is not a command.
+    fn may_command(&self, start: u64) -> bool {
+        !self.mute.labels.contains_key(&start) && self.spoken_muted(start) && !self.mute.open(start)
+    }
+    fn take_doubt(&mut self, start: u64, source: usize) {
+        if source == 0
+            && let Some(doubt) = self.gemini_doubt.take()
+        {
+            self.mute.doubts.insert(start, doubt);
+            let shown = (self.mic_label(start) == MUTED, self.may_command(start));
+            if let Some(doubt) = self.mute.doubts.get_mut(&start) {
+                doubt.shown = shown;
+            }
         }
     }
     pub fn next_muted(&self, seen: &BTreeSet<u64>) -> Option<(u64, String)> {
@@ -741,20 +1031,14 @@ impl Captions {
             return None;
         }
         self.turns.iter().find_map(|(&(ms, source), row)| {
-            (source == 0
-                && !self.mute.labels.contains_key(&ms)
-                && !seen.contains(&row.turn_id)
-                && self.mic_label(ms) == MUTED)
+            (source == 0 && !seen.contains(&row.turn_id) && self.may_command(ms))
                 .then(|| (row.turn_id, row.raw_text.clone()))
         })
     }
     pub fn command_eligible(&self, id: u64) -> bool {
-        self.turns.iter().any(|(&(start, src), row)| {
-            src == 0
-                && row.turn_id == id
-                && !self.mute.labels.contains_key(&start)
-                && self.mic_label(start) == MUTED
-        })
+        self.turns
+            .iter()
+            .any(|(&(start, src), row)| src == 0 && row.turn_id == id && self.may_command(start))
     }
     pub fn mark_command(&mut self, id: u64, dir: &std::path::Path) -> bool {
         let Some((&(start, _), _)) = self
@@ -764,7 +1048,7 @@ impl Captions {
         else {
             return false;
         };
-        if self.mute.labels.contains_key(&start) || self.mic_label(start) != MUTED {
+        if !self.may_command(start) {
             return false;
         }
         self.mute.labels.insert(start, COMMAND.into());
@@ -1176,8 +1460,29 @@ impl Captions {
     pub fn warning(&self) -> Option<String> {
         self.write_error
             .clone()
-            .or_else(|| self.error.clone())
+            .or_else(|| self.recognition_warning(true))
             .or_else(|| self.astra_warning.clone())
+    }
+
+    /// Every recognizer problem at once, so that none hides another.
+    pub fn recognition_warning(&self, recording: bool) -> Option<String> {
+        let lanes = self.health.iter().enumerate();
+        let notices: Vec<_> = self
+            .error
+            .clone()
+            .into_iter()
+            .chain(lanes.filter_map(|(i, health)| health.notice(i, recording)))
+            .collect();
+        (!notices.is_empty()).then(|| notices.join(" "))
+    }
+
+    // Keep an earlier problem next to one found while finishing.
+    fn unfinished(&mut self, message: &str) {
+        self.error = Some(
+            self.error
+                .take()
+                .map_or_else(|| message.into(), |prior| format!("{prior} {message}")),
+        );
     }
 
     pub fn flush(&mut self, dir: &std::path::Path) -> Result<()> {
@@ -1526,8 +1831,24 @@ pub fn gemini_partial(feed: &Feed, source: usize, text: &str, start: u64, end: u
     c.partial.insert((source, String::new()), text.to_owned());
 }
 
+pub fn recover_last_preview(feed: &Feed, dir: &std::path::Path, source: usize) {
+    let span = feed.lock().unwrap().gemini_preview[source];
+    if let Some((start, end)) = span
+        && recover_gemini_preview(feed, dir, source, start, end)
+    {
+        crate::diagnostics::speech(dir, "speech_recovered", source, end, true);
+    }
+}
+
+pub fn unanswered(feed: &Feed, source: usize) {
+    feed.lock().unwrap().health[source].gap = Some(crate::i18n::tr(
+        "Gemini did not return all of the speech. The transcript may have a gap.",
+        "Gemini nie zwróciło tekstu całej wypowiedzi. W transkrypcji może być luka.",
+    ));
+}
+
 pub fn gemini_timestamp(c: &Captions, source: usize, mut ms: u64) -> u64 {
-    while c.lines.contains_key(&(ms, source)) {
+    while c.lines.contains_key(&(ms, source)) || source == 0 && c.mute.pending.contains_key(&ms) {
         ms += 1;
     }
     ms
@@ -1543,6 +1864,7 @@ pub fn recover_gemini_preview(
     let mut c = feed.lock().unwrap();
     let start = gemini_timestamp(&c, source, start);
     c.gemini_preview[source] = None;
+    c.take_doubt(start, source);
     let Some(text) = c
         .partial
         .remove(&(source, String::new()))
@@ -1585,6 +1907,7 @@ pub fn complete_with_language(
     let mut c = feed.lock().unwrap();
     c.gemini_preview[source] = None;
     c.partial.remove(&(source, String::new()));
+    c.take_doubt(ms, source);
     c.insert_language(ms, source, text.trim(), language);
     c.checkpoint(dir);
     Ok(())
@@ -1677,6 +2000,64 @@ impl Turns {
 pub(crate) struct Detector {
     levels: VecDeque<u16>,
     weak: bool,
+}
+
+/// Packet activity for an adaptive agent using cloud transcription. Keep
+/// only the detector history and timing. Transcription can be backlogged.
+#[derive(Default)]
+pub(crate) struct RemoteActivity {
+    detector: Detector,
+    processed: Option<u64>,
+    voice_end: Option<u64>,
+}
+
+/// Match the local recognizer's 15 quiet packets. Silence never moves the
+/// last voiced edge, and the recording clock expires a stalled input.
+pub(crate) fn continuing_speech(now: u64, processed: Option<u64>, voice_end: Option<u64>) -> bool {
+    processed
+        .zip(voice_end)
+        .is_some_and(|(through, voiced)| voiced <= through && now.max(through) - voiced < 750)
+}
+
+impl RemoteActivity {
+    /// Return the raw packet decision separately from the end of speech.
+    pub(crate) fn observe(&mut self, packet: &Packet, adaptive: bool) -> bool {
+        if packet.source != 1 {
+            return false;
+        }
+        if self.processed.is_some_and(|end| end != packet.ms) {
+            *self = Self::default();
+        }
+        let speech = if adaptive {
+            self.detector.speech(
+                &packet.pcm,
+                self.processed.is_some() && self.processed == self.voice_end,
+            )
+        } else {
+            rms(&packet.pcm) > 115.
+        };
+        self.processed = Some(packet.ms + packet.pcm.len() as u64 / 24);
+        if speech {
+            self.voice_end = self.processed;
+        }
+        speech
+    }
+}
+
+impl Captions {
+    pub(crate) fn agent_speaking(&self, ms: u64) -> bool {
+        !self.private
+            && self.connected[1]
+            && self.health[1].failure.is_none()
+            && match &self.agent_activity {
+                Some(activity) => continuing_speech(ms, activity.processed, activity.voice_end),
+                // Cohere can be decoding while speech queues. Measure quiet
+                // on processed packets. Its receive timeout clears this clock.
+                None => self.remote_processed.is_some_and(|through| {
+                    continuing_speech(through, Some(through), self.remote_speech_end)
+                }),
+            }
+    }
 }
 impl Detector {
     pub(crate) fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
@@ -1952,19 +2333,31 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
 ) -> Option<T> {
     loop {
         let delay = *backoff;
-        *backoff = (delay * 2).min(Duration::from_secs(8));
+        *backoff = if delay.is_zero() {
+            Duration::from_millis(500)
+        } else {
+            (delay * 2).min(Duration::from_secs(8))
+        };
         // Stop skips backoff but lets a final connection drain queued audio.
         // The worker's shutdown deadline bounds the handshake and drain together.
-        let last_attempt = tokio::select! {
-            biased;
-            _ = stop.changed() => true,
-            _ = tokio::time::sleep(delay) => false,
-        };
-        match connect_once().await {
-            Ok(next) => return Some(next),
+        // The opening attempt is never the last one, even if Stop came before it.
+        let last_attempt = !delay.is_zero()
+            && tokio::select! {
+                biased;
+                _ = stop.changed() => true,
+                _ = tokio::time::sleep(delay) => false,
+            };
+        let result = connect_once().await;
+        let health = &mut feed.lock().unwrap().health[source];
+        match result {
+            Ok(next) => {
+                health.failure = None;
+                return Some(next);
+            }
             Err(e) => {
-                feed.lock().unwrap().error = Some(format!("{} • {}", LABELS[source], e.message));
-                if last_attempt || stop.has_changed().is_err() || !e.retry {
+                let retrying = e.retry && !last_attempt;
+                health.failure = Some((e.message, retrying));
+                if !retrying {
                     return None;
                 }
             }
@@ -1974,7 +2367,7 @@ async fn reconnect<T, F: Future<Output = LaneResult<T>>>(
 
 pub async fn run(
     mut additions: mpsc::UnboundedReceiver<Lanes>,
-    rx: Receiver<Packet>,
+    incoming: Incoming,
     feed: Feed,
     dir: PathBuf,
     settings: tokio::sync::watch::Receiver<Settings>,
@@ -1986,7 +2379,12 @@ pub async fn run(
     let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
     let mut stamp = 0u64;
+    // The end of the last packet. Nothing was heard before the first one.
+    let mut heard = 0u64;
+    let Incoming { packets: rx, clock } = incoming;
+    feed.lock().unwrap().mute.tracked = teams.voice && reader.is_some();
     let offline = crate::cohere::local(&settings.borrow().model);
+    let adaptive = settings.borrow().adaptive;
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
     let mut voices = None;
@@ -1995,29 +2393,43 @@ pub async fn run(
     let mut jobs = tokio::task::JoinSet::new();
     'receive: loop {
         while let Ok(lanes) = additions.try_recv() {
-            for (i, socket) in lanes {
-                // Allow a live session to drain and reconnect without dropping queued audio.
-                let (tx, mut packets) =
-                    mpsc::channel(if settings.borrow().model.starts_with("gemini-") {
-                        600
-                    } else {
-                        240
-                    });
+            for (i, lane) in lanes {
+                // Audio queues here in order while a model loads, a session
+                // connects or reconnects.
+                let (tx, mut packets) = mpsc::channel(LANE_PACKETS);
                 senders[i] = Some(tx);
                 let (f, dir, mut s) = (feed.clone(), dir.clone(), settings.clone());
                 let activity = activity.clone();
                 let engine = engine.clone();
                 let mut stop = stopping.clone();
                 jobs.spawn(async move {
-                    if let Some(mut ws) = socket {
+                    if let Lane::Remote(dial, since) = lane {
                         let gemini = s.borrow().model.starts_with("gemini-");
-                        let mut delay = Duration::from_millis(500);
-                        let mut final_attempt = false;
-                        loop {
+                        let mut delay = Duration::ZERO;
+                        let first = reconnect(
+                            || dial(s.borrow_and_update().clone(), i),
+                            &mut stop,
+                            &f,
+                            i,
+                            &mut delay,
+                        )
+                        .await;
+                        crate::diagnostics::recognizer(
+                            &dir,
+                            Some(i),
+                            since,
+                            first.is_some(),
+                            false,
+                        );
+                        f.lock().unwrap().starting[i] = false;
+                        let mut session = first;
+                        delay = Duration::from_millis(500);
+                        let mut final_attempt = packets.is_closed();
+                        while let Some(ws) = session.take() {
                             let started = Instant::now();
                             let result = if gemini {
-                                crate::gemini::stream(ws, i, &mut packets, &f, &dir, s.clone())
-                                    .await
+                                let s = s.clone();
+                                crate::gemini::stream(ws, i, &mut packets, &f, &dir, s, &dial).await
                             } else {
                                 stream(ws, i, &mut packets, &f, &dir, s.clone()).await
                             };
@@ -2052,22 +2464,19 @@ pub async fn run(
                                     c.draft_starts.clear();
                                     c.open_remote = None;
                                 }
-                                c.error = Some(format!("{} • {}", LABELS[i], e.message));
                             }
-                            if !e.retry
+                            let last = !e.retry
                                 || final_attempt
-                                || (packets.is_closed() && packets.is_empty())
-                            {
+                                || (packets.is_closed() && packets.is_empty());
+                            f.lock().unwrap().health[i].failure = Some((e.message, !last));
+                            if last {
                                 break;
                             }
                             if started.elapsed() > Duration::from_secs(30) {
                                 delay = Duration::from_millis(500);
                             }
                             let Some(next) = reconnect(
-                                || {
-                                    let latest = s.borrow_and_update().clone();
-                                    async move { connect(&latest, i).await }
-                                },
+                                || dial(s.borrow_and_update().clone(), i),
                                 &mut stop,
                                 &f,
                                 i,
@@ -2078,15 +2487,12 @@ pub async fn run(
                                 break;
                             };
                             final_attempt = packets.is_closed();
-                            ws = next;
+                            session = Some(next);
                             crate::diagnostics::connection(&dir, i, true, started.elapsed(), false);
-                            f.lock().unwrap().error = Some(
-                                crate::i18n::tr(
-                                    "Reconnected. The transcript may have a gap.",
-                                    "Połączono ponownie. W zapisie może być przerwa.",
-                                )
-                                .into(),
-                            );
+                            f.lock().unwrap().health[i].gap = Some(crate::i18n::tr(
+                                "Reconnected. The transcript may have a gap.",
+                                "Połączono ponownie. W zapisie może być przerwa.",
+                            ));
                         }
                     } else if let Some(engine) = engine {
                         let adaptive = s.borrow().adaptive;
@@ -2100,7 +2506,9 @@ pub async fn run(
                     {
                         f.lock().unwrap().error = Some(e);
                     }
-                    f.lock().unwrap().connected[i] = false;
+                    let mut c = f.lock().unwrap();
+                    c.connected[i] = false;
+                    c.starting[i] = false;
                 });
             }
         }
@@ -2114,11 +2522,12 @@ pub async fn run(
                 vec![]
             };
             let mut c = feed.lock().unwrap();
-            let updated = teams.voice && {
-                let sample = reader.microphone();
-                let age = sample.map_or(0, |(at, _)| at.elapsed().as_millis() as u64);
-                c.observe_mute(stamp.saturating_sub(age), sample)
-            };
+            let mut updated = false;
+            if teams.voice {
+                for reading in reader.readings() {
+                    updated |= c.read_mute(reading, &clock);
+                }
+            }
             if c.panel_update(rows, stamp) || updated {
                 c.checkpoint(&dir);
             }
@@ -2127,6 +2536,7 @@ pub async fn run(
             match rx.try_recv() {
                 Ok(p) => {
                     stamp = p.ms;
+                    heard = heard.max(p.ms + p.pcm.len() as u64 / 24);
                     if p.source == 0 && rms(&p.pcm) > 115. {
                         let mut c = feed.lock().unwrap();
                         if c.mute.state != Some(true) {
@@ -2135,6 +2545,10 @@ pub async fn run(
                     }
                     if offline {
                         activity.observe(&p);
+                    } else if p.source == 1
+                        && let Some(activity) = &mut feed.lock().unwrap().agent_activity
+                    {
+                        activity.observe(&p, adaptive);
                     }
                     if voices_enabled && p.source == 1 {
                         voices
@@ -2147,16 +2561,21 @@ pub async fn run(
                             })
                             .offer(&p);
                     }
-                    if let Some(tx) = &senders[p.source]
+                    let source = p.source;
+                    if let Some(tx) = &senders[source]
                         && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p)
                     {
-                        feed.lock().unwrap().error = Some(
+                        feed.lock().unwrap().health[source].gap = Some(if offline {
+                            crate::i18n::tr(
+                                "Transcription could not keep up. The transcript may have a gap.",
+                                "Transkrypcja nie nadążała. W tekście może być luka.",
+                            )
+                        } else {
                             crate::i18n::tr(
                                 "Slow connection. The transcript may have a gap.",
-                                "Sieć nie nadąża. W transkrypcji może być luka.",
+                                "Sieć nie nadążała. W transkrypcji może być luka.",
                             )
-                            .into(),
-                        );
+                        });
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -2165,44 +2584,64 @@ pub async fn run(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    {
-        let mut c = feed.lock().unwrap();
-        if c.observe_mute(stamp, None) {
-            c.checkpoint(&dir);
-        }
-    }
     drop(shutdown);
     drop(senders);
+    // Teams is read about once a second. Wait for a reading that covers the end.
+    // One that began before Stop can still finish first and show a mute.
+    clock.fill(heard);
+    let finish_mute = async {
+        let limit = std::time::Instant::now() + Duration::from_secs(2);
+        if let Some(reader) = reader.as_ref().filter(|_| teams.voice) {
+            let mut covered = false;
+            while !covered && std::time::Instant::now() < limit {
+                for reading in reader.readings() {
+                    let mut c = feed.lock().unwrap();
+                    if c.read_mute(reading, &clock) {
+                        c.checkpoint(&dir);
+                    }
+                    covered |=
+                        matches!(reading, Reading::Taken { read, .. } if clock.at(read) >= heard);
+                }
+                if !covered {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        let mut c = feed.lock().unwrap();
+        if c.finish_mute(heard) {
+            c.checkpoint(&dir);
+        }
+    };
     let finish_voices = async {
         if let Some(worker) = voices {
             worker.finish(&feed, &dir).await;
         }
     };
-    let transcription_feed = feed.clone();
-    let finish_text = timeout(
-        Duration::from_secs(if offline { 60 } else { 15 }),
-        async move {
-            // Drop the lanes on timeout even if the speaker worker is still draining.
-            let mut jobs = jobs;
-            while let Some(result) = jobs.join_next().await {
-                if result.is_err() {
-                    transcription_feed.lock().unwrap().error = Some(
-                        crate::i18n::tr("Transcription interrupted.", "Przerwano transkrypcję.")
-                            .into(),
-                    );
-                }
+    // A local model may still be loading. A remote lane may still be connecting.
+    let limit = Duration::from_secs(if offline { 60 } else { 15 });
+    tokio::join!(drain(jobs, limit, &feed), finish_voices, finish_mute);
+}
+
+// Let the lanes read what was recorded before Stop, within a limit. Lanes that
+// miss it are dropped here even if the speaker worker is still busy.
+async fn drain(mut jobs: tokio::task::JoinSet<()>, limit: Duration, feed: &Feed) {
+    let finished = timeout(limit, async {
+        while let Some(result) = jobs.join_next().await {
+            if result.is_err() {
+                feed.lock().unwrap().unfinished(crate::i18n::tr(
+                    "Transcription interrupted.",
+                    "Przerwano transkrypcję.",
+                ));
             }
-        },
-    );
-    let (result, ()) = tokio::join!(finish_text, finish_voices);
-    if result.is_err() {
-        feed.lock().unwrap().error = Some(
-            crate::i18n::tr(
-                "The end of the transcript was not received.",
-                "Nie otrzymano końcówki transkrypcji.",
-            )
-            .into(),
-        );
+        }
+    })
+    .await;
+    jobs.shutdown().await;
+    if finished.is_err() {
+        feed.lock().unwrap().unfinished(crate::i18n::tr(
+            "The end of the transcript was not received.",
+            "Nie otrzymano końcówki transkrypcji.",
+        ));
     }
 }
 
@@ -2272,7 +2711,7 @@ async fn recognize(
     } else {
         let ws = connect(&settings, 0).await.map_err(|e| e.message)?;
         if settings.model.starts_with("gemini-") {
-            crate::gemini::stream(ws, 0, rx, feed, temp.path(), updates).await
+            crate::gemini::stream(ws, 0, rx, feed, temp.path(), updates, &direct()).await
         } else {
             stream(ws, 0, rx, feed, temp.path(), updates).await
         }

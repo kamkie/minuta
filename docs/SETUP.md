@@ -34,7 +34,7 @@ Minuta needs separate model files for local speech. Get the **Source code (zip)*
    ./cohere.ps1 -Destination 'D:\Apps\Minuta\cohere'
    ```
 
-3. Check that the **cohere** folder sits beside the EXE. Restart Minuta and choose **On device** or **Private meeting** in **Models and account**.
+3. Check that the **cohere** folder sits beside the EXE. Restart Minuta and choose **On device** or **Private meeting** in **Models and account**. Before you run the installer again, close Minuta. It can keep the models in use for up to 10 minutes after a recording.
 
 The installer prepares Python, the transcription engine and both models. Cohere detects language automatically. Dim words can still change as you speak. A phrase can move to the next line as the recognizer hears how the sentence ends. Only completed phrases enter the transcript.
 

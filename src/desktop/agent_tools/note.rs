@@ -89,6 +89,7 @@ impl NoteOp {
                 let sections = note.sections(*layer);
                 // Moving an existing section overrides the current order.
                 if let Some(after) = after_section_id.as_deref().map(str::trim)
+                    && after != section_id.trim()
                     && let Some(at) = sections.iter().position(|s| s.id == section_id.trim())
                     && at.checked_sub(1).map_or("", |i| sections[i].id.as_str()) != after
                 {
@@ -272,10 +273,12 @@ impl Note {
                 if let Some(i) = old {
                     sections.remove(i);
                 }
-                let at = match after_section_id.as_deref().map(str::trim) {
+                let at = match (old, after_section_id.as_deref().map(str::trim)) {
+                    // A self-reference keeps an existing section in place.
+                    (Some(at), Some(after)) if after == id => at,
                     // An explicit empty anchor moves the section to the top.
-                    Some("") => 0,
-                    Some(after) => {
+                    (_, Some("")) => 0,
+                    (_, Some(after)) => {
                         1 + sections.iter().position(|s| s.id == after).ok_or_else(|| {
                             Reject::invalid(
                                 "unknown_section",
@@ -283,7 +286,7 @@ impl Note {
                             )
                         })?
                     }
-                    None => old.unwrap_or(sections.len()),
+                    (_, None) => old.unwrap_or(sections.len()),
                 };
                 if sections.len() >= MAX_SECTIONS {
                     return Err(Reject::invalid(

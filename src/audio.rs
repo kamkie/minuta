@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
+        mpsc::{Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -36,6 +36,72 @@ pub(crate) const SPEC: hound::WavSpec = hound::WavSpec {
     sample_format: hound::SampleFormat::Int,
 };
 type Shared = Arc<Mutex<Mix>>;
+
+/// Where the recording clock stood at any time. The mixer places samples by when
+/// they were captured and keeps this history, so it holds however late the packets
+/// arrive. The clock stands still while recording is paused.
+#[derive(Clone, Default)]
+pub struct Clock(Arc<Mutex<Vec<Running>>>);
+/// The packets of a recording and the clock they were captured by.
+pub struct Incoming {
+    pub packets: Receiver<Packet>,
+    pub clock: Clock,
+}
+#[cfg(test)]
+impl From<Receiver<Packet>> for Incoming {
+    // A recording that starts now.
+    fn from(packets: Receiver<Packet>) -> Self {
+        let clock = Clock::default();
+        clock.run(true, Instant::now());
+        Self { packets, clock }
+    }
+}
+struct Running {
+    from: Instant,
+    start: Duration,
+    // When recording was paused or stopped, and the position it had reached.
+    until: Option<(Instant, Duration)>,
+}
+impl Clock {
+    pub(crate) fn run(&self, running: bool, now: Instant) {
+        let mut history = self.0.lock().unwrap();
+        let open = history.last_mut().filter(|r| r.until.is_none());
+        match (running, open) {
+            (false, Some(r)) => {
+                r.until = Some((now, r.start + now.saturating_duration_since(r.from)));
+            }
+            (true, None) => {
+                let last = history.last().and_then(|r| r.until);
+                history.push(Running {
+                    from: now,
+                    start: last.map_or(Duration::ZERO, |u| u.1),
+                    until: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    /// The position in ms. All audio before it had been captured by then, and no
+    /// audio after it.
+    pub fn at(&self, time: Instant) -> u64 {
+        let history = self.0.lock().unwrap();
+        let Some(r) = history.iter().rfind(|r| r.from <= time) else {
+            return 0;
+        };
+        let position = match r.until {
+            Some((until, end)) if time >= until => end,
+            _ => r.start + time.duration_since(r.from),
+        };
+        position.as_millis() as u64
+    }
+    /// Silence fills up the last packet after Stop.
+    pub fn fill(&self, end: u64) {
+        let mut history = self.0.lock().unwrap();
+        if let Some((_, reached)) = history.last_mut().and_then(|r| r.until.as_mut()) {
+            *reached = Duration::from_millis(end).max(*reached);
+        }
+    }
+}
 
 fn physical(host: &cpal::Host) -> HashMap<String, cpal::Device> {
     host.devices()
@@ -301,6 +367,11 @@ impl Recorder {
         self.mix.lock().unwrap().pause(paused, Instant::now());
     }
 
+    /// The clock of the packets, also after they have been sent.
+    pub fn clock(&self) -> Clock {
+        self.mix.lock().unwrap().clock.clone()
+    }
+
     pub fn capture_stats(&self) -> [CaptureStats; 2] {
         self.mix.lock().unwrap().stats
     }
@@ -486,6 +557,7 @@ impl CaptureWindow {
 
 #[derive(Default)]
 struct Mix {
+    clock: Clock,
     private: VecDeque<CaptureWindow>,
     stats: [CaptureStats; 2],
     route_generation: usize,
@@ -607,6 +679,7 @@ impl Mix {
     }
 
     fn pause(&mut self, paused: bool, now: Instant) {
+        self.clock.run(!paused, now);
         if paused {
             self.release(now);
             self.previous = self.elapsed(now);
@@ -1067,6 +1140,80 @@ pub(crate) fn filtered_mic(stereo: &[i16]) -> Vec<i16> {
         pcm.extend(batch.iter().map(|frame| pcm16(frame[0] * gain)));
     }
     pcm
+}
+
+/// Record a tone between two positions through the real mixer, from this time on.
+/// Gives every packet with the ms after which the writer sends it. The microphone
+/// delivers sound in time, also while the writer stalls between two times. A pause
+/// is a position and a length. All times are multiples of 50 ms.
+#[cfg(test)]
+pub(crate) fn capture(
+    zero: Instant,
+    tone: (u64, u64),
+    end: u64,
+    pause: Option<(u64, u64)>,
+    stall: Option<(u64, u64)>,
+) -> (Vec<(u64, Packet)>, Clock) {
+    let at = |ms| zero + Duration::from_millis(ms);
+    let mut mix = Mix::default();
+    mix.route(HashMap::from([(0, 0)]), zero);
+    mix.pause(false, zero);
+    let (tx, rx) = std::sync::mpsc::sync_channel(240);
+    let mut echo = PlaybackEcho::new();
+    let mut packets = vec![];
+    let through = end + pause.map_or(0, |p| p.1);
+    for ms in (50..=through).step_by(50) {
+        let position = mix.elapsed(at(ms - 50)).as_millis() as u64;
+        let loud = (tone.0..tone.1).contains(&position);
+        let sound = [if loud { 3000. / 32767. } else { 0. }; PACKET_FRAMES];
+        mix.add(0, &sound, at(ms), Duration::from_millis(50));
+        if let Some((from, length)) = pause {
+            if ms == from {
+                mix.pause(true, at(ms));
+            } else if ms == from + length {
+                mix.pause(false, at(ms));
+            }
+        }
+        if ms == through {
+            mix.pause(true, at(ms));
+            mix.done = true;
+        } else if stall.is_some_and(|s| (s.0..s.1).contains(&ms)) {
+            continue;
+        }
+        loop {
+            let first = mix.written;
+            let batch = mix.take(at(ms));
+            assert!(transmit(&mut echo, false, &tx, mix.enabled, first, &batch));
+            packets.extend(rx.try_iter().map(|p| (ms, p)));
+            if !mix.done || batch.is_empty() {
+                break;
+            }
+        }
+    }
+    assert!(mix.error.is_none());
+    let heard = packets.iter().filter(|(_, p)| p.pcm[0] == 3000);
+    let heard: Vec<_> = heard.map(|(_, p)| p.ms).collect();
+    assert_eq!(heard, (tone.0..tone.1).step_by(50).collect::<Vec<_>>());
+    (packets, mix.clock)
+}
+
+/// Pass finished frames through the live writer to get its WAV and packets.
+#[cfg(test)]
+pub fn record_frames(
+    path: &Path,
+    frames: &[[f32; 2]],
+    tx: SyncSender<Packet>,
+) -> Result<(), String> {
+    let mix = Shared::default();
+    {
+        let mut state = mix.lock().unwrap();
+        state.enabled = [true; 2];
+        state.previous = Duration::from_millis(frames.len() as u64 * 1000 / u64::from(RATE));
+        state.pending = frames.to_vec().into();
+        state.done = true;
+    }
+    let wav = hound::WavWriter::create(path, SPEC).map_err(write_error)?;
+    save(wav, &mix, tx, &echo_control(false)).map_err(write_error)
 }
 
 #[cfg(test)]

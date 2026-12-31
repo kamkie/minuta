@@ -129,7 +129,6 @@ pub(super) enum UiAction {
     HideTranscript,
     HideHints,
     HideNotes,
-    Fold,
     FoldMetrics,
     ToggleNotes(NotesSection),
     TrackNote,
@@ -305,6 +304,39 @@ impl Intent {
             intent.action = VoiceAction::Ignore;
         }
         Ok(intent)
+    }
+}
+
+/// A recording the interface has checked. Devices are chosen off its thread.
+pub(super) struct StartRequest {
+    title: String,
+    settings: live::Settings,
+    priorities: devices::Priorities,
+    teams: crate::teams::Options,
+    pair: Option<String>,
+    resume: Option<String>,
+    pub clicked: Instant,
+    pub prepared: Instant,
+}
+
+impl UiAction {
+    /// Stage a user status change. Publish the Undo target only after saving.
+    pub(super) fn set_topic_status(
+        &self,
+        topics: &mut store::MeetingTopics,
+    ) -> Option<store::Topic> {
+        use store::TopicStatus::*;
+        let (index, status) = match *self {
+            A::Cover(i) => (i, Covered),
+            A::Later(i) => (i, Deferred),
+            A::Reopen(i) => (i, Open),
+            _ => return None,
+        };
+        let item = topics.topics.get_mut(index)?;
+        let previous = item.clone();
+        item.status = status;
+        item.fields.insert("manual".into(), json!(true));
+        Some(previous)
     }
 }
 
@@ -505,10 +537,11 @@ impl Desktop {
     pub(super) fn update_captions(
         &mut self,
         text: String,
-        rows: Vec<store::TranscriptTurn>,
-        cx: &mut Context<Self>,
+        rows: impl Into<Arc<Vec<store::TranscriptTurn>>>,
+        _cx: &mut Context<Self>,
     ) {
-        if self.transcript == text && *self.turns == rows {
+        let rows = rows.into();
+        if self.transcript == text && self.turns == rows {
             return;
         }
         if self
@@ -549,7 +582,7 @@ impl Desktop {
             && self
                 .turns
                 .iter()
-                .zip(&rows)
+                .zip(rows.iter())
                 .all(|(a, b)| a.raw_text == b.raw_text && a.manual_edit == b.manual_edit);
         let ms = self.ms();
         let muted_only = lines.len() > self.lines.len()
@@ -564,12 +597,12 @@ impl Desktop {
             let previous_id = self.turns.iter().map(|r| r.turn_id).max().unwrap_or(0);
             let late_mic = lines
                 .iter()
-                .zip(&rows)
+                .zip(rows.iter())
                 .any(|(l, r)| r.turn_id > previous_id && !live::muted_line(l) && speech(l).1)
                 && rows.last().is_some_and(|last| last.turn_id <= previous_id);
             if let Some((line, row)) = lines
                 .iter()
-                .zip(&rows)
+                .zip(rows.iter())
                 .rev()
                 .find(|(line, _)| !live::muted_line(line))
                 && (late_mic
@@ -703,11 +736,8 @@ impl Desktop {
             self.list.remeasure_items(same..lines.len());
         } else {
             self.list.splice(same..self.lines.len(), lines.len() - same);
-            if same == 0 && self.lines.is_empty() {
-                self.selection = TextSelectionHandle::new("", cx);
-            }
         }
-        self.turns = std::rc::Rc::new(rows);
+        self.turns = rows;
         self.lines = std::rc::Rc::new(lines);
         self.transcript = text;
     }
@@ -991,10 +1021,13 @@ impl Desktop {
         self.session.drafts.next_after(self.ms());
     }
 
-    fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        if self.recording || self.busy.is_some() || !self.streams.is_empty() {
-            return Ok(());
-        }
+    /// Check and save everything a recording depends on.
+    pub(super) fn prepare_start(
+        &mut self,
+        clicked: Instant,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<StartRequest> {
         self.prefs.sync_audio(&self.devices.inventory);
         if self.prefs.audio.iter().all(|p| !p.enabled) {
             if !self.ui.visible(Page::Audio) {
@@ -1008,8 +1041,7 @@ impl Desktop {
             }
             return Err(reason);
         }
-        let agent = self.agent_mode(cx);
-        if agent {
+        if self.agent_mode(cx) {
             self.check_agent()?;
         }
         self.persist(cx)?;
@@ -1017,31 +1049,53 @@ impl Desktop {
             self.prefs.echo_suppression,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let priorities = self.prefs.audio.clone();
-        let cfg = self.config(cx);
-        let listen = self.live_drafts(cx) && self.draft_mode() == "session";
-        let rolling = (self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
-            && cfg.model == "gpt-live-transcribe")
-            || (self.live_drafts(cx) && self.draft_mode() == "audio");
-        if !crate::cohere::local(&cfg.model) && !live::speech_model(&cfg.model) {
+        let settings = self.config(cx);
+        if !crate::cohere::local(&settings.model) && !live::speech_model(&settings.model) {
             return Err(tr("Select a speech model.", "Wybierz model transkrypcji.").into());
         }
-        let title = self.get("title", cx);
         let pair = self.get("pair", cx);
-        let pair = self.ui.pair.then_some(pair);
-        let teams = crate::teams::Options {
-            names: self.prefs.teams,
-            voice: self.prefs.voice_commands,
-        };
-        let resume = self.id.clone();
-        self.busy = Some(tr("Connecting…", "Łączenie…"));
+        Ok(StartRequest {
+            title: self.get("title", cx),
+            settings,
+            priorities: self.prefs.audio.clone(),
+            teams: crate::teams::Options {
+                names: self.prefs.teams,
+                voice: self.prefs.voice_commands,
+            },
+            pair: self.ui.pair.then_some(pair),
+            resume: self.id.clone(),
+            clicked,
+            prepared: Instant::now(),
+        })
+    }
+
+    fn start(&mut self, clicked: Instant, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.recording || self.busy.is_some() || !self.streams.is_empty() {
+            return Ok(());
+        }
+        let request = self.prepare_start(clicked, w, cx)?;
+        let agent = self.agent_mode(cx);
+        let listen = self.live_drafts(cx) && self.draft_mode() == "session";
+        let rolling = (self.astra_backend() == Some(crate::quality::AstraBackend::Rolling)
+            && request.settings.model == "gpt-live-transcribe")
+            || (self.live_drafts(cx) && self.draft_mode() == "audio");
+        self.busy = Some(tr("Starting…", "Uruchamianie…"));
         self.task(
             w,
             cx,
             |b| async move {
                 let devices = crate::audio::devices();
-                let ids = devices::choices(&priorities, &devices);
-                let id = crate::start(&b, title, cfg, ids, teams, pair, resume).await?;
+                let recording = crate::Recording {
+                    title: request.title,
+                    settings: request.settings,
+                    ids: devices::choices(&request.priorities, &devices),
+                    teams: request.teams,
+                    pair: request.pair,
+                    resume: request.resume,
+                    clicked: request.clicked,
+                    prepared: request.prepared,
+                };
+                let id = crate::start(&b, recording)?;
                 if rolling {
                     crate::start_rolling(&b, &id);
                 }
@@ -1119,7 +1173,11 @@ impl Desktop {
         self.session.saved_manual = Some(manual.clone());
         self.busy = Some(tr("Saving…", "Zapisywanie…"));
         self.session.stopping = true;
+        if let Some(agent) = self.agent() {
+            agent.suspend_recovery(true);
+        }
         self.session.stop_failed = false;
+        self.session.stop_retried = false;
         self.limit_editor();
         self.end_talk(true, cx);
         for h in &mut self.hints {
@@ -1293,67 +1351,17 @@ impl Desktop {
             let revision = self.meter["revision"].as_u64().unwrap_or(u64::MAX);
             let voices = self.meter["voiceRevision"].as_u64().unwrap_or(u64::MAX);
             let pause_revision = self.session.pause_revision;
-            self.task(
+            self.quiet_task(
                 w,
                 cx,
                 |b| async move { Ok(crate::meter(&b, revision, voices)) },
                 move |v, r, w, cx| {
                     v.sampling = false;
-                    if v.generation != generation {
+                    if v.generation != generation || !v.recording || v.busy.is_some() {
                         return;
                     }
-                    if !v.recording || v.busy.is_some() {
-                        return;
-                    }
-                    if let Ok(Some(mut data)) = r {
-                        if v.paused || pause_revision != v.session.pause_revision {
-                            data["currentVoice"] = Value::Null;
-                        }
-                        if let Some(text) = data["text"].take().as_str() {
-                            v.meter["ms"] = data["ms"].clone();
-                            v.meter["defer_turn"] = data["defer_turn"].clone();
-                            if let Ok(rows) = serde_json::from_value(data["turns"].take()) {
-                                let mixed = serde_json::from_value::<BTreeMap<u64, String>>(
-                                    data["mixedVoices"].take(),
-                                )
-                                .unwrap_or_default();
-                                if mixed != *v.session.mixed_voices {
-                                    v.session.mixed_voices = std::rc::Rc::new(mixed);
-                                    v.list.remeasure_items(0..v.lines.len());
-                                }
-                                v.update_captions(text.into(), rows, cx);
-                            }
-                        }
-                        if let Some(items) = data["suggestions"].take().as_array() {
-                            v.suggestions = items.clone();
-                            v.offer_corrections();
-                            v.learn(w, cx);
-                        }
-                        if data["error"].as_str() != v.session.dismissed_meter_error.as_deref() {
-                            v.session.dismissed_meter_error = None;
-                        }
-                        if v.meter["preview"] != data["preview"]
-                            || v.meter["stable"] != data["stable"]
-                        {
-                            let last = v.lines.len();
-                            v.list.remeasure_items(last..last + 1);
-                        }
-                        if let Some(name) = data["self_name"].as_str() {
-                            if !v.topics.memory.is_object() {
-                                v.topics.memory = json!({});
-                            }
-                            v.topics.memory["self_name"] = json!(name);
-                        } else if v.prefs.teams
-                            && let Some(memory) = v.topics.memory.as_object_mut()
-                        {
-                            memory.remove("self_name");
-                        }
-                        v.meter = data;
-                        v.route_voice(w, cx);
-                        if v.session.urgent {
-                            v.automate(Duration::ZERO, w, cx);
-                        }
-                        v.sample_levels();
+                    if let Ok(Some(sample)) = r {
+                        v.show_sample(sample, pause_revision, w, cx);
                     }
                 },
             );
@@ -1391,12 +1399,90 @@ impl Desktop {
         {
             self.sync_models(w, cx);
         }
-        self.automate(dt, w, cx);
+        self.run_scheduled(dt, w, cx);
         if let Err(e) = self.publish_speakers(w, cx) {
             self.message = e;
             cx.notify();
         }
         self.inspect_if_ready(w, cx);
+    }
+    /// Show what scheduled work changes without a click right away.
+    fn run_scheduled(&mut self, dt: Duration, w: &mut Window, cx: &mut Context<Self>) {
+        let shown = |v: &Self| {
+            (
+                v.message.clone(),
+                v.hints.iter().filter(|h| !h.hidden).count(),
+                v.streams.len(),
+                v.session.queued.len(),
+                v.session.failed.len(),
+                v.session.retry_analysis_at,
+            )
+        };
+        let before = shown(self);
+        self.automate(dt, w, cx);
+        if before != shown(self) {
+            cx.notify();
+        }
+    }
+    /// The gauges show every sample. The window itself is drawn again only for
+    /// what it shows, and once a second for its costs and waiting times.
+    pub(super) fn show_sample(
+        &mut self,
+        mut sample: crate::Sample,
+        pause_revision: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paused || pause_revision != self.session.pause_revision {
+            sample.status["currentVoice"] = Value::Null;
+        }
+        let spoken = self.session.talk.as_mut().is_some_and(|t| t.changed());
+        let repaint = spoken || self.slots.inline() || sample.repaints(&self.meter);
+        let crate::Sample {
+            status: mut data,
+            transcript,
+        } = sample;
+        if repaint {
+            cx.notify();
+        }
+        if let Some(next) = transcript {
+            self.meter["ms"] = data["ms"].clone();
+            self.meter["defer_turn"] = data["defer_turn"].clone();
+            if next.mixed_voices != *self.session.mixed_voices {
+                self.session.mixed_voices = std::rc::Rc::new(next.mixed_voices);
+                self.list.remeasure_items(0..self.lines.len());
+            }
+            self.update_captions(next.text, next.turns, cx);
+        }
+        if let Some(items) = data["suggestions"].take().as_array() {
+            self.suggestions = items.clone();
+            self.offer_corrections();
+            self.learn(w, cx);
+        }
+        if data["error"].as_str() != self.session.dismissed_meter_error.as_deref() {
+            self.session.dismissed_meter_error = None;
+        }
+        if self.meter["preview"] != data["preview"] || self.meter["stable"] != data["stable"] {
+            let last = self.lines.len();
+            self.list.remeasure_items(last..last + 1);
+        }
+        if let Some(name) = data["self_name"].as_str() {
+            if !self.topics.memory.is_object() {
+                self.topics.memory = json!({});
+            }
+            self.topics.memory["self_name"] = json!(name);
+        } else if self.prefs.teams
+            && let Some(memory) = self.topics.memory.as_object_mut()
+        {
+            memory.remove("self_name");
+        }
+        self.meter = data;
+        self.route_voice(w, cx);
+        if self.session.urgent {
+            self.run_scheduled(Duration::ZERO, w, cx);
+        }
+        self.sample_levels();
+        self.gauges.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn level(&self, i: usize) -> f32 {
         (self.meter["levels"][i].as_f64().unwrap_or_default() as f32).clamp(0., 1.)
@@ -1885,6 +1971,8 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // Before anything is saved or checked for this action.
+        let clicked = Instant::now();
         let idle = self.idle();
         let id = self.id.clone().unwrap_or_default();
         if matches!(action, A::Start | A::MeetingMode(_) | A::Profile(_))
@@ -1986,11 +2074,14 @@ impl Desktop {
             }
             A::Start if idle => {
                 self.navigate(Page::Setup, w, cx);
-                self.start(w, cx)?;
+                self.start(clicked, w, cx)?;
             }
             A::Pause if self.recording && self.busy.is_none() => {
                 self.end_talk(true, cx);
                 self.paused = !self.paused;
+                if let Some(agent) = self.agent() {
+                    agent.suspend_recovery(self.paused);
+                }
                 self.meter["currentVoice"] = Value::Null;
                 self.session.pause_revision += 1;
                 crate::pause(&self.backend, self.paused);
@@ -2088,19 +2179,11 @@ impl Desktop {
                 self.probe = start.then_some(result);
             }
             A::Topic => self.add_topic(w, cx)?,
-            A::Cover(index) | A::Later(index) | A::Reopen(index) => {
-                use store::TopicStatus::*;
+            A::Cover(_) | A::Later(_) | A::Reopen(_) => {
                 let mut topics = self.topics.clone();
-                if let Some(item) = topics.topics.get_mut(index) {
-                    item.status = match action {
-                        A::Cover(_) => Covered,
-                        A::Later(_) => Deferred,
-                        _ => Open,
-                    };
-                    item.fields.insert("manual".into(), json!(true));
-                    let previous = self.topics.topics[index].clone();
+                if let Some(previous) = action.set_topic_status(&mut topics) {
                     self.commit_topics(topics, cx)?;
-                    self.session.undo_topic = Some((index, previous, false));
+                    self.session.undo_topic = Some(TopicUndo::Status(vec![previous]));
                 }
             }
             A::Edit(index) if self.busy.is_none() => {

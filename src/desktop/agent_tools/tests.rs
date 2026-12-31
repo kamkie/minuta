@@ -46,6 +46,7 @@ impl Live {
                 hold: self.hold,
                 writable: !self.stopping,
                 recording: !self.stopping,
+                private_command: false,
                 ms: self.ms,
             },
         )
@@ -945,6 +946,71 @@ fn delta_stale_patch_cannot_restore_a_deleted_section() {
     let reply = note(&mut live, rev, json!([section("order", "New trays")]));
     assert_eq!(statuses(&reply), ["ok"]);
     assert_eq!(reply["section_ids"], json!(["rice", "order"]));
+}
+
+#[test]
+fn self_anchor_keeps_the_existing_section_in_its_current_layer_and_position() {
+    let mut live = Live::new(TALK);
+    let detail = |id: &str, text: &str, after: Option<&str>| {
+        let mut op = section(id, text);
+        op["layer"] = json!("details");
+        op["after_section_id"] = json!(after);
+        op
+    };
+    let first = note(
+        &mut live,
+        0,
+        json!([
+            section("overview", "Lunch."),
+            detail("order", "Quantity.", None),
+            detail("rice", "Supplier.", None),
+            detail("cost", "Price.", None)
+        ]),
+    );
+    let base = first["new_rev"].as_u64().unwrap();
+    let moved = note(
+        &mut live,
+        base,
+        json!([detail("cost", "Price.", Some("order"))]),
+    );
+    assert_eq!(
+        moved["detail_section_ids"],
+        json!(["order", "cost", "rice"])
+    );
+    // The order changed after this writer's read. A content-only edit
+    // need not overwrite it or conflict with it.
+    let revised = note(
+        &mut live,
+        base,
+        json!([detail("cost", "00:09 · Ada quoted $30.", Some(" cost "))]),
+    );
+    assert_eq!(revised["status"], "ok", "{revised}");
+    assert_eq!(revised["results"][0]["created"], false);
+    assert_eq!(revised["detail_section_ids"], moved["detail_section_ids"]);
+    let rev = revised["new_rev"].as_u64().unwrap();
+    let mixed = note(
+        &mut live,
+        rev,
+        json!([
+            detail("order", "00:01 · Ada confirmed.", Some("order")),
+            detail("new", "New.", Some("new")),
+            detail("overview", "Wrong layer.", Some("overview")),
+            detail("cost", "Wrong layer.", Some("overview")),
+            detail("cost", "Missing.", Some("unknown"))
+        ]),
+    );
+    assert_eq!(mixed["status"], "partial", "{mixed}");
+    assert_eq!(
+        statuses(&mixed),
+        ["ok", "invalid", "invalid", "invalid", "invalid"]
+    );
+    for i in 1..=4 {
+        assert_eq!(mixed["results"][i]["code"], "unknown_section");
+    }
+    assert_eq!(mixed["detail_section_ids"], moved["detail_section_ids"]);
+    let summary = live.engine.note.summary();
+    let (_, details) = crate::store::note_parts(&summary);
+    assert!(details.contains("Ada confirmed.") && details.contains("Ada quoted $30."));
 }
 
 #[test]
@@ -2300,6 +2366,291 @@ fn delta_resegment_respects_word_and_number_boundaries_at_cuts() {
 }
 
 #[test]
+fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
+    use crate::{
+        desktop::citations::Citations,
+        quality::{Action, Archive},
+        store,
+    };
+    let mut live = aligned(&["Review", "Friday. Ship", "on Monday", "on Monday"]);
+    let before = live.rows.clone();
+    let delayed = json!({"turn_id":2,"index":1,"time":"00:01","speaker":"Ada","quote":"Friday."});
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Review friday.", "Ship on Monday"]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let joined = json!({"turn_id":2,"index":1,"time":"00:01","speaker":"Ada","quote":"on Monday"});
+    let timeline = json!([delayed, joined]);
+    live.topics = serde_json::from_value(json!({"topics":[{
+        "title":"Release","status":"open","timeline":timeline
+    }]}))
+    .unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(live.topics.topics[0].fields["timeline"], timeline);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save_topics(dir, &live.topics).unwrap();
+    std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    let rows = store::document(dir).unwrap().turns;
+    let targets = Citations::new(&rows);
+    assert_eq!(targets.proof(&delayed), Some(0));
+    assert_eq!(targets.proof(&joined), Some(1));
+    assert_eq!(targets.resolve(3, "Monday"), Some(1));
+    assert_eq!(targets.resolve(2, "Friday. Ship"), Some(0));
+    assert_eq!(targets.resolve(2, "Review"), None);
+    let mut archive = Archive::load(dir, &live.transcript, 4000, "en").unwrap();
+    let saved = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(dir, &saved, &live.transcript).unwrap();
+    let doc = store::document(dir).unwrap();
+    let mut topics = store::topics(dir).unwrap();
+    conversation::reconcile_turns(&mut topics, &doc.transcript, &doc.turns);
+    assert_eq!(topics.topics[0].fields["timeline"], timeline);
+    let targets = Citations::new(&doc.turns);
+    assert_eq!(targets.proof(&delayed), Some(1));
+    assert_eq!(targets.proof(&joined), Some(2));
+    assert_eq!(targets.resolve(2, "Ship on Monday"), Some(1));
+    assert_eq!(targets.resolve(1, "friday."), Some(1));
+    for (row, old) in doc.turns.iter().zip(&before) {
+        assert_eq!(
+            (row.turn_id, row.span, row.visible()),
+            (old.turn_id, old.span, old.visible())
+        );
+    }
+}
+
+#[test]
+fn timeline_citations_keep_corrected_quotes_on_the_only_visible_caption() {
+    use crate::desktop::citations::Citations;
+    for correct_first in [true, false] {
+        let mut live = aligned(&["Ship Fridy", "after lunch"]);
+        let rev = live.rev("transcript_rev");
+        let ops = if correct_first {
+            json!([
+                {"op":"correct","turn_id":1,"heard":"Fridy","likely":"Friday",
+                    "reason":"Spelling","confidence":0.99},
+                boundary(&[1, 2], &["Ship Friday after lunch"])
+            ])
+        } else {
+            json!([boundary(&[1, 2], &["Ship Fridy after lunch"])])
+        };
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":ops}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        if !correct_first {
+            live.rows[0].edit_wording("Ship Friday after lunch".into());
+        }
+        assert!(live.rows[1].hidden());
+        assert_eq!(live.rows[0].visible(), "Ship Friday after lunch");
+        let targets = Citations::new(&live.rows);
+        assert_eq!(targets.resolve(1, "Ship Fridy"), Some(0), "{correct_first}");
+        assert_eq!(targets.resolve(1, "unrelated"), None);
+        if !correct_first {
+            assert_eq!(targets.resolve(1, "Ship Fridy after lunch"), Some(0));
+        }
+    }
+}
+
+fn corrected_cut(first: &str, last: &str, corrected: &str) -> Live {
+    let mut live = aligned(&[first, "Review by", last]);
+    let rev = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":3,"heard":"Fridy","likely":"Friday",
+        "reason":"Spelling","confidence":0.99});
+    let cut = boundary(
+        &[1, 2, 3],
+        &[&format!("{first} Review"), &format!("by {corrected}")],
+    );
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix, cut]}));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    assert!(live.rows[2].hidden());
+    live
+}
+
+#[test]
+fn timeline_citations_follow_physical_corrections_across_a_cut_and_undo() {
+    use crate::desktop::citations::Citations;
+    let mut live = corrected_cut("Plan.", "noon Fridy after lunch", "noon Friday after lunch");
+    let proof = json!({"turn_id":3,"quote":"noon Fridy","index":2});
+    let before = live.rows.clone();
+    let targets = Citations::new(&live.rows);
+    assert_eq!(targets.proof(&proof), Some(1));
+    assert_eq!(targets.resolve(3, "Fridy after lunch"), Some(1));
+    assert_eq!(targets.resolve(3, "noon Friday"), Some(1));
+    assert_eq!(targets.resolve(3, "Fridy at noon"), None);
+    assert_eq!(live.rows, before);
+    for row in &mut live.rows {
+        row.unjoin();
+    }
+    assert_eq!(Citations::new(&live.rows).proof(&proof), Some(2));
+    assert_eq!(live.rows[2].visible(), "noon Friday after lunch");
+    assert_eq!(live.rows[2].raw_text, "noon Fridy after lunch");
+}
+
+#[test]
+fn timeline_citations_reject_conflicting_or_unverified_corrections() {
+    use crate::desktop::citations::Citations;
+    for first in ["Fridy", "Friday", "friday"] {
+        let live = corrected_cut(first, "Fridy", "Friday");
+        assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    }
+    let live = corrected_cut("Plan.", "Fridy Friday", "Friday Friday");
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    let mut live = corrected_cut("Plan.", "Fridy", "Friday");
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), Some(1));
+    live.rows[1].edit_wording("by Monday".into());
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    live.rows[1].manual_edit = None;
+    live.rows[2].prior_evidence.push("Fridy Review".into());
+    let k = live.rows[2].prior_evidence.len() - 1;
+    live.rows[2].prior_groups.insert(k, vec![1, 2, 3]);
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+}
+
+#[test]
+fn timeline_citations_require_the_recorded_edit_to_explain_the_physical_change() {
+    use crate::desktop::citations::Citations;
+    let mut live = corrected_cut("Plan.", "Fridy", "Friday");
+    let original = live.rows[2].clone();
+    live.rows[2].correction.as_mut().unwrap().likely = "Monday".into();
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), None);
+    live.rows[2] = original;
+    // A previous manual reading isn't a reversible correction of raw_text.
+    live.rows[2].prior_evidence.push("Thursday".into());
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Thursday"), None);
+    assert_eq!(Citations::new(&live.rows).resolve(3, "Fridy"), Some(1));
+}
+
+fn repeated_agreement(first: &str) -> Live {
+    let mut live = aligned(&[first, "Agreed. Ship", "it. Agreed."]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(
+        &[1, 2, 3],
+        &[&format!("{first} Agreed."), "Ship it. Agreed."],
+    );
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    live
+}
+
+#[test]
+fn timeline_citations_new_quote_after_a_join_can_repeat_on_another_caption() {
+    let live = repeated_agreement("Yes.");
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    // Turn 1 only gained these words in the join. Turn 2 held a different
+    // occurrence before the join, so its citation is still ambiguous.
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+    assert_eq!(targets.resolve(1, "Agreed."), Some(0));
+}
+
+#[test]
+fn timeline_citations_new_quote_after_a_correction_can_repeat_on_another_caption() {
+    let mut live = aligned(&["Ship Fridy.", "Budget review", "Friday."]);
+    let rev = live.rev("transcript_rev");
+    let join = boundary(&[1, 2, 3], &["Ship Fridy.", "Budget review Friday."]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[join]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let rev = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":1,"heard":"Fridy","likely":"Friday",
+        "reason":"Spelling","confidence":0.99});
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(live.rows[0].visible(), "Ship Friday.");
+    assert_eq!(live.rows[1].visible(), "Budget review Friday.");
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(targets.resolve(1, "Friday."), Some(0));
+    assert_eq!(targets.resolve(2, "Friday."), Some(1));
+}
+
+#[test]
+fn timeline_citations_leave_conflicting_occurrences_unlinked() {
+    use crate::desktop::citations::Citations;
+    let live = repeated_agreement("Yes.");
+    let targets = Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+    assert_eq!(targets.resolve(2, "Ship"), Some(1));
+    assert_eq!(targets.resolve(3, "Agreed."), Some(1));
+}
+
+fn check_edited_agreement(rows: &[TranscriptTurn]) {
+    let targets = crate::desktop::citations::Citations::new(rows);
+    assert_eq!(targets.resolve(2, "Ship"), Some(1));
+    assert_eq!(targets.resolve(3, "it"), Some(1));
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+}
+
+#[test]
+fn timeline_citations_after_editing_another_caption() {
+    let mut live = repeated_agreement("Yes.");
+    live.rows[0].edit_wording("Yes, Bob. Agreed.".into());
+    check_edited_agreement(&live.rows);
+}
+
+#[test]
+fn timeline_citations_after_editing_the_cited_caption() {
+    let mut live = repeated_agreement("Yes.");
+    live.rows[1].edit_wording("Ship it now. Agreed.".into());
+    check_edited_agreement(&live.rows);
+}
+
+#[test]
+fn timeline_citations_after_astra_corrects_a_join() {
+    let mut live = repeated_agreement("Yse.");
+    let rev = live.rev("transcript_rev");
+    let fix = json!({"op":"correct","turn_id":1,"heard":"Yse","likely":"Yes",
+        "reason":"Spelling","confidence":0.99});
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[fix]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(live.rows[0].visible(), "Yes. Agreed.");
+    check_edited_agreement(&live.rows);
+}
+
+#[test]
+fn timeline_citations_after_undo_of_a_repeated_quote() {
+    let mut live = repeated_agreement("Yes.");
+    for row in &mut live.rows {
+        row.unjoin();
+    }
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "Ship"), Some(1));
+    assert_eq!(targets.resolve(2, "it."), Some(2));
+    assert_eq!(targets.resolve(2, "Agreed."), None);
+}
+
+#[test]
+fn timeline_citations_keep_unique_destinations_after_a_later_edit() {
+    let mut live = aligned(&["Due", "Friday. Budget", "ten"]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Due Friday.", "Budget ten"]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    live.rows[0].edit_wording("Due by Friday.".into());
+    let targets = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "Friday."), Some(0));
+    assert_eq!(targets.resolve(2, "Budget"), Some(1));
+    assert_eq!(targets.resolve(3, "ten"), Some(1));
+}
+
+#[test]
+fn timeline_citations_disambiguate_by_position_or_stay_unlinked() {
+    use crate::desktop::citations::Citations;
+    let mut live = aligned(&["Wait", "go", "go again", "go"]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Wait go", "", "go again"]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let targets = Citations::new(&live.rows);
+    assert_eq!(targets.resolve(2, "go"), Some(0));
+    assert_eq!(targets.resolve(3, "go"), Some(2));
+    assert_eq!(targets.resolve(7, "go"), None);
+    live.rows[0].edit_wording("Please go".into());
+    assert_eq!(Citations::new(&live.rows).resolve(2, "go"), None);
+    live.rows[0].edit_wording("Please wait".into());
+    assert_eq!(Citations::new(&live.rows).resolve(2, "go"), None);
+    live.rows[2].edit_wording("again".into());
+    assert_eq!(Citations::new(&live.rows).resolve(2, "go"), None);
+}
+
+#[test]
 fn delta_resegment_preserves_facts_questions_and_answers_after_changes() {
     use crate::{
         quality::{Action, Archive},
@@ -2461,6 +2812,46 @@ fn delta_resegment_tracks_hidden_sources_across_later_joins() {
     let op = boundary(&[1, 3], &["A B C D"]);
     let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[op]}));
     assert_eq!(statuses(&reply), ["stale"]);
+}
+
+#[test]
+fn agent_board_refs_survive_an_editor_patch_only_for_the_original_turn() {
+    for (thread, turn) in [("thread", "next"), ("other", "turn")] {
+        let mut live = Live::new(TALK);
+        let board = live.board(json!([{"op":"create_topic","title":"Rice","ref":"new-1"}]));
+        let mut call = ToolCall {
+            thread_id: "editor".into(),
+            turn_id: "audio".into(),
+            call_id: "patch".into(),
+            namespace: None,
+            tool: spec::TRANSCRIPT.into(),
+            arguments: json!({"base_rev":live.rev("transcript_rev"),"ops":[
+                {"op":"correct","turn_id":1,"heard":"40","likely":"14","reason":"clip","confidence":0.99}
+            ]}),
+            supported_result_format: None,
+        };
+        live.engine.separate_editor = true;
+        let patch = live.serve(&call);
+        assert_eq!(statuses(&patch), ["ok"], "{patch}");
+        call.call_id = "hint_ops".into();
+        call.tool = spec::HINT.into();
+        call.arguments = json!({"base_rev":live.rev("hint_rev"),"ops":[
+            {"op":"show","kind":"ask","text":"Which day suits you?","why":"No date","topic_id":"new-1","intent":"day"}
+        ]});
+        assert_eq!(live.serve(&call)["code"], "unknown_tool");
+        live.engine.separate_editor = false;
+        call.thread_id = "thread".into();
+        call.turn_id = "turn".into();
+        let hint = live.serve(&call);
+        assert_eq!(statuses(&hint), ["ok"], "{hint}");
+        assert_eq!(live.hints[0].topic, board["results"][0]["topic_id"]);
+
+        call.thread_id = thread.into();
+        call.turn_id = turn.into();
+        call.arguments["base_rev"] = json!(live.rev("hint_rev"));
+        let stale = live.serve(&call);
+        assert_eq!(stale["results"][0]["code"], "unknown_topic", "{stale}");
+    }
 }
 
 #[test]

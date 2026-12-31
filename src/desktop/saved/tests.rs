@@ -123,9 +123,9 @@ fn saved_meetings_have_two_rows_at_every_width(cx: &mut TestAppContext) {
                     w,
                     &[
                         "Sidebar",
-                        "CopyMeetingPath",
                         "EditTitle",
                         "Folder",
+                        "CopyMeetingPath",
                         "OpenThread",
                         "CopyThread",
                         "Start",
@@ -133,6 +133,9 @@ fn saved_meetings_have_two_rows_at_every_width(cx: &mut TestAppContext) {
                     ],
                     &case,
                 );
+                let last = if both == 2 { "Theme(false)" } else { theme };
+                assert!(inside(&at(w, last), &at(w, "saved-header")), "{case}");
+                assert_eq!(at(w, last).right(), at(w, "saved-header").right(), "{case}");
                 let header = at(w, "saved-header").size.width;
                 if (480. ..=560.).contains(&width) {
                     assert_eq!(header, px(width - 80.), "{case}");
@@ -145,7 +148,17 @@ fn saved_meetings_have_two_rows_at_every_width(cx: &mut TestAppContext) {
                 let title = at(w, "toolbar-title");
                 assert!(title.size.width >= px(75.), "{case} {title:?}");
                 assert_eq!(w.find("toolbar-title").label(), Some(TITLE));
-                let heights = ["Folder", "codex-thread", "Start"].map(|id| at(w, id).size.height);
+                let files = at(w, "meeting-files");
+                for (id, label) in [
+                    ("Folder", "Meeting files"),
+                    ("CopyMeetingPath", "Copy meeting path"),
+                ] {
+                    let button = w.within("meeting-files").find(id);
+                    assert!(inside(&button.bounds(), &files), "{case} {id}");
+                    assert_eq!(button.label(), Some(t(label)));
+                }
+                let heights =
+                    ["meeting-files", "codex-thread", "Start"].map(|id| at(w, id).size.height);
                 assert!(heights.iter().all(|h| *h == heights[0]), "{case}");
                 // The cost stays pinned to the right edge of the tabs.
                 let (row, pill) = (at(w, "saved-tab-row"), at(w, "Bill"));
@@ -160,6 +173,31 @@ fn saved_meetings_have_two_rows_at_every_width(cx: &mut TestAppContext) {
             crate::i18n::set_ui_language("en");
         });
     }
+}
+
+#[gpui_kit::test]
+fn compact_header_offers_only_the_other_theme(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 479., 700.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            meeting(v, w, cx);
+            v.click(A::Theme(false), w, cx);
+        });
+        w.render_frame(cx);
+        let start = at(w, "Theme(true)");
+        for (next, current) in [
+            ("Theme(true)", "Theme(false)"),
+            ("Theme(false)", "Theme(true)"),
+        ] {
+            assert!(w.find_all(current).is_empty());
+            assert_eq!(at(w, next), start);
+            assert_eq!(w.find(next).checked(), Some(false));
+            w.click(next, cx);
+            w.render_frame(cx);
+            assert_eq!(at(w, current), start);
+        }
+    });
 }
 
 #[gpui_kit::test]
@@ -210,7 +248,7 @@ fn a_title_is_renamed_inside_the_header(cx: &mut TestAppContext) {
             w.render_frame(cx);
             check_rows(
                 w,
-                &["CopyMeetingPath", "SuggestTitle", "Rename", "CancelTitle"],
+                &["SuggestTitle", "Rename", "CancelTitle", "CopyMeetingPath"],
                 &format!("{width}"),
             );
             assert_eq!(rows, [at(w, "saved-header"), at(w, "saved-tab-row")]);
@@ -397,11 +435,11 @@ fn a_docked_title_editor_stays_in_its_row(cx: &mut TestAppContext) {
                     w,
                     &[
                         "Sidebar",
-                        "CopyMeetingPath",
                         "title_edit",
                         "SuggestTitle",
                         "Rename",
                         "CancelTitle",
+                        "CopyMeetingPath",
                     ],
                     &case,
                 );

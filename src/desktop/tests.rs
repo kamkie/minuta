@@ -315,7 +315,9 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new(cx: &mut TestAppContext, open: bool) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::in_dir(cx, open, tempfile::tempdir().unwrap())
+    }
+    pub(super) fn in_dir(cx: &mut TestAppContext, open: bool, temp: tempfile::TempDir) -> Self {
         // GPUI's deterministic scheduler must also receive Tokio wakeups on this thread.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -346,7 +348,8 @@ impl Fixture {
         let handle = cx.open_window(size(px(760.), px(600.)), |w, cx| {
             let view = cx.new(|cx| Desktop::new(app.clone(), rt.handle().clone(), w, cx));
             entity = Some(view.clone());
-            Root::new(view, w, cx)
+            let shell = cx.new(|cx| super::Shell::new(view, cx));
+            Root::new(shell, w, cx)
         });
 
         let f = Self {
@@ -363,6 +366,12 @@ impl Fixture {
             f.settle(cx);
         }
         f
+    }
+    pub(super) fn entity(&self) -> &gpui_kit::Entity<Desktop> {
+        &self.entity
+    }
+    pub(super) fn window(&self) -> gpui_kit::AnyWindowHandle {
+        self.handle
     }
     pub(super) fn resize(&self, cx: &mut TestAppContext, width: f32, height: f32) {
         cx.simulate_window_resize(self.handle, size(px(width), px(height)));
@@ -387,7 +396,15 @@ impl Fixture {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     pub(super) fn until(&self, cx: &mut TestAppContext, done: impl Fn(&Desktop) -> bool) {
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        self.wait_within(cx, std::time::Duration::from_secs(20), done);
+    }
+    pub(super) fn wait_within(
+        &self,
+        cx: &mut TestAppContext,
+        limit: std::time::Duration,
+        done: impl Fn(&Desktop) -> bool,
+    ) {
+        let limit = std::time::Instant::now() + limit;
         while !cx.update(|cx| done(self.entity.read(cx))) {
             assert!(std::time::Instant::now() < limit, "desktop did not settle");
             self.poll(cx);
@@ -886,10 +903,6 @@ fn rail_never_hides_the_last_live_pane(cx: &mut TestAppContext) {
             w.render_frame(cx);
             assert_eq!(w.find(last).disabled(), Some(true));
             w.click(last, cx);
-            if pane == "live-notes" {
-                assert_eq!(w.find("Fold").disabled(), Some(true));
-                entity.update(cx, |v, cx| v.click(A::Fold, w, cx));
-            }
             w.render_frame(cx);
             assert_eq!(w.find(last).checked(), Some(true));
             assert!(w.find(pane).bounds().size.width > px(650.));
@@ -916,6 +929,46 @@ fn rail_never_hides_the_last_live_pane(cx: &mut TestAppContext) {
         w.click("rail/HideTranscript", cx);
         assert_eq!(w.find_all("live-transcript").len(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn live_notes_visibility_belongs_to_the_rail_in_each_layout(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            cost_review(v, w, cx);
+            v.prefs.metrics = false;
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.click(A::ToggleSubject(1), w, cx);
+        });
+    });
+    for width in [600., 960., 1400.] {
+        f.resize(cx, width, 1050.);
+        f.run(cx, |_, w, cx| {
+            let rail = "rail/HideNotes";
+            let title = "live-notes-title";
+            assert_eq!(w.find(title).expanded(), None);
+            assert!(w.try_find("Fold").is_none());
+            w.click(title, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(rail).checked(), Some(true));
+            assert!(w.find("notes-body").bounds().size.height > px(0.));
+            w.click("ToggleNotes(Topics)", cx);
+            w.click(rail, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(rail).checked(), Some(false));
+            assert!(w.try_find("live-notes").is_none());
+            assert!(w.try_find("notes-body").is_none());
+            w.click(rail, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(rail).checked(), Some(true));
+            assert_eq!(w.find("ToggleNotes(Topics)").expanded(), Some(false));
+            w.click("ToggleNotes(Topics)", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("ToggleSubject(0)").expanded(), Some(true));
+            assert_eq!(w.find("ToggleSubject(1)").expanded(), Some(false));
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -954,6 +1007,145 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
         assert_eq!(v.lines.len(), 1);
     });
 }
+#[gpui_kit::test]
+fn meeting_list_loads_apart_from_startup_and_ignores_late_results(cx: &mut TestAppContext) {
+    use super::Library;
+    let status = |w: &gpui_kit::Window| w.find("library-status").label().unwrap().to_string();
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        assert!(w.find_all("library-status").is_empty());
+        entity.update(cx, |v, cx| {
+            // Startup again, with a list that takes longer than everything else.
+            v.accounts = serde_json::Value::Null;
+            v.history.clear();
+            v.library = Library::Loading;
+            v.refresh(w, cx);
+            v.history_request += 1;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(status(w), "Loading meetings…");
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        // Devices and accounts arrived, so recording can start.
+        assert!(entity.read(cx).accounts.is_object());
+        assert!(entity.read(cx).idle());
+        assert_eq!(status(w), "Loading meetings…");
+        entity.update(cx, |v, cx| {
+            let request = v.history_request;
+            // A failed first read is not an empty library.
+            v.show_history(request, Err("Meeting file error.".into()));
+            assert_eq!(v.message, "Meeting file error.");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(status(w), "Could not load meetings.");
+        entity.update(cx, |v, cx| {
+            v.show_history(v.history_request, Ok(vec![]));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(status(w), "Your recordings and notes will appear here.");
+        entity.update(cx, |v, cx| v.refresh_history(w, cx));
+    });
+    f.settle(cx);
+    f.run(cx, |entity, w, cx| {
+        assert!(w.find_all("library-status").is_empty());
+        entity.update(cx, |v, _| {
+            let late = v.history_request - 1;
+            v.message.clear();
+            v.show_history(late, Ok(vec![]));
+            v.show_history(late, Err("Late".into()));
+            assert_eq!((v.history.len(), v.library), (1, Library::Ready));
+            assert!(v.message.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn start_time_includes_saving_the_settings(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.prefs.account = "personal".into();
+            v.prefs.analysis = false;
+            v.accounts = serde_json::json!({"whisper":true});
+            v.set("speech", "whisper", w, cx);
+            v.prefs.slow_disk = Duration::from_millis(80);
+            // Stops before devices are opened.
+            let clicked = Instant::now();
+            let request = v.prepare_start(clicked, w, cx).unwrap();
+            assert_eq!(request.clicked, clicked);
+            assert!(request.prepared - request.clicked >= Duration::from_millis(80));
+            assert!(request.prepared <= Instant::now());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn recording_says_that_transcription_is_starting(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        for (starting, text) in [
+            (true, "Recording. Transcription is starting…"),
+            (false, "Waiting for the first turn…"),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.recording = true;
+                v.captions(String::new(), cx);
+                v.meter = serde_json::json!({"starting":starting});
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("transcript-empty").label().unwrap(), text);
+        }
+    });
+}
+
+// Measures the real path on this PC. It opens the default output only and
+// deletes the short recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Windows output capture and the Cohere runtime in MINUTA_TEST_HOME"]
+async fn capture_starts_before_the_local_model() {
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    let app = backend(temp.path().join("Spotkania")).unwrap();
+    for _ in 0..3 {
+        let clicked = Instant::now();
+        let output = crate::audio::devices().defaults[1].clone().unwrap();
+        let settings = serde_json::from_value(serde_json::json!({
+            "account":"personal","model":crate::cohere::ID,"languages":["en"],"delay":"minimal",
+            "keywords":[],"context":"","adaptive":true
+        }))
+        .unwrap();
+        let recording = crate::Recording {
+            title: "Start".into(),
+            settings,
+            ids: [vec![], vec![output]],
+            teams: Default::default(),
+            pair: None,
+            resume: None,
+            clicked,
+            prepared: clicked,
+        };
+        let id = crate::start(&app, recording).unwrap();
+        assert_eq!(crate::meter(&app, 0, 0).unwrap().status["starting"], true);
+        while crate::meter(&app, 0, 0).unwrap().status["starting"] == true {
+            assert!(clicked.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let result = crate::stop(&app, String::new()).await.unwrap();
+        assert!(result["error"].is_null(), "{result}");
+        crate::diagnostics::flush();
+        let log = std::fs::read_to_string(app.root.join(id).join("app.log")).unwrap();
+        for line in log.lines().filter(|l| l.contains("_ms\"")) {
+            println!("{line}");
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
@@ -1229,6 +1421,52 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn theme_buttons_match_the_rail_and_switch_by_mouse_and_keyboard(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.sidebar = false;
+            crate::i18n::set_ui_language("en");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let sun = w.find("Theme(true)");
+        let moon = w.find("Theme(false)");
+        let rail = w.find("rail/Panel(Topics)").bounds();
+        assert_eq!(sun.label(), Some("Light theme"));
+        assert_eq!(moon.label(), Some("Dark theme"));
+        assert_eq!(sun.bounds().size, moon.bounds().size);
+        assert_eq!(sun.bounds().size.width, rail.size.width);
+        assert!(sun.bounds().size.height >= px(30.));
+        assert!(sun.bounds().right() < moon.bounds().left());
+        assert!(moon.bounds().right() < rail.left());
+
+        w.click("Theme(true)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("Theme(true)").checked(), Some(true));
+        assert_eq!(w.find("Theme(false)").checked(), Some(false));
+        // GPUI buttons leave keyboard focus where it was on a mouse click.
+        w.blur(cx);
+        for _ in 0..5 {
+            w.focus_next(cx);
+            w.render_frame(cx);
+            if w.find("Theme(true)").focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(w.find("Theme(true)").focused(), Some(true));
+        w.focus_next(cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("Theme(false)").focused(), Some(true));
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("Theme(true)").checked(), Some(false));
+        assert_eq!(w.find("Theme(false)").checked(), Some(true));
+        assert_eq!(entity.read(cx).prefs.light, Some(false));
+    });
+}
+
+#[gpui_kit::test]
 fn clean_live_toolbar_in_both_languages(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     for width in [600., 760., 960., 1250.] {
@@ -1255,6 +1493,12 @@ fn clean_live_toolbar_in_both_languages(cx: &mut TestAppContext) {
                 assert!(title.bounds().left() >= copy.bounds().right());
                 assert!(title.bounds().size.width >= px(150.));
                 assert!(title.bounds().right() <= w.find("Theme(true)").bounds().left());
+                assert_eq!(w.find("Theme(true)").label(), Some(super::t("Light theme")));
+                assert_eq!(w.find("Theme(false)").label(), Some(super::t("Dark theme")));
+                assert!(
+                    w.find("Theme(false)").bounds().right()
+                        <= w.find("rail/HideTranscript").bounds().left()
+                );
                 for id in [
                     "toolbar/Panel(Ask)",
                     "toolbar/Toggle(Metrics)",
@@ -1293,7 +1537,7 @@ fn copy_meeting_path_uses_the_open_recording(cx: &mut TestAppContext) {
             entity.read(cx).ui.notice,
             Some(super::t("Meeting path copied"))
         );
-        assert!(w.find("Folder").bounds().left() >= w.find("CopyMeetingPath").bounds().right());
+        assert!(w.find("Folder").bounds().right() <= w.find("CopyMeetingPath").bounds().left());
     });
 }
 
@@ -1728,6 +1972,99 @@ fn drafts_and_open_topic_titles_wrap_without_hiding_details(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn topic_disclosures_keep_wrapped_peers_separate_across_filters(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 760., 1500.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = false;
+            v.begin_session();
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.topics.topics = (0..4)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({
+                        "id":format!("plan-{i}"), "status":"open", "detail":"Review on Monday",
+                        "title":format!("Weekend opening hours at library branch {i}")
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleNotes(Personal)").expanded(), Some(false));
+        let section = w.find("ToggleNotes(Topics)");
+        assert_eq!(section.expanded(), Some(true));
+        assert_eq!(section.label(), Some("Collapse Topics section · 4"));
+        let left = section.bounds().left();
+        assert_eq!(left, w.find("ToggleNotes(Personal)").bounds().left());
+        assert!(w.find("FilterTopics(0)").bounds().left() >= left + px(18.));
+        w.click(("topic-title", 1usize), cx);
+        w.click("ToggleSubject(2)", cx);
+        w.click("FilterTopics(1)", cx);
+        w.render_frame(cx);
+        for i in 0..4usize {
+            let open = i == 0 || i == 3;
+            let toggle = w.find(format!("ToggleSubject({i})"));
+            let button = toggle.bounds();
+            let title = w.find(("topic-title", i)).bounds();
+            let card = w.find(("topic-card", i)).bounds();
+            assert!(button.left() >= left + px(18.));
+            let action = if open { "Collapse" } else { "Expand" };
+            let label = format!("{action} topic · Weekend opening hours at library branch {i}");
+            assert_eq!(toggle.label(), Some(label.as_str()));
+            assert_eq!(toggle.expanded(), Some(open));
+            assert_eq!(w.try_find(("topic-detail", i)).is_some(), open);
+            assert_eq!(w.try_find(("topic-actions", i)).is_some(), open);
+            assert!(title.size.height > px(22.) && title.bottom() <= button.bottom());
+            assert!(button.top() > card.top() && button.right() <= card.right());
+            if i > 0 {
+                assert!(w.find(("topic-card", i - 1)).bounds().bottom() < card.top());
+            }
+        }
+        w.click("ToggleNotes(Topics)", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("ToggleNotes(Topics)").label(),
+            Some("Expand Topics section · 4")
+        );
+        assert!(w.try_find("FilterTopics(0)").is_none());
+        assert!(w.try_find("ToggleSubject(0)").is_none());
+        w.click("ToggleNotes(Topics)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleSubject(2)").expanded(), Some(false));
+        w.click("ToggleSubject(2)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleSubject(2)").expanded(), Some(true));
+        assert_eq!(w.find("ToggleSubject(1)").expanded(), Some(false));
+        entity.update(cx, |v, cx| {
+            for topic in &mut v.topics.topics {
+                topic.status = crate::store::TopicStatus::Covered;
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("FilterTopics(2)", cx);
+        w.click("ToggleCovered(3)", cx);
+        w.render_frame(cx);
+        for i in 0..4usize {
+            let toggle = w.find(format!("ToggleCovered({i})"));
+            assert!(toggle.bounds().left() >= left + px(18.));
+            let title = w.find(("topic-title", i)).bounds();
+            assert_eq!(toggle.expanded(), Some(i == 3));
+            assert_eq!(w.try_find(("topic-detail", i)).is_some(), i == 3);
+            assert!(title.size.height > px(22.) && title.bottom() <= toggle.bounds().bottom());
+        }
+        w.click("ToggleCovered(1)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleCovered(1)").expanded(), Some(true));
+        assert_eq!(w.find("ToggleCovered(3)").expanded(), Some(false));
+    });
+}
+
+#[gpui_kit::test]
 fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     cx.simulate_window_resize(f.handle, size(px(1260.), px(1500.)));
@@ -1756,7 +2093,8 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
             assert_eq!(w.find_all(("topic-detail",n)).len(),1);
             assert_eq!(w.find_all(("topic-actions",n)).len(),1);
         }
-        assert!(w.find_all(("topic-card",3usize)).is_empty());
+        assert_eq!(w.find("ToggleCovered(3)").expanded(),Some(false));
+        assert!(w.find_all(("topic-detail",3usize)).is_empty());
         let bar=w.find(("topic-actions",0usize)).bounds();
         assert!(bar.top()>=w.find(("topic-detail",0usize)).bounds().bottom());
         for (id,label) in [
@@ -1776,6 +2114,7 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
             );
         }
         assert!(w.find_all("topic-0/proof-1/TurnEvidence(1)").is_empty());
+        assert!(w.find("TopicHistory(0)").bounds().left() >= w.find("ToggleSubject(0)").bounds().left() + px(20.));
         w.click("TopicHistory(0)",cx);
         w.render_frame(cx);
         let bar=w.find(("topic-actions",0usize)).bounds();
@@ -1797,6 +2136,7 @@ fn active_topics_share_one_labeled_footer_and_stay_expanded(cx: &mut TestAppCont
         assert_eq!(w.find_all("ToggleCovered(3)").len(),1);
         w.click("ToggleCovered(3)",cx);
         w.render_frame(cx);
+        assert_eq!(w.find("ToggleCovered(3)").expanded(),Some(true));
         assert_eq!(w.find_all(("topic-detail",3usize)).len(),1);
         assert!(w.find_all("Cover(3)").is_empty());
         assert_eq!(w.find_all("Reopen(3)").len(),1);
@@ -1926,7 +2266,7 @@ fn live_caption_height_and_stable_timers(cx: &mut TestAppContext) {
         assert_eq!(w.find("hints-timer").bounds(), paused_hint);
         assert_eq!(w.find(("hint-track", 1usize)).bounds(), track);
         let layout = |w: &gpui_kit::Window| {
-            ["hints-timer", "Hint", "Fold", "hint-list"].map(|id| w.find(id).bounds())
+            ["hints-timer", "Hint", "live-notes-title", "hint-list"].map(|id| w.find(id).bounds())
         };
         let idle = layout(w);
         for seconds in [1, 12, 123] {
@@ -2123,6 +2463,265 @@ fn topic_without_summary_keeps_observations_visible(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn timeline_citations_render_addressed_hint_excerpts_and_jump_to_the_source(
+    cx: &mut TestAppContext,
+) {
+    use crate::store::TranscriptTurn;
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 960.);
+    f.run(cx, |entity, w, cx| {
+        let resolution = json!({"turn_id":7,"quote":"Ship Fridy"});
+        entity.update(cx, |v, _| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            v.ui.no_transcript = true;
+            v.topics = serde_json::from_value(json!({
+                "topics":[{"title":"Release","id":"plan","status":"open"}],
+                "memory":{"history":[{"id":"plan","kind":"ask","text":"When?",
+                    "state":"addressed","resolution":resolution}]}
+            }))
+            .unwrap();
+            v.session.topic_history.insert("plan".into());
+        });
+        let original = TranscriptTurn::new(7, "Plan: Ship Fridy after lunch.");
+        let correct = |row| {
+            super::conversation::corrections(&json!({"corrections":[
+                {"turn_id":7,"heard":"Fridy","likely":"Friday","reason":"Spelling","confidence":0.99},
+                {"turn_id":7,"heard":"Jon","likely":"John","reason":"Name","confidence":0.99}
+            ]}), &[row]).pop().unwrap()
+        };
+        let corrected = correct(original.clone());
+        let before_batch = TranscriptTurn::new(7, "Ship Fridy after lunch with Jon");
+        let batch = correct(before_batch.clone());
+        assert_eq!(batch.visible(), "Ship Friday after lunch with John");
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::save_turns(dir.path(), std::slice::from_ref(&batch)).unwrap();
+        let saved = crate::store::load_turns(dir.path(), batch.visible()).unwrap().pop().unwrap();
+        assert_eq!(saved.memory_edits.len(), 2);
+        let repeated = correct(TranscriptTurn::new(7, "Ship Friday. Ship Fridy."));
+        let mut manual = batch.clone();
+        manual.edit_wording("Ship Fridy with the new plan.".into());
+        for (row, expected) in [
+            (original.clone(), "Ship Fridy"),
+            (corrected, "Ship Friday"),
+            (original, "Ship Fridy"), // Undo
+            (repeated, "Ship Fridy"),
+            (manual, "Ship Fridy"),
+            (batch, "Ship Friday"),
+            (before_batch, "Ship Fridy"), // Undo the whole batch
+            (saved, "Ship Friday"),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.update_captions(format!("[00:07] Ada · {}", row.visible()), vec![row], cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find(("resolution-quote", 0usize)).label(), Some(expected));
+            assert_eq!(
+                entity.read(cx).topics.memory["history"][0]["resolution"],
+                resolution
+            );
+        }
+        let jump = "resolution-0/TurnEvidence(7)";
+        assert_eq!(w.find(jump).label(), Some("Ada · 00:07"));
+        assert!(w.find_all(("caption-body", 0usize)).is_empty());
+        w.click(jump, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all(("caption-body", 0usize)).len(), 1);
+        // A manual replacement of the evidence reopens the hint as before.
+        entity.update(cx, |v, cx| {
+            let mut row = v.turns[0].clone();
+            row.edit_wording("Ship Monday.".into());
+            v.update_captions("[00:07] Ada · Ship Monday.".into(), vec![row], cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all(("resolution-quote", 0usize)).is_empty());
+        assert_eq!(
+            entity.read(cx).topics.memory["history"][0]["state"],
+            "unaddressed"
+        );
+    });
+}
+
+#[test]
+fn timeline_citations_project_only_complete_verified_edits_from_a_batch() {
+    use super::citations::Citations;
+    use crate::store::{Resegmentation, TranscriptTurn};
+    use serde_json::json;
+    let edit = |heard, likely| json!({"turn_id":7,"heard":heard,"likely":likely,"reason":"Spelling","confidence":0.99});
+    let mut row = super::conversation::corrections(
+        &json!({"corrections":[edit("Jon","John"),edit("Piąt","Piątek"),edit("Łuk","Łukasz")]}),
+        &[TranscriptTurn::new(7, "Łuk: Piąt with Jon")],
+    )
+    .pop()
+    .unwrap();
+    let excerpt = |row: &TranscriptTurn, quote: &str| {
+        Citations::new(std::slice::from_ref(row))
+            .resolution(&json!({"turn_id":7,"quote":quote}))
+            .unwrap()
+            .0
+    };
+    assert_eq!(excerpt(&row, "Piąt with Jon"), "Piątek with John");
+    assert_eq!(excerpt(&row, "with Jon"), "with John");
+    assert_eq!(excerpt(&row, "Piąt with Jo"), "Piąt with Jo");
+    assert_eq!(excerpt(&row, "iąt with Jon"), "iąt with Jon");
+
+    // A cut moves the corrected excerpt into the preceding caption.
+    let mut rows = [TranscriptTurn::new(6, "Plan"), row.clone()];
+    for (r, text) in rows.iter_mut().zip(["Plan Łukasz: Piątek", "with John"]) {
+        r.resegment = Some(Resegmentation {
+            group: vec![6, 7],
+            text: text.into(),
+        });
+    }
+    let evidence = json!({"turn_id":7,"quote":"Łuk: Piąt"});
+    assert_eq!(
+        Citations::new(&rows).resolution(&evidence),
+        Some(("Łukasz: Piątek".into(), Some(0)))
+    );
+
+    // A stale edit outside the excerpt invalidates the batch.
+    row.memory_edits[0].likely = "Leon".into();
+    assert_eq!(excerpt(&row, "with Jon"), "with Jon");
+    row.memory_edits.clear();
+    assert_eq!(excerpt(&row, "with Jon"), "with Jon");
+}
+
+#[gpui_kit::test]
+fn timeline_citations_split_one_source_and_combine_visible_history(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 960.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            let mut rows = vec![
+                crate::store::TranscriptTurn::new(8, "Review Friday. Ship"),
+                crate::store::TranscriptTurn::new(3, "on Monday."),
+            ];
+            let mut lines = vec![];
+            for (i, text) in ["Review Friday.", "Ship on Monday."]
+                .into_iter()
+                .enumerate()
+            {
+                rows[i].resegment = Some(crate::store::Resegmentation {
+                    group: vec![8, 3],
+                    text: text.into(),
+                });
+                lines.push(format!("[00:0{i}] Ada · {text}"));
+            }
+            for i in 10..60 {
+                rows.push(crate::store::TranscriptTurn::new(i, "Next item"));
+                lines.push(format!("[00:{i}] Ada · Next item"));
+            }
+            v.update_captions(lines.join("\n"), rows, cx);
+            v.topics = serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Release","id":"plan","status":"open",
+                "related":[{"kind":"decision","turn_id":8,"text":"Ship date","quote":"Ship"}],
+                "timeline":[{"turn_id":8,"quote":"Review Friday."},{"turn_id":8,"quote":"Ship"},
+                            {"turn_id":3,"quote":"on Monday."}]
+            }]}))
+            .unwrap();
+            v.click(A::Follow, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("TopicHistory(0)", cx);
+        w.render_frame(cx);
+        let first = "topic-0/proof-1/TurnEvidence(8)";
+        let second = "topic-0/fact-0/TurnEvidence(3)";
+        assert_eq!(w.find(first).label(), Some("Show in transcript 00:00"));
+        assert_eq!(w.find(second).label(), Some("Show in transcript 00:01"));
+        assert!(w.find(first).bounds().top() < w.find(second).bounds().top());
+        assert_eq!(w.find_all(r#"TopicQuote("plan", 3)"#).len(), 1);
+        w.click(r#"TopicQuote("plan", 3)"#, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("quote-0-3").len(), 1);
+        assert!(w.find_all(("caption-body", 1usize)).is_empty());
+        w.click(second, cx);
+        for _ in 0..3 {
+            w.render_frame(cx);
+        }
+        let panel = w.find("live-transcript").bounds();
+        let row = w.find(("caption-body", 1usize)).bounds();
+        assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+    });
+}
+
+fn citation_history_sample(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
+    use crate::store::{Resegmentation, TranscriptTurn};
+    v.recording = true;
+    v.begin_session();
+    v.sidebar = false;
+    v.prefs.analysis = true;
+    v.ui.no_hints = true;
+    let mut rows = vec![];
+    let mut lines = vec![];
+    for (id, before, after) in [
+        (1, "Ship Fridy", "Ship Fridy after lunch"),
+        (2, "after lunch", ""),
+        (3, "Yes.", "Yes. Agreed."),
+        (4, "Agreed. Ship", "Ship it. Agreed."),
+        (5, "it. Agreed.", ""),
+    ] {
+        let mut row = TranscriptTurn::new(id, before);
+        row.resegment = Some(Resegmentation {
+            group: if id <= 2 { vec![1, 2] } else { vec![3, 4, 5] },
+            text: after.into(),
+        });
+        if id == 1 {
+            row.edit_wording("Ship Friday after lunch".into());
+        }
+        lines.push(format!("[00:0{id}] Ada · {}", row.visible()));
+        rows.push(row);
+    }
+    v.update_captions(lines.join("\n"), rows, cx);
+    v.topics = serde_json::from_value(serde_json::json!({"topics":[{
+        "title":"Release plan","id":"plan","status":"open",
+        "evidence":{"turn_id":4,"quote":"Agreed."},
+        "timeline":[{"turn_id":1,"quote":"Ship Fridy"},
+            {"turn_id":4,"quote":"Agreed.","revisions":["Review pending","Review complete"]}]
+    }]}))
+    .unwrap();
+    v.session.topic_history.insert("plan".into());
+    v.session.expanded_quotes.insert(("plan".into(), 1));
+    cx.notify();
+}
+
+#[gpui_kit::test]
+fn timeline_citations_show_revisions_without_an_ambiguous_jump(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 1080.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, citation_history_sample);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("topic-0/proof-2/TurnEvidence(1)").label(),
+            Some("Show in transcript 00:01")
+        );
+        assert_eq!(w.find_all("quote-0-1").len(), 1);
+        assert_eq!(
+            w.find("topic-0/revisions-0").label(),
+            Some("Review pending · Review complete")
+        );
+        for id in [3, 4] {
+            assert!(
+                w.find_all(format!(r#"TopicQuote("plan", {id})"#))
+                    .is_empty()
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     cx.simulate_window_resize(f.handle, size(px(1400.), px(1280.)));
@@ -2165,9 +2764,23 @@ fn topic_history_discloses_one_source_and_links_a_private_draft(cx: &mut TestApp
         assert!(w.find_all("quote-0-2").is_empty());
         let target=r#"TopicQuote("train", 2)"#;
         assert_eq!(w.find_all(target).len(),1);
+        assert_eq!(w.find("TopicHistory(0)").expanded(),Some(true));
+        assert_eq!(w.find(target).expanded(),Some(false));
         w.click(target,cx);
         w.render_frame(cx);
+        assert_eq!(w.find(target).expanded(),Some(true));
         assert_eq!(w.find_all("quote-0-2").len(),1);
+        w.click("ToggleSubject(0)",cx);
+        w.click("FilterTopics(4)",cx);
+        w.render_frame(cx);
+        assert!(w.try_find("ToggleSubject(0)").is_none());
+        assert!(w.try_find("AskPrivately(0, 0)").is_some());
+        w.click("FilterTopics(0)",cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("ToggleSubject(0)").expanded(),Some(false));
+        w.click("ToggleSubject(0)",cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(target).expanded(),Some(true));
         w.click("AskPrivately(0, 0)",cx);
         let v=entity.read(cx);
         assert_eq!(v.get("question",cx),"Energy from 160 to 220?");
@@ -2421,11 +3034,11 @@ fn live_panels_and_finishing_after_failed_hints(cx: &mut TestAppContext) {
         w.click("rail/HideHints", cx);
         assert!(entity.read(cx).ui.no_hints);
         w.click("rail/HideHints", cx);
-        w.click("Fold", cx);
-        assert!(entity.read(cx).ui.folded);
+        w.click("rail/HideNotes", cx);
+        assert!(entity.read(cx).ui.no_notes);
         assert!(w.find_all("rail/Panel(Notes)").is_empty());
         assert!(w.find_all("rail/Panel(Topics)").is_empty());
-        w.click("Fold", cx);
+        w.click("rail/HideNotes", cx);
         w.render_frame(cx);
         w.within("rail").click("rail/Panel(Ask)", cx);
         assert!(entity.read(cx).ui.visible(Page::Ask));
@@ -2821,29 +3434,29 @@ async fn record_and_resume_loopback() {
         let list = crate::audio::devices();
         let output = list.defaults[1].clone().unwrap();
         let ids = [vec![], vec!["disconnected".into(), output.clone()]];
-        let id = crate::start(
-            &app,
-            "Loopback".into(),
-            cfg,
-            ids.clone(),
-            Default::default(),
-            None,
-            resume.clone(),
-        )
-        .await
-        .unwrap();
+        let recording = crate::Recording {
+            title: "Loopback".into(),
+            settings: cfg,
+            ids: ids.clone(),
+            teams: Default::default(),
+            pair: None,
+            resume: resume.clone(),
+            clicked: std::time::Instant::now(),
+            prepared: std::time::Instant::now(),
+        };
+        let id = crate::start(&app, recording).unwrap();
         tokio::time::sleep(Duration::from_millis(360)).await;
         crate::pause(&app, true);
-        let at = crate::meter(&app, 0, 0).unwrap()["ms"].as_u64().unwrap();
+        let at = crate::meter(&app, 0, 0).unwrap().status["ms"]
+            .as_u64()
+            .unwrap();
         assert!(at > previous);
         tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(crate::meter(&app, 0, 0).unwrap()["ms"], at);
+        assert_eq!(crate::meter(&app, 0, 0).unwrap().status["ms"], at);
         crate::pause(&app, false);
-        let off = crate::switch_audio(&app, id.clone(), Default::default())
-            .await
-            .unwrap();
+        let off = crate::switch_audio(&app, id.clone(), Default::default()).unwrap();
         assert_eq!(off, [None, None]);
-        let active = crate::switch_audio(&app, id.clone(), ids).await.unwrap();
+        let active = crate::switch_audio(&app, id.clone(), ids).unwrap();
         assert_eq!(active, [None, Some(output)]);
         tokio::time::sleep(Duration::from_millis(320)).await;
         let result = crate::stop(&app, "Draft".into()).await.unwrap();
@@ -2984,6 +3597,74 @@ fn live_interleaved_turns(cx: &mut TestAppContext) {
     });
 }
 
+fn start_live_note(v: &mut Desktop, w: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Desktop>) {
+    v.prefs.account = "personal".into();
+    v.prefs.analysis = true;
+    v.prefs.final_notes = true;
+    v.session.mode = Some(super::Mode::Device);
+    v.set("final_model", "gpt-6.3-astra", w, cx);
+    v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
+    v.click(A::AstraNotes("live".into()), w, cx);
+    v.recording = true;
+    v.sidebar = false;
+    v.begin_session();
+    v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+    v.captions("[00:05] Ada · I ordered the rice.".into(), cx);
+    v.session.drafts.ready = Some(crate::notes::Draft {
+        speech: String::new(),
+        text: format!(
+            "## TL;DR\n\nAda brings rice.\n\n{}\n\n### Food\n\nRice is ordered.\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
+            crate::store::NOTE_MARKER,
+            crate::store::DETAIL_MARKER
+        ),
+    });
+    cx.notify();
+}
+
+#[gpui_kit::test]
+fn live_note_scrollbar_can_be_dragged_from_midway_to_the_end(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 900.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            start_live_note(v, w, cx);
+            v.session.drafts.ready.as_mut().unwrap().text = format!(
+                "## TL;DR\n\nLibrary plans.\n\n{}",
+                "### Workshop\n\nBring paper and thread for the bookbinding class.\n\n".repeat(40)
+            );
+            v.click(A::ToggleNotes(super::NotesSection::Working), w, cx);
+        });
+        w.render_frame(cx);
+    });
+    cx.run_until_parked();
+    f.run(cx, |_, w, cx| {
+        let body = w.find("notes-body").bounds();
+        let note = w.find("working-note").bounds();
+        let overflow = note.bottom() - body.bottom();
+        assert!(overflow > body.size.height, "{note:?} in {body:?}");
+        w.scroll(
+            "notes-body",
+            ScrollDelta::Pixels(point(px(0.), -overflow / 2.)),
+            cx,
+        );
+        let middle = w.find("working-note").bounds();
+        assert!(
+            (middle.bottom() - body.bottom() - overflow / 2.).abs() <= px(1.),
+            "{middle:?}"
+        );
+        let x = body.right() - px(6.);
+        w.drag(point(x, body.center().y), point(x, body.bottom()), cx);
+        w.render_frame(cx);
+        let end = w.find("working-note").bounds();
+        assert!(
+            (end.bottom() - body.bottom()).abs() <= px(1.),
+            "{end:?} in {body:?}"
+        );
+        assert!(end.right() <= body.right() - gpui_kit::component::scroll::Scrollbar::width());
+    });
+}
+
 #[gpui_kit::test]
 fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
@@ -2991,28 +3672,9 @@ fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext)
     let (note, details) = ("ToggleNotes(Working)", "ToggleNotes(Details)");
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
-            v.prefs.account = "personal".into();
-            v.prefs.analysis = true;
-            v.prefs.final_notes = true;
-            v.session.mode = Some(super::Mode::Device);
-            v.set("final_model", "gpt-6.3-astra", w, cx);
-            v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
-            v.click(A::AstraNotes("live".into()), w, cx);
-            v.recording = true;
-            v.sidebar = false;
-            v.begin_session();
+            start_live_note(v, w, cx);
             // Leave room for both layers in the panel.
-            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
             v.click(A::ToggleNotes(super::NotesSection::Topics), w, cx);
-            v.session.drafts.ready = Some(crate::notes::Draft {
-                speech: String::new(),
-                text: format!(
-                    "## TL;DR\n\nAda brings rice.\n\n{}\n\n### Food\n\nRice is ordered.\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
-                    crate::store::NOTE_MARKER,
-                    crate::store::DETAIL_MARKER
-                ),
-            });
-            cx.notify();
         });
         let shown = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
             w.render_frame(cx);
@@ -3068,6 +3730,99 @@ fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn live_note_uses_discussion_history_as_evidence_arrives(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 1080.);
+    let (note, details) = ("ToggleNotes(Working)", "ToggleNotes(Details)");
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            start_live_note(v, w, cx);
+            v.ui.no_hints = true;
+            v.topics = serde_json::from_value(json!({
+                "goal":"Plan lunch",
+                "topics":[{"title":"Food","id":"food","status":"open","manual":true}],
+                "memory":{"history":[{"id":"food","state":"dismissed","kind":"revisit",
+                    "text":"Who is ordering lunch?"}]}
+            }))
+            .unwrap();
+        });
+        w.render_frame(cx);
+        // A dismissed hint can create a history button without any speech.
+        assert_eq!(w.find_all("TopicHistory(0)").len(), 1);
+        w.click(details, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
+        entity.update(cx, |v, cx| {
+            v.session.drafts.writing = true;
+            v.topics.topics[0].related.push(serde_json::from_value(json!({
+                "kind":"decision","text":"Rice is ordered.","turn_id":1,"quote":"ordered the rice"
+            })).unwrap());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        for action in [
+            note,
+            "TopicHistory(0)",
+            "ToggleSubject(0)",
+            "ToggleNotes(Topics)",
+        ] {
+            assert_eq!(w.find_all(note).len(), 1);
+            assert!(w.find_all(details).is_empty());
+            assert!(w.find_all("working-details").is_empty());
+            w.click(action, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find_all("working-note").len(), 1);
+            if action == "TopicHistory(0)" {
+                assert_eq!(
+                    w.find("topic-0/fact-0/TurnEvidence(1)").label(),
+                    Some("Show in transcript 00:05")
+                );
+            }
+        }
+        assert!(w.find_all(details).is_empty());
+        // Keep the user's open state when the only evidence disappears.
+        entity.update(cx, |v, cx| {
+            v.session.drafts.writing = false;
+            v.topics.topics[0].related.clear();
+            v.topics.topics[0].fields.insert(
+                "timeline".into(),
+                json!([{"turn_id":1}, {"turn_id":999,"quote":" "}]),
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
+        // A linked source can show the original turn. An unlinked legacy
+        // source needs its own text.
+        for source in [
+            json!({"turn_id":1,"quote":""}),
+            json!({"text":"Rice ordered."}),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.topics.topics[0]
+                    .fields
+                    .insert("timeline".into(), json!([source]));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all(details).is_empty());
+        }
+        entity.update(cx, |v, cx| {
+            v.session.drafts.ready.as_mut().unwrap().text = format!(
+                "### Food\n\n{}\n\n- [00:05] Ada orders rice.",
+                crate::store::DETAIL_MARKER
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all(note).is_empty());
+        assert_eq!(w.find_all(details).len(), 1);
+        assert_eq!(w.find_all("working-details").len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn split_turn_menu_sits_below_the_dialogue(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -3095,8 +3850,20 @@ fn split_turn_menu_sits_below_the_dialogue(cx: &mut TestAppContext) {
         assert_eq!(split.label(), Some("Edit whole turn"));
         let (menu, plain) = (split.bounds(), w.find(("speaker", 1usize)).bounds());
         let row = entity.read(cx).list.bounds_for_item(0).unwrap();
-        // Two lines of dialogue come first, and the menu leaves no gap
-        // in the speaker column.
+        assert!(w.find_all(("original", 1usize)).is_empty());
+        let first = w.find(("part-body", 0usize)).bounds();
+        let last = w.find(("caption-body", 1usize)).bounds();
+        assert_eq!(first.left(), last.left());
+        assert_eq!(menu.left(), last.left());
+        w.drag(
+            gpui_kit::point(first.left() + px(1.), first.center().y),
+            gpui_kit::point(last.right() - px(2.), last.center().y),
+            cx,
+        );
+        assert_eq!(
+            gpui_kit::base::TextSelection::selected_text(w, cx),
+            "Who pays?\nWe do.\nAgreed"
+        );
         assert!(menu.top() >= row.top() + px(44.), "{menu:?} in {row:?}");
         assert!(menu.bottom() <= row.bottom() && plain.top() >= row.bottom());
         w.click(("speaker", 0usize), cx);
@@ -3159,12 +3926,25 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                     "[00:01] Ja · One\n",
                     "[00:02] Ada · Two\n",
                     "[00:03] Speaker 2 (?) · Three\n",
-                    "[00:04] A very long speaker name for truncation · Four"
+                    "[00:04] A very long speaker name for truncation · Four\n",
+                    "[00:05] Rozmówcy · Five Two Seven"
                 );
                 entity.update(cx, |v, cx| {
                     v.sidebar = false;
                     v.recording = live;
-                    v.captions(text.into(), cx);
+                    let mut turns = crate::store::TranscriptTurn::legacy(text);
+                    turns[4].dialogue = [
+                        (5000, "Ada", "Five "),
+                        (6000, "Bo", "Two "),
+                        (7000, "Ada", "Seven"),
+                    ]
+                    .map(|(start, speaker, text)| crate::store::SpeakerPart {
+                        start,
+                        speaker: speaker.into(),
+                        text: text.into(),
+                    })
+                    .into();
+                    v.update_captions(text.into(), turns, cx);
                     if live {
                         v.meter["preview"] = serde_json::json!("Ja · Draft");
                         v.click(A::Follow, w, cx);
@@ -3176,6 +3956,8 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                 w.render_frame(cx);
                 let name = w.find(("speaker-label", 0usize)).bounds().left();
                 let words = w.find(("caption-body", 0usize)).bounds().left();
+                assert!(w.find_all(("original", 5usize)).is_empty());
+                assert_eq!(w.find(("part-body", 0usize)).bounds().left(), words);
                 entity.update(cx, |v, cx| {
                     let mut turns = (*v.turns).clone();
                     turns[1].correction = Some(crate::store::Correction {
@@ -3186,6 +3968,7 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                         confidence: 0.99,
                         source: "memory".into(),
                     });
+                    turns[4].correction = turns[1].correction.clone();
                     v.update_captions(text.into(), turns, cx);
                     cx.notify();
                 });
@@ -3197,6 +3980,26 @@ fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppC
                 let badge = w.find(("original", 2usize)).bounds();
                 assert!(badge.left() >= w.find(("speaker", 1usize)).bounds().right());
                 assert!(badge.right() <= words);
+                let time = w.find(("caption-time", 0usize)).bounds().left();
+                assert!(w.find_all(("caption-time", 4usize)).is_empty());
+                for (j, (stamp, label)) in [("00:05", "Ada"), ("00:06", "Bo"), ("00:07", "Ada")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let part_time = w.find(("part-time", j));
+                    assert_eq!(part_time.label(), Some(stamp));
+                    assert_eq!(part_time.bounds().left(), time);
+                    let speaker = w.find(("part-speaker", j));
+                    assert_eq!(speaker.label(), Some(label));
+                    assert_eq!(speaker.bounds().left(), name);
+                    assert_eq!(w.find(("part-body", j)).bounds().left(), words);
+                }
+                assert_eq!(w.find_all(("original", 5usize)).len(), 1);
+                let mixed = w.find(("original", 5usize)).bounds();
+                let edit = w.find(("speaker", 4usize)).bounds();
+                assert_eq!(mixed.left(), badge.left());
+                assert_eq!(mixed.top(), edit.top());
+                assert_eq!(edit.left(), words);
                 if live {
                     assert_eq!(w.find(("draft-text", 0usize)).bounds().left(), words);
                 }
@@ -3784,14 +4587,14 @@ fn polish_hint_replay(cx: &mut TestAppContext) {
             })
         });
         let settings:live::Settings=serde_json::from_value(json!({"account":"personal","model":"gpt-live-transcribe","languages":["pl","en"],"delay":"minimal","keywords":[],"context":"","adaptive":true})).unwrap();
-        let lanes = f.rt.block_on(live::open(&settings, true, true)).unwrap();
+        let lanes = live::open(&settings, true, true, Instant::now()).unwrap();
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
         additions.send(lanes).unwrap();
         let (_settings, updates) = tokio::sync::watch::channel(settings);
         let (tx, rx) = std::sync::mpsc::sync_channel(100);
         let worker = f.rt.spawn(live::run(
             receiver,
-            rx,
+            rx.into(),
             feed.clone(),
             dir,
             updates,
@@ -4482,7 +5285,8 @@ fn conversation_content_is_model_classified() {
         "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","goal_suggestion","context","pair","manual",
         "topic","speaker","edit","hint_filter","turn_id","text","correct","resegment","attribute","note","suggested_goal",
         "requested","priority","voice_request","interim","direct","commentary","while_listening","local_speaking",
-        "reword","dismissed","corrected_turn","corrected_text","original_asr","repairs","affected_entries"];
+        "reword","dismissed","corrected_turn","corrected_text","original_asr","repairs","affected_entries",
+        "board_ops","hint_ops"];
     #[rustfmt::skip]
     const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",
         "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred","tentative","unknown",

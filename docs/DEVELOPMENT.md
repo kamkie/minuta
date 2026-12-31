@@ -22,19 +22,26 @@ To build the portable release EXE, run `./prepare.ps1`. The output is `dist/Minu
 ### Identify a build
 
 Read the title bar or open Updates. The same version appears in Windows file properties,
-the diagnostic log and the portable filename. For example, `0.9.1+3.g12ab34cd56.dirty`
-means package 0.9.1, three commits since the nearest release tag, commit `12ab34cd56`,
-with local changes to tracked files (staged or unstaged). Run `git show 12ab34cd56`
-to inspect the commit. The ID identifies the base commit of a dirty build.
+the diagnostic log and the portable filename.
 
-- A clean checkout of the matching `v0.9.1` tag produces `Minuta-0.9.1.exe`.
-- A PR or RC package keeps its own prefix, for example `0.9.2-pr54+3.g12ab34cd56`.
-  Use `git archive` with a commit to carry its identity into an exported build.
-- Without a reachable release tag the version includes just the commit after `+`.
-  Without Git or exported metadata it ends in `+unknown`.
+A clean checkout of `v0.13.0` with Cargo version `0.13.0` produces `Minuta-0.13.0.exe`.
+After that tag, builds automatically target the next patch. For example,
+`0.13.1-dev+86.gd2d3c1c9ea` identifies commit `d2d3c1c9ea`, 86 commits past the
+nearest stable tag. Staged or unstaged edits to tracked files append `.dirty`.
+An edited release checkout starts at distance zero.
 
-The updater compares Cargo package versions. CI builds the PR test merge, so its
-commit ID can differ from a portable build made directly from the PR branch.
+To target a minor release, set its version in [Cargo.toml](../Cargo.toml)
+and refresh [Cargo.lock](../Cargo.lock) with `cargo check`. For example, with
+Cargo version `0.14.0` and `v0.13.0` as the nearest stable tag, builds use
+`0.14.0-dev` plus commit metadata. A clean checkout of `v0.14.0` produces
+`Minuta-0.14.0.exe`. The updater offers the stable release
+to development, PR and RC builds of that version.
+
+- PR and RC packages keep their own prefixes, such as `0.13.1-pr54` or `0.13.1-rc.2`.
+- Use `git archive` with a commit to preserve its identity in an export. CI builds
+  the PR test merge, so its commit ID can differ from the PR branch tip.
+- Without a reachable stable tag, builds keep the Cargo version and append
+  `+g<commit>`. Without Git or exported metadata they append `+unknown`.
 
 ## Find the relevant code
 
@@ -74,11 +81,11 @@ The [replay guide](REPLAYS.md) covers optional device checks, recorded meetings 
 
 ## Diagnostics
 
-Start with the exact [build identity](#identify-a-build) and the affected meeting. Use **Copy meeting path**, the icon before its title, to locate its files. The [data guide](DATA_AND_COSTS.md) describes the contents of the archive.
+Start with the exact [build identity](#identify-a-build) and the affected meeting. Use **Copy meeting path** to locate its files. The button is before the title during recording and beside **Meeting files** after Stop. The [data guide](DATA_AND_COSTS.md) describes the contents of the archive.
 
-For slow launches, check `%LOCALAPPDATA%\io.github.kamkie.minuta\app.log`. The `startup_setup` and `startup_ready` times both start when Minuta enters its main function. They mark native setup and the point when the interface unlocks. Account checks and audio device detection run in parallel. The meeting list loads in the background. The `accounts`, `devices` and `history` times measure each operation separately. Opening a meeting loads its transcript and notes.
+For slow launches, check `%LOCALAPPDATA%\io.github.kamkie.minuta\app.log`. The `startup_` times all count from launch. `startup_setup` and `startup_runtime` mark native setup, `startup_window` the created window, `startup_first_frame` its first drawn frame and `startup_ready` the point when devices and accounts are known. Account checks and audio device detection run in parallel. The meeting list loads in the background and does not delay `startup_ready`. The `accounts`, `devices` and `history` times measure each operation separately. Opening a meeting loads its transcript and notes.
 
-For recording issues, open **Meeting files** and read `app.log`. Each line is a timestamped JSON event. Look for `speech_pause` and `speech_limit` when checking Gemini turn boundaries, and `speech_final` for the provider response. Use `mode` and `request_id` to pair the start and end of concurrent requests. For live analysis, the board and any hint lifecycle events share the same request ID. The event `analysis_finished` gives the phase and saved topic count. For hints, `hint_requested` marks a click, `hint_deferred` and `hint_skipped` give the reason for a delay or skip, and `hint_lifecycle` records the first and latest changes, request start, first visible hint and completion in milliseconds. The `manual` flag identifies requested hints. Compare `proposed` with `shown` to check filtering. The `held` flag records hover delays. `outcome` distinguishes displayed hints, silent responses, filtered suggestions and checks without suggestions. A silent or filtered result has no visible time. Hover can delay publication until after completion.
+For recording issues, open **Meeting files** and read `app.log`. Each line is a timestamped JSON event. `recording_start` splits the time from the click on **Start recording** until capture runs (`start_capture_ms`) into preparing and saving the settings, the device scan, configuration checks and opening the recorder. `recognizer_ready` gives the time until the model has loaded or the provider has accepted the session, for each `source` or once for the shared Cohere worker. With `ok` set to false, the recording went on without it. `reused` marks a Cohere worker kept from the previous recording. Look for `speech_pause` and `speech_limit` when checking Gemini turn boundaries, and `speech_final` for the provider response. Use `mode` and `request_id` to pair the start and end of concurrent requests. For live analysis, the board and any hint lifecycle events share the same request ID. The event `analysis_finished` gives the phase and saved topic count. For hints, `hint_requested` marks a click, `hint_deferred` and `hint_skipped` give the reason for a delay or skip, and `hint_lifecycle` records the first and latest changes, request start, first visible hint and completion in milliseconds. The `manual` flag identifies requested hints. Compare `proposed` with `shown` to check filtering. The `held` flag records hover delays. `outcome` distinguishes displayed hints, silent responses, filtered suggestions and checks without suggestions. A silent or filtered result has no visible time. Hover can delay publication until after completion.
 
 Each `hint_lifecycle` event in the meeting’s `app.log` includes the candidate index and first decisive rule. `echo` marks a match with speech or a question. `reply_suppressed` means the current conversation state blocked a reply. `batch_duplicate` points to another candidate via `related_candidate`. `new`, `update` and `unchanged` distinguish a new card, an edit and a retained card. A `history` index links to the zero-based hint history row in `topics.json`.
 
@@ -93,7 +100,7 @@ At the end of each recording segment, `capture_timing` in the meeting log report
 
 ## Local speech processing
 
-Minuta warms up one recognizer per recording, using Vulkan where available or CPU otherwise. It shares the recognizer between both channels. Drafts refresh roughly every second when the computer keeps up. Words that match across two passes appear at normal contrast. The dim tail can still change. Only completed phrases enter the transcript and feed analysis. A pause or eight seconds of continuous speech triggers a phrase check. For continuous computer or microphone speech, Cohere can move an unfinished sentence back into the preview at a timed sentence boundary or a clear pause. Muted commands and dictation keep their existing timing. It listens to that audio again with the following words. The previous row can shorten as the next one takes shape. When Smart Turn hears an unfinished thought at a pause, automatic hints wait another half second. Cohere detects language automatically. Vocabulary is available to Astra review.
+Recording starts before the recognizer is ready. Up to 90 seconds of audio per source wait in order while a local model loads or a provider connects. If that fails, the recording continues and a notice says why. Minuta uses one recognizer per recording, with Vulkan where available or CPU otherwise. It shares the recognizer between both channels. After a recording the loaded Cohere models stay in memory for up to 10 minutes, so the next recording can start captions sooner. They are released earlier when a recording uses another recognizer or Minuta closes. Language settings, waiting audio and captions belong to each recording and are never carried over. Drafts refresh roughly every second when the computer keeps up. Words that match across two passes appear at normal contrast. The dim tail can still change. Only completed phrases enter the transcript and feed analysis. A pause or eight seconds of continuous speech triggers a phrase check. For continuous computer or microphone speech, Cohere can move an unfinished sentence back into the preview at a timed sentence boundary or a clear pause. Muted commands and dictation keep their existing timing. It listens to that audio again with the following words. The previous row can shorten as the next one takes shape. When Smart Turn hears an unfinished thought at a pause, automatic hints wait another half second. Cohere detects language automatically. Vocabulary is available to Astra review.
 
 With computer audio and speaker detection enabled, Minuta starts loading the first supported alignment model in the background a second after startup. This only loads local model files. It does not record audio. The model stays available for the first recording for up to ten idle minutes. Starting sooner reuses the load in progress. Later recordings load the model on demand.
 

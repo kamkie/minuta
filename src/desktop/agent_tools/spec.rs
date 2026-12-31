@@ -251,16 +251,6 @@ pub(in crate::desktop) fn update() -> Value {
         json!({"type":"array","maxItems":super::MAX_OPS,"items":{"anyOf":build(properties)}})
     };
     let mut fields = json!({
-        "answer":{"anyOf":[text("Markdown reply to the private user, if any."),{"type":"null"}]},
-        "answer_topic_id":{"anyOf":[text("Existing topic ID for the private answer, if relevant."),{"type":"null"}]},
-        "summary_line":text("One plain sentence for the reader of this thread."),
-        "command_ops":{"type":"array","maxItems":super::MAX_OPS,"description":"Explicit private commands only. Otherwise empty.",
-            "items":{"anyOf":[
-                operation(&Value::Null,"dismiss_hints",&[],&[]),
-                operation(&Value::Null,"undo_merge",&[],&[]),
-                operation(&json!({"text":text("Personal task requested by the user.")}),"add_task",&["text"],&[]),
-                operation(&json!({"text":text("Text to append to My notes.")}),"add_personal_note",&["text"],&[])
-            ]}},
         "board_ops":list(&board(), &|p| vec![
             operation(p, "create_topic", &["title"], &["summary","ref"]),
             operation(p, "update_topic", &["topic_id"], &["title","status","summary"]),
@@ -271,16 +261,27 @@ pub(in crate::desktop) fn update() -> Value {
             operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent"]),
             operation(p, "revise_source", &["topic_id","turn_id","quote"], &["question_id","entry_id","text","reanchor","retract"]),
         ]),
+        "hint_ops":list(&hint(), &|p| vec![
+            operation(p, "show", &["kind","text","why","intent"], &["topic_id","subject","requested","request_turn_id","qa","importance","merge_targets"]),
+            operation(p, "resolve", &["hint_id","turn_id","quote","resolution"], &[]),
+        ]),
         "note_ops":list(&note(), &|p| vec![
             operation(p, "set_title", &["title"], &[]),
             operation(p, "set_tldr", &["markdown"], &[]),
             operation(p, "upsert_section", &["layer","section_id","heading","markdown"], &["after_section_id"]),
             operation(p, "remove_section", &["layer","section_id"], &[]),
         ]),
-        "hint_ops":list(&hint(), &|p| vec![
-            operation(p, "show", &["kind","text","why","intent"], &["topic_id","subject","requested","request_turn_id","qa","importance","merge_targets"]),
-            operation(p, "resolve", &["hint_id","turn_id","quote","resolution"], &[]),
-        ])
+        "answer":{"anyOf":[text("Markdown reply to the private user, if any."),{"type":"null"}]},
+        "command_text":{"anyOf":[text("For a Private command with attached audio, the words you hear, verbatim in the language spoken."),{"type":"null"}]},
+        "answer_topic_id":{"anyOf":[text("Existing topic ID for the private answer, if relevant."),{"type":"null"}]},
+        "summary_line":text("One plain sentence for the reader of this thread."),
+        "command_ops":{"type":"array","maxItems":super::MAX_OPS,"description":"Explicit private commands only. Otherwise empty.",
+            "items":{"anyOf":[
+                operation(&Value::Null,"dismiss_hints",&[],&[]),
+                operation(&Value::Null,"undo_merge",&[],&[]),
+                operation(&json!({"text":text("Personal task requested by the user.")}),"add_task",&["text"],&[]),
+                operation(&json!({"text":text("Text to append to My notes.")}),"add_personal_note",&["text"],&[])
+            ]}}
     });
     fields["transcript_ops"] = list(&transcript(), &|p| {
         vec![

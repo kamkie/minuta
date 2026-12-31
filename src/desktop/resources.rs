@@ -19,7 +19,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 }
 
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
-    GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
+    GripVertical, ChevronUp, ChevronDown, ChevronRight, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic, MicOff, VolumeX,
     FileText, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
@@ -297,8 +297,6 @@ pub(super) fn t(key: &str) -> &str {
         "Search hints" => "Szukaj w podpowiedziach",
         "New wording" => "Inaczej",
         "Undo dismiss" => "Przywróć",
-        "Collapse" => "Zwiń",
-        "Expand" => "Rozwiń",
         "Reply" => "Odpowiedz",
         "Clarify" => "Doprecyzuj",
         "Revisit" => "Wróć",
@@ -560,8 +558,11 @@ pub(super) fn t(key: &str) -> &str {
         "Temporary session. Nothing saved in Codex Desktop." => {
             "Sesja tymczasowa bez zapisu w Codex Desktop."
         }
-        "Saved as text. Audio is checked separately, one session at a time." => {
-            "Zapis tekstowy. Audio jest sprawdzane osobno, po jednej sesji naraz."
+        "One session hears speech and voice commands and updates everything. Codex Desktop keeps the clips." => {
+            "Jedna sesja słucha rozmowy i poleceń głosowych oraz aktualizuje wszystko. Codex Desktop zachowuje te nagrania."
+        }
+        "One session hears speech and voice commands and updates everything. Nothing saved in Codex Desktop." => {
+            "Jedna sesja słucha rozmowy i poleceń głosowych oraz aktualizuje wszystko. Bez zapisu w Codex Desktop."
         }
         "Saved in Codex Desktop (~/.codex)." => "Zapis w Codex Desktop (~/.codex).",
         "Codex thread" => "Wątek Codex",
@@ -626,6 +627,9 @@ pub(super) fn t(key: &str) -> &str {
         "No microphone signal yet. Check that your microphone is on." => {
             "Brak sygnału z mikrofonu. Sprawdź, czy mikrofon jest włączony."
         }
+        "Loading meetings…" => "Ładowanie spotkań…",
+        "Could not load meetings." => "Nie udało się wczytać spotkań.",
+        "Recording. Transcription is starting…" => "Nagrywam. Uruchamiam transkrypcję…",
         "Your recordings and notes will appear here." => {
             "Tutaj znajdziesz swoje nagrania i notatki."
         }
@@ -678,28 +682,36 @@ pub(super) fn t(key: &str) -> &str {
         "First text" => "Pierwszy tekst",
         "Total" => "Całość",
         "Last" => "Ostatnia",
-        "Average time" => "Średnia",
+        "Average" => "Średnia",
         "Samples: " => "Pomiary: ",
-        " · Longest time to first text: " => " · Najdłużej do pierwszego tekstu: ",
+        "Longest time to first text" => "Najdłużej do pierwszego tekstu",
         "This meeting · " => "To spotkanie · ",
         " excluding pauses" => " bez pauz",
         "No model responses." => "Brak odpowiedzi modelu.",
         "Live questions" => "Pytania na żywo",
         "Post-meeting questions" => "Pytania po spotkaniu",
-        "Input tokens " => "Tokeny wejścia ",
+        "Token usage by task" => "Zużycie tokenów według zadań",
+        "Input" => "Wejście",
+        "Output" => "Wyjście",
+        "Including cached" => "W tym z pamięci",
+        "Including reasoning" => "W tym rozumowanie",
         "Hint cache" => "Cache podpowiedzi",
         "Topic cache" => "Cache tematów",
         "cached" => "z pamięci",
-        " (including cached " => " (w tym z pamięci ",
-        ") · output " => ") · wyjścia ",
-        " (including reasoning " => " (w tym rozumowanie ",
+        "How costs are calculated" => "Jak obliczamy koszty",
+        "API and ChatGPT plan" => "API i plan ChatGPT",
+        "ChatGPT plan estimates use API rates. No extra charge." => {
+            "Plan ChatGPT wyceniamy według stawek API, bez dodatkowych opłat."
+        }
+        "Astra after Stop" => "Astra po zatrzymaniu",
+        "Includes Astra" => "W tym Astra",
+        "Includes Astra after Stop" => "W tym Astra po zatrzymaniu",
         "Audio re-transcribed" => "Ponownie rozpoznane audio",
         " · phrases sent " => " · wysłane frazy ",
         " · empty results " => " · puste wyniki ",
         " · recovered from preview " => " · zachowane z podglądu ",
         "Segment " => "Część ",
-        "No usage or rate data for " => "Brak danych o zużyciu lub stawki dla ",
-        " requests. They are excluded from the total." => " wywołań. Suma ich nie obejmuje.",
+        "Items without a price" => "Pozycje bez wyceny",
         "Priced meetings: " => "Spotkania z wyceną: ",
         " of " => " z ",
         ". Older meetings without data are excluded." => ". Starsze spotkania bez danych pomijam.",

@@ -407,6 +407,7 @@ pub(super) fn apply(
     ledger: &Ledger,
     base: u64,
     op: BoardOp,
+    undo: &mut Option<Topic>,
 ) -> Op {
     match op {
         BoardOp::CreateTopic { title, summary } => {
@@ -449,10 +450,20 @@ pub(super) fn apply(
                     board.topics[at].title = title;
                 }
             }
-            let item = &mut board.topics[at];
-            if let Some(status) = status
-                && json!(status) != json!(item.status)
+            if m.private_command
+                && let Some(status) = status
             {
+                use crate::desktop::A;
+                let action = match status {
+                    TopicStatus::Open => A::Reopen(at),
+                    TopicStatus::Covered => A::Cover(at),
+                    TopicStatus::Deferred => A::Later(at),
+                };
+                *undo = action.set_topic_status(board);
+            } else if let Some(status) = status
+                && json!(status) != json!(board.topics[at].status)
+            {
+                let item = &mut board.topics[at];
                 if item.fields.get("manual") == Some(&json!(true)) {
                     return Err(Reject::locked("user_status", "The user set this status."));
                 }
@@ -474,7 +485,7 @@ pub(super) fn apply(
                 item.status = status;
             }
             if let Some(text) = summary {
-                set_summary(item, &text)?;
+                set_summary(&mut board.topics[at], &text)?;
             }
             Ok(json!({"topic_id":id}))
         }

@@ -32,7 +32,7 @@ pub(super) use board::ensure_ids;
 pub(super) use note::Note;
 use spec::NAMESPACE;
 pub(super) use spec::{editor, functions, update};
-pub(super) use transcript::revisable;
+pub(super) use transcript::{moved_quote, revisable};
 
 const MAX_OPS: usize = 40;
 // A retry repeats a call of the same turn. This covers dozens of the largest
@@ -192,6 +192,7 @@ pub(super) struct Meeting<'a> {
     pub writable: bool,
     /// New cards help only while the meeting is being recorded.
     pub recording: bool,
+    pub private_command: bool,
     pub ms: u64,
 }
 
@@ -201,6 +202,7 @@ pub(super) struct Outcome {
     pub reply: Value,
     /// Topics or hints changed and need saving.
     pub board: bool,
+    pub undo_status: Vec<crate::store::Topic>,
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
     pub transcript_changes: Vec<TranscriptTurn>,
@@ -240,8 +242,8 @@ pub(super) struct Engine {
     refs_turn: (String, String),
     // Caption versions the agent has already received.
     delivered: BTreeMap<u64, u64>,
-    /// Another agent corrects the captions, so the board agent has to hear
-    /// about its changes.
+    /// This call comes from the separate audio lane, so the board agent has to
+    /// hear about its changes.
     pub separate_editor: bool,
     pub note: Note,
     /// Accepted calls and rejected operations, for logs and replays.
@@ -437,13 +439,16 @@ impl Engine {
         ensure_ids(m.topics);
         self.observe(m);
         let mut out = Outcome::default();
+        // The separate audio lane can patch captions between board_ops and
+        // hint_ops. Its turn belongs to the editor, not the board agent.
         let turn = (call.thread_id.clone(), call.turn_id.clone());
-        if self.refs_turn != turn {
+        if !self.separate_editor && self.refs_turn != turn {
             self.refs = Default::default();
             self.refs_turn = turn;
         }
         // An isolated thread calls the same tools without a namespace.
         let known = match call.namespace.as_deref() {
+            _ if self.separate_editor && call.tool != spec::TRANSCRIPT => None,
             None | Some(NAMESPACE) => spec::name(&call.tool),
             Some(_) => None,
         };
@@ -544,7 +549,9 @@ impl Engine {
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
-            let mut result = board::apply(m, &mut next, &turns, &engine.board, base, op)?;
+            let mut undo = None;
+            let mut result =
+                board::apply(m, &mut next, &turns, &engine.board, base, op, &mut undo)?;
             // Equal wording or a shared intent can change or displace an
             // existing item that the operation did not name.
             let before = board::items(&current).collect::<BTreeMap<_, _>>();
@@ -561,6 +568,7 @@ impl Engine {
                     engine.board.fresh(key, base)?;
                 }
             }
+            out.undo_status.extend(undo);
             current = next;
             if let Some(name) = name {
                 let id = result["question_id"]
@@ -699,18 +707,47 @@ impl Engine {
         Self::receipt(results, self.transcript.rev)
     }
 
+    /// Dry-run the board on a copy so refs, locks and evidence checks agree
+    /// with final application. Only new preview cards leave this copy.
+    pub fn preview(&mut self, m: &mut Meeting, prefix: &Value) {
+        self.observe(m);
+        self.refs = Default::default();
+        let base = &prefix["base"];
+        if base["board_rev"] != self.board.rev || base["hint_rev"] != self.hints.rev {
+            return;
+        }
+        if prefix["board_ops"]
+            .as_array()
+            .is_some_and(|ops| !ops.is_empty())
+        {
+            let args = json!({"base_rev":self.board.rev,"ops":prefix["board_ops"]});
+            self.board_apply(m, &args, &mut Outcome::default());
+        }
+        for mut op in prefix["hint_ops"].as_array().into_iter().flatten().cloned() {
+            if op["op"] == "show"
+                && self.refs.resolve(&mut op).is_ok()
+                && let Ok(op) = cues::HintOp::deserialize(op)
+            {
+                let _ = cues::apply(m, &self.hints, self.hints.rev, op, true);
+            }
+        }
+    }
+
     fn hint(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
         let results = self.batch(args, self.hints.rev, |engine, base, mut op: Value| {
             engine.refs.resolve(&mut op)?;
             let op = cues::HintOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
-            cues::apply(m, &engine.hints, base, op)
+            cues::apply(m, &engine.hints, base, op, false)
         });
         let results = match results {
             Ok(results) => results,
             Err(reply) => return reply,
         };
         out.board = accepted(&results) > 0;
+        if let Some(run) = &m.run {
+            run.discard(m.hints);
+        }
         self.observe(m);
         let mut reply = Self::receipt(results, self.hints.rev);
         reply["active_hint_ids"] = cues::active(m.topics, m.hints)

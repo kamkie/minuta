@@ -57,6 +57,7 @@ fn runtime_dir(name: &str) -> Option<PathBuf> {
 
 struct App {
     preload: Mutex<Option<voices::Preload>>,
+    cohere: cohere::Warm,
     root: PathBuf,
     launched: Instant,
     echo: audio::EchoControl,
@@ -120,8 +121,9 @@ fn history(app: &App) -> Result<Vec<Meeting>> {
     result
 }
 
-fn startup_ready(app: &App) {
-    diagnostics::timing(&app.root, "startup_ready", app.launched, None);
+/// Record a startup milestone, counted from launch.
+fn startup(app: &App, phase: &'static str) {
+    diagnostics::timing(&app.root, phase, app.launched, None);
 }
 
 fn spending(app: &App) -> Result<Vec<serde_json::Value>> {
@@ -393,37 +395,31 @@ fn account_status() -> serde_json::Value {
     serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"cohere":cohere::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced()})
 }
 
-async fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
+fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {
     let [mic, system] = ids.each_ref().map(|group| !group.is_empty());
-    let (connected, config) = {
-        let slot = app.recording.lock().unwrap();
-        let s = slot
-            .as_ref()
-            .filter(|s| s.meeting.id == id)
-            .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
-        (
-            s.feed.lock().unwrap().connected,
-            s.settings.borrow().clone(),
-        )
-    };
-    let lanes = live::open(&config, mic && !connected[0], system && !connected[1]).await?;
     let mut slot = app.recording.lock().unwrap();
     let s = slot
         .as_mut()
         .filter(|s| s.meeting.id == id)
         .ok_or(crate::i18n::tr("Meeting ended.", "Spotkanie zakończone."))?;
+    let connected = s.feed.lock().unwrap().connected;
+    let config = s.settings.borrow().clone();
+    let lanes = live::open(
+        &config,
+        mic && !connected[0],
+        system && !connected[1],
+        Instant::now(),
+    )?;
     s.recorder.select(ids)?;
     let mut c = s.feed.lock().unwrap();
-    let mut lanes = lanes;
-    lanes.retain(|(i, _)| !c.connected[*i]);
-    let mut enabled = c.connected;
-    for (i, _) in &lanes {
-        enabled[*i] = true;
+    for (i, lane) in &lanes {
+        c.connected[*i] = true;
+        c.starting[*i] = matches!(lane, live::Lane::Remote(..));
     }
+    drop(c);
     s.additions
         .send(lanes)
         .map_err(|_| crate::i18n::tr("Transcription finished.", "Zakończono transkrypcję."))?;
-    c.connected = enabled;
     Ok(s.recorder.routes())
 }
 
@@ -630,15 +626,32 @@ fn default_meeting_title(start: chrono::NaiveDateTime) -> String {
         .to_string()
 }
 
-async fn start(
-    app: &App,
+struct Recording {
     title: String,
     settings: live::Settings,
     ids: audio::Choices,
     teams: teams::Options,
     pair: Option<String>,
     resume: Option<String>,
-) -> Result<String> {
+    clicked: Instant,
+    /// When the interface had checked and saved the settings.
+    prepared: Instant,
+}
+
+/// Begin capture. The recognizer loads or connects afterwards while its audio
+/// waits in order, so the opening words are neither lost nor delayed.
+fn start(app: &App, recording: Recording) -> Result<String> {
+    let Recording {
+        title,
+        settings,
+        ids,
+        teams,
+        pair,
+        resume,
+        clicked,
+        prepared,
+    } = recording;
+    let entered = Instant::now();
     {
         let probe = app.probe.lock().unwrap();
         if probe.is_some() {
@@ -655,7 +668,7 @@ async fn start(
         }
         *busy = true;
     }
-    let result = async {
+    let result = (|| {
         let [mic, system] = ids.each_ref().map(|group| !group.is_empty());
         if !mic && !system {
             return Err(audio::no_source());
@@ -696,16 +709,13 @@ async fn start(
         if let Some(name) = pair {
             feed.lock().unwrap().set_pair(name.trim())?;
         }
-        let lanes = live::open(&settings, mic, system).await?;
-        let engine = if settings.model == cohere::ID {
-            Some(cohere::Engine::start().await?)
-        } else {
-            None
-        };
+        // Report a missing runtime, model or key before anything is recorded.
+        let lanes = live::open(&settings, mic, system, clicked)?;
+        let checked = Instant::now();
         let (tx, rx) = std::sync::mpsc::sync_channel(240);
         let (recorder, audio_file) = {
-            // A follow-up may have finished during connection. Snapshot its bill
-            // under the same lock as update_bill, then activate the new segment.
+            // A follow-up may still be finishing. Snapshot its bill under the
+            // same lock as update_bill, then activate the new segment.
             let mut slot = app.billing.lock().unwrap();
             let (path, report) = if resuming {
                 let mut report = costs::Report::load_for_update(&dir)?;
@@ -716,7 +726,18 @@ async fn start(
                 (dir.join("audio.wav"), costs::Report::new(&settings.model))
             };
             let recorder = match Recorder::start(&path, ids, tx, app.echo.clone()) {
-                Ok(r) => r,
+                Ok(r) => {
+                    diagnostics::phase(
+                        &dir,
+                        serde_json::json!({"kind":"recording_start","resumed":resuming,
+                            "prepare_ms":(prepared - clicked).as_millis() as u64,
+                            "devices_ms":(entered - prepared).as_millis() as u64,
+                            "check_ms":(checked - entered).as_millis() as u64,
+                            "recorder_open_ms":checked.elapsed().as_millis() as u64,
+                            "start_capture_ms":clicked.elapsed().as_millis() as u64}),
+                    );
+                    r
+                }
                 Err(e) => {
                     if !resuming {
                         let _ = fs::remove_dir(&dir);
@@ -733,20 +754,39 @@ async fn start(
                 path.file_name().unwrap().to_string_lossy().into_owned(),
             )
         };
+        let engine = if settings.model == cohere::ID {
+            // Set before the load, which clears it.
+            feed.lock().unwrap().starting = [mic, system];
+            Some(app.cohere.launch(&feed, &dir, clicked))
+        } else {
+            // Another recognizer may need the memory.
+            app.cohere.clear();
+            None
+        };
         let preload = app.preload.lock().unwrap().take();
         if settings.voices && system && !settings.model.starts_with("gemini") {
             feed.lock().unwrap().preload = preload;
         }
         let (settings, updates) = tokio::sync::watch::channel(settings);
         let (additions, receiver) = tokio::sync::mpsc::unbounded_channel();
-        feed.lock().unwrap().audio_file.clone_from(&audio_file);
-        feed.lock().unwrap().connected = [mic, system];
+        {
+            let mut c = feed.lock().unwrap();
+            c.audio_file.clone_from(&audio_file);
+            c.connected = [mic, system];
+            if !cohere::local(&settings.borrow().model) {
+                c.starting = [mic, system];
+            }
+        }
+        // The lanes are ready before the worker takes the first packet.
         additions
             .send(lanes)
             .map_err(|_| crate::i18n::tr("No audio session.", "Brak sesji audio."))?;
         let worker = tokio::spawn(live::run(
             receiver,
-            rx,
+            audio::Incoming {
+                packets: rx,
+                clock: recorder.clock(),
+            },
             feed.clone(),
             dir,
             updates,
@@ -765,8 +805,7 @@ async fn start(
             worker,
         });
         Ok(id)
-    }
-    .await;
+    })();
     *app.processing.lock().unwrap() = false;
     result
 }
@@ -796,7 +835,50 @@ fn start_rolling(app: &std::sync::Arc<App>, id: &str) {
     ));
 }
 
-fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Value> {
+/// The words of one revision. The window shares the turns with every request
+/// it sends instead of copying them.
+struct Transcript {
+    text: String,
+    turns: std::sync::Arc<Vec<store::TranscriptTurn>>,
+    mixed_voices: std::collections::BTreeMap<u64, String>,
+}
+
+/// What the window reads eight times a second. The transcript comes only when
+/// its revision changed.
+struct Sample {
+    status: serde_json::Value,
+    transcript: Option<Transcript>,
+}
+
+impl Sample {
+    /// Whether more than the gauges changed since the status on screen. Costs,
+    /// waiting times and countdowns show whole seconds.
+    fn repaints(&self, shown: &serde_json::Value) -> bool {
+        const GAUGED: &[&str] = &[
+            "ms",
+            "levels",
+            "costs",
+            "audio_lane",
+            "defer_turn",
+            "remote_speech_end",
+            "remote_processed",
+            "agent_speaking",
+            // Comes only with a new transcript.
+            "suggestions",
+        ];
+        let second = |v: &serde_json::Value| v["ms"].as_u64().unwrap_or(0) / 1000;
+        self.transcript.is_some()
+            || second(shown) != second(&self.status)
+            || self
+                .status
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(key, value)| !GAUGED.contains(&key.as_str()) && shown[key] != *value)
+    }
+}
+
+fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<Sample> {
     let slot = app.recording.lock().unwrap();
     let s = slot.as_ref()?;
     let c = s.feed.lock().unwrap();
@@ -816,27 +898,36 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         .and_then(|r| r.lane(&c, &s.audio_file, elapsed))
         .map(|from| serde_json::json!({"from":from}));
     let changed = revision != c.revision || voice_revision != c.voices.revision;
-    Some(serde_json::json!({
-        "costs":report, "muted":c.mute.state,
+    let transcript = changed.then(|| Transcript {
+        text: c.transcript(),
+        turns: c.turns().into(),
+        mixed_voices: c.mixed_voices(),
+    });
+    let status = serde_json::json!({
+        "costs":report, "muted":c.mute.state,"starting":c.starting.contains(&true),
         "speaker":c.panel.last().map(|row|&row.name),
         "self_name":c.local_name(),
         "voices":c.voices.status,"voiceCount":c.voices.last_number(),"voiceRevision":c.voices.revision,
-        "currentVoice":c.current_voice(elapsed),"mixedVoices":changed.then(||c.mixed_voices()),
+        "currentVoice":c.current_voice(elapsed),
         "voiceChoices":c.voice_choices(),"splitDeferred":c.voices.deferred,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
         "mic_signal":s.recorder.mic_signal(),"audio_lane":audio_lane,
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
-        "turns":changed.then(||c.turns()),
         "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,
         "remote_speech_end":c.remote_speech_end.map(|t|t+c.offset_ms),
         "remote_processed":c.remote_processed.map(|t|t+c.offset_ms),
-        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview(),"text":changed.then(||c.transcript())
-    }))
+        "agent_speaking":c.agent_speaking(elapsed),
+        "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview()
+    });
+    Some(Sample { status, transcript })
 }
 
 fn pause(app: &App, paused: bool) {
     if let Some(s) = app.recording.lock().unwrap().as_ref() {
         s.recorder.pause(paused);
+        if let Some(activity) = &mut s.feed.lock().unwrap().agent_activity {
+            *activity = Default::default();
+        }
         if !paused {
             let elapsed = s.recorder.elapsed_ms();
             s.feed.lock().unwrap().voices.resumed(elapsed);
@@ -846,6 +937,7 @@ fn pause(app: &App, paused: bool) {
 
 async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let Session {
+        engine,
         rolling,
         audio_file,
         recorder,
@@ -883,6 +975,9 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let path = dir.join(&audio_file);
         let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));
         let streamed = worker.await;
+        if let Some(engine) = engine {
+            app.cohere.park(engine);
+        }
         let transcript = live::finish_transcript(&feed, &dir).await;
         let c = std::mem::take(&mut *feed.lock().unwrap());
         let settings=_settings.borrow().clone();
@@ -920,7 +1015,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
             streamed
                 .err()
                 .map(|_| crate::i18n::tr("Transcript save interrupted.", "Przerwano zapis transkrypcji.").to_string()),
-            c.error.clone(),
+            c.recognition_warning(false),
             rolling_error.clone(),
         ]
         .into_iter()
@@ -1096,12 +1191,14 @@ async fn assist(
             serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
         );
         if let Some(listener) = &request.extra.listener {
-            let incomplete = listener.as_agent().is_some()
-                && request
-                    .extra
-                    .delta
-                    .as_ref()
-                    .is_some_and(|delta| !quality::Agent::missing_layers(delta).is_empty());
+            let incomplete = listener.as_agent().is_some_and(|agent| {
+                agent.recovery_pending()
+                    || request
+                        .extra
+                        .delta
+                        .as_ref()
+                        .is_some_and(|delta| !quality::Agent::missing_layers(delta).is_empty())
+            });
             if !doc.transcript.is_empty() || seed.is_empty() || incomplete {
                 let current = store::document(&dir)?;
                 let mut material = serde_json::json!({
@@ -1143,6 +1240,23 @@ async fn assist(
                         ));
                     }
                 }
+            }
+            // A complete text draft can bypass reconciliation even when the
+            // last attempts to deliver its clips failed.
+            if let (Some(agent), Some(delta)) = (listener.as_agent(), &request.extra.delta) {
+                agent.check_final_audio(app, &dir, &id, delta).await;
+            }
+            if listener
+                .as_agent()
+                .is_some_and(quality::Agent::recovery_pending)
+                && let Some(session) = listener.session()
+            {
+                let warning = crate::i18n::tr(
+                    "Astra analysis is incomplete. Some audio or note updates may be missing. Check the saved transcript.",
+                    "Analiza Astry jest niepełna. Może brakować części weryfikacji nagrania lub zmian notatki. Sprawdź zapisany transkrypt.",
+                );
+                session.notify(warning.into());
+                seed.push_str(&format!("\n\n> {warning}\n"));
             }
             let suggested_title = notes::take_title(&mut seed);
             let _guard = app.billing.lock().unwrap();
