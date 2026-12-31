@@ -170,7 +170,8 @@ pub(super) fn folded_fact(
     fact.text.clone_from(&current.text);
     fact.kind = current.kind;
     if current.turn_id != original.turn_id
-        || snapshot.is_object() && snapshot["quote"] != current.quote
+        || current.text != original.text
+        || snapshot["quote"] == original.quote
     {
         fact.turn_id = current.turn_id;
         fact.quote.clone_from(&current.quote);

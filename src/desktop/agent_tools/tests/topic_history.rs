@@ -409,3 +409,29 @@ fn rephrased_folded_questions_keep_matching_board_entries() {
         }
     }
 }
+
+#[test]
+fn reanchoring_a_folded_fact_changes_only_the_shared_quote() {
+    for shared in [true, false] {
+        let mut live = aligned(&["Ada maps the hill and Ben mops the hill"]);
+        let [a, b] = topics(&mut live);
+        let prior = "Ben mops the hill";
+        let revised = "Ben maps the hill";
+        let own = "Ada maps the hill";
+        live.fact(&a, 1, if shared { prior } else { own }, "Map hill");
+        let entry = live.fact(&b, 1, prior, "Map hill");
+        merge_topics(&mut live, &a, &b);
+        live.rows[0].edit_wording("Ada maps the hill and Ben maps the hill".into());
+        apply(
+            &mut live,
+            json!({"op":"revise_source","topic_id":b,"turn_id":1,
+            "entry_id":entry,"quote":revised,"reanchor":true}),
+        );
+        merge::undo(&mut live.topics).unwrap();
+        for (topic, quote) in [(&a, if shared { revised } else { own }), (&b, revised)] {
+            let card = live.topic(topic);
+            assert_eq!(card.related[0].quote, quote);
+            assert_eq!(card.fields["evidence"]["quote"], quote);
+        }
+    }
+}
