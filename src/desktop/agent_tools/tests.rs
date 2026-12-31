@@ -2328,13 +2328,22 @@ fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_ki
             };
             activate("TopicHistory(0)", w, cx);
             for (key, text) in [
-                ("earlier-1-0", "Earlier version · Site unknown"),
+                (
+                    "earlier-1-0",
+                    "Earlier version · 00:00–00:01 · Site unknown",
+                ),
                 (
                     "earlier-1-1",
-                    "Earlier version · 00:01 · Hill Fort, date unknown",
+                    "Earlier version · 00:01–00:02 · Hill Fort, date unknown",
                 ),
-                ("earlier-1-2", "Earlier version · 00:02 · Hill Fort, 941"),
-                ("earlier-4-0", "Earlier version · Hill Fort, 943"),
+                (
+                    "earlier-1-2",
+                    "Earlier version · 00:02–00:03 · Hill Fort, 941",
+                ),
+                (
+                    "earlier-4-0",
+                    "Earlier version · 00:03–00:04 · Hill Fort, 943",
+                ),
                 ("current-4", "Hill Fort, 941 confirmed"),
                 ("current-6", "East gate"),
             ] {
@@ -2344,7 +2353,7 @@ fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_ki
             activate(&format!(r#"TopicQuote("{topic}", 1)"#), w, cx);
             assert_eq!(
                 w.find("topic-0/earlier-1-1").label(),
-                Some("Earlier version · 00:01 · Hill Fort, date unknown\n“Hill Fort”")
+                Some("Earlier version · 00:01–00:02 · Hill Fort, date unknown\n“Hill Fort”")
             );
             assert_eq!(w.find_all("quote-0-1").len(), 1);
             entity.update(cx, |v, cx| {

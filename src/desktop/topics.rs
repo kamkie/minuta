@@ -20,7 +20,7 @@ struct Proof<'a> {
 }
 
 struct Revision<'a> {
-    time: Option<&'a str>,
+    time: Option<String>,
     quote: &'a str,
     text: &'a str,
 }
@@ -28,7 +28,11 @@ struct Revision<'a> {
 impl Revision<'_> {
     fn label(&self, visible_time: Option<&str>, reveal: bool) -> String {
         let mut label = t("Earlier version").to_owned();
-        if let Some(time) = self.time.filter(|time| Some(*time) != visible_time) {
+        if let Some(time) = self
+            .time
+            .as_deref()
+            .filter(|time| Some(*time) != visible_time)
+        {
             label.push_str(&format!(" · {time}"));
         }
         label.push_str(&format!(" · {}", self.text));
@@ -1112,13 +1116,14 @@ impl Desktop {
             }
             details = details.child(self.topic_opportunities(&sources, &key, expanded, open, cx));
             for (i, r, quote) in history_sources(item) {
+                let interval = sources.proof_interval(r, &self.lines);
                 let revisions = if let Some(index) = sources.proof(r) {
                     let proof = proofs.entry(index).or_insert_with(|| Proof {
                         scope: format!("topic-{n}/proof-{}/", i + 1),
                         ..Default::default()
                     });
                     proof.quotes.push(quote);
-                    proof.times.extend(sources.proof_interval(r, &self.lines));
+                    proof.times.extend(interval);
                     &mut proof.revisions
                 } else {
                     if !legacy.contains(&quote) {
@@ -1132,7 +1137,9 @@ impl Desktop {
                         else {
                             continue;
                         };
-                        let time = r["time"].as_str();
+                        let time = interval
+                            .map(citations::Interval::label)
+                            .or_else(|| r["time"].as_str().map(str::to_owned));
                         // Older split boards also copied timeline rows into evidence.
                         if !revisions
                             .iter()
@@ -1209,7 +1216,7 @@ impl Desktop {
                             account = account.child(self.small(speaker.to_owned()));
                         }
                         for (i, revision) in proof.revisions.iter().enumerate() {
-                            let text = revision.label(Some(time), reveal);
+                            let text = revision.label(Some(&intervals), reveal);
                             account = account.child(
                                 self.small(text.clone())
                                     .id(format!("topic-{n}/earlier-{id}-{i}"))
