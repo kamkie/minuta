@@ -1719,13 +1719,14 @@ impl Agent {
         let mut results = Map::new();
         let mut own = Versions::new();
         // Hints may name topics of the board operations, so those come first.
-        // Quotes refer to the captions as sent, so corrections come last.
+        // Board and hint quotes use the captions as sent. Notes may cite a
+        // correction from this reply, so render them after accepted edits.
         for (field, tool, revision) in [
             ("command_ops", "private_command", "board_rev"),
             ("board_ops", "board_apply", "board_rev"),
             ("hint_ops", "hint", "hint_rev"),
-            ("note_ops", "note_patch", "note_rev"),
             ("transcript_ops", "transcript_patch", "transcript_rev"),
+            ("note_ops", "note_patch", "note_rev"),
         ] {
             let mut ops = update[field].as_array().cloned().unwrap_or_default();
             if ops.is_empty() || (separate || command) && field == "transcript_ops" {

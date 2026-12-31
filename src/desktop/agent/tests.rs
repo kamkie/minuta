@@ -326,7 +326,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
                 {"op":"set_title","title":"Party plan"},
                 {"op":"set_tldr","markdown":"The salmon is ordered."},
                 {"op":"upsert_section","layer":"note","section_id":"order","heading":"Order","markdown":"- 40 trays of salmon","after_section_id":null},
-                {"op":"upsert_section","layer":"details","section_id":"order","heading":"Evidence","markdown":"[[t1:40 trays]] · Ada confirmed the quantity.","after_section_id":null}
+                {"op":"upsert_section","layer":"details","section_id":"order","heading":"Evidence","markdown":"[[t1:40 trays of salmon]] · Ada confirmed the quantity.\n\n[[t2:unverified wording]] · Check the question.","after_section_id":null}
             ],
             "transcript_ops":[{"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon",
                 "reason":"glossary","confidence":0.99,"vocabulary":null}]
@@ -343,6 +343,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
         assert_eq!(results[0]["topic_id"], s["topics"][0]["topic_id"]);
         assert!(results[1]["entry_id"].is_string());
         assert_eq!(results[4]["code"], "unknown_topic");
+        assert_eq!(s["last_results"]["note_ops"][3]["unresolved_sources"],json!([{"turn_id":2,"quote":"unverified wording"}]));
         server.answer("t2", &update(json!({"transcript_ops":[]})), 300).await;
 
         // The board caught up, but a note review was deferred until Stop.
@@ -416,6 +417,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
     assert!(tldr.contains("The van arrives at noon."));
     assert!(body.contains("40 trays of salmon"));
     assert!(details.contains("00:01–00:05 · Ada"));
+    assert!(details.contains("≈00:05 · Check the question."));
     assert!(
         std::fs::read_to_string(dir.join("Minuta.md"))
             .unwrap()

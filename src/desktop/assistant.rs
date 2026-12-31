@@ -3115,7 +3115,7 @@ impl Desktop {
                 self.session.drafts.updated_ms = Some(self.ms());
                 self.session.drafts.ready = Some(crate::notes::Draft {
                     speech: crate::notes::speech(&prefix, &self.turns[..end]),
-                    text: citations::render_details(note, &sent.snapshot, &sent.rows),
+                    text: citations::render_details(note, &prefix, &self.turns[..end]),
                 });
             }
         }
@@ -3414,6 +3414,35 @@ mod tests {
                 assert_eq!(w.find("analysis-lag").label(), Some("Topics: 1m 15s · 8t"));
                 assert!(w.find_all("audio-lag").is_empty());
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn timeline_citations_live_note_uses_correction_from_same_reply(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = crate::desktop::tests::Fixture::new(cx, false);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v,cx| {
+                v.recording = true;
+                v.begin_session();
+                v.session.drafts.listener = Some(Default::default());
+                let mut row = crate::store::TranscriptTurn::new(1, "The area is 410 square metres.");
+                row.span = Some(crate::store::TurnSpan {start: 12150, end: 16450, source: 1});
+                v.update_captions("[00:12] Ada · The area is 410 square metres.".into(), vec![row], cx);
+                let sent = super::Sent {
+                    mode: "memory", tag: Default::default(), rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(), goal: String::new(), before: vec![], active: vec![],
+                    first: 0, cursor: super::batch(&v.transcript, &v.turns, &json!({})).2, more: false,
+                };
+                let data = json!({"phase":"listening","changes":[],"hints":[],
+                    "corrections":[{"turn_id":1,"heard":"410","likely":"420","confidence":0.99,"reason":"Audio"}],
+                    "note":"## TL;DR\n\nSurvey done.\n\n<!-- minuta:note -->\n\n### Site\n\nMeasured.\n\n<!-- minuta:details -->\n\n### Area\n\n[[t1:420 square metres]] · Ada confirmed 420."});
+                v.complete_memory(sent, data.to_string(), None, cx);
+                assert_eq!(v.turns[0].visible(), "The area is 420 square metres.");
+                let draft = v.session.drafts.ready.as_ref().unwrap();
+                assert!(draft.text.ends_with("00:12–00:17 · Ada confirmed 420."), "{}", draft.text);
+            });
         });
     }
 

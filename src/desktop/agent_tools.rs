@@ -657,15 +657,20 @@ impl Engine {
                 for key in op.targets(&engine.note) {
                     engine.notes.fresh(&key, base)?;
                 }
+                let mut unresolved = Vec::new();
                 if let note::NoteOp::UpsertSection {
                     layer: note::Layer::Details,
                     markdown,
                     ..
                 } = &mut op
                 {
-                    *markdown = sources.details(markdown, m.transcript);
+                    *markdown = sources.render_generated(markdown, m.transcript, &mut unresolved);
                 }
-                engine.note.apply(op)
+                let mut receipt = engine.note.apply(op)?;
+                if !unresolved.is_empty() {
+                    receipt["unresolved_sources"] = Value::Array(unresolved);
+                }
+                Ok(receipt)
             },
         );
         let results = match results {

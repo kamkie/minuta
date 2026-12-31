@@ -156,6 +156,18 @@ impl Citations<'_> {
     // Resolve only the machine citations in generated Details. Existing
     // Markdown and hand-written times pass through unchanged.
     pub fn details(&self, text: &str, transcript: &str) -> String {
+        self.render_generated(text, transcript, &mut Vec::new())
+    }
+
+    pub fn render_generated(
+        &self,
+        text: &str,
+        transcript: &str,
+        unresolved: &mut Vec<Value>,
+    ) -> String {
+        if !text.contains("[[t") {
+            return text.to_owned();
+        }
         let lines = transcript.lines().collect::<Vec<_>>();
         let mut out = String::new();
         let mut rest = text;
@@ -171,11 +183,18 @@ impl Citations<'_> {
                 continue;
             };
             let quote = quote.trim();
-            if !quote.is_empty()
-                && let Some(&i) = self.positions.get(&id)
-                && (self.rows[i].supports(quote) || self.rows[i].visible().contains(quote))
-                && let Some(interval) = self.interval(id, quote, &lines)
-            {
+            let interval = self.positions.get(&id).and_then(|&i| {
+                let row = &self.rows[i];
+                if !quote.is_empty() && (row.supports(quote) || row.visible().contains(quote)) {
+                    self.interval(id, quote, &lines)
+                } else {
+                    self.approximate(i, &lines)
+                }
+            });
+            if interval.is_none_or(|time| time.approximate) {
+                unresolved.push(json!({"turn_id":id,"quote":quote}));
+            }
+            if let Some(interval) = interval {
                 out.push_str(&interval.label());
             }
             rest = tail;
