@@ -1184,7 +1184,7 @@ fn topic_history_merge_undo_restores_the_corrected_fact_and_its_sources(
         );
         assert_eq!(
             w.find("topic-0/fact-0/TurnEvidence(4)").label(),
-            Some("Show in transcript 00:03")
+            Some("Show in transcript 00:03–00:04")
         );
     });
     live.topics = crate::store::topics(&dir).unwrap();
