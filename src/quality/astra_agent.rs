@@ -120,6 +120,9 @@ struct Watched {
     // session gets clips. It never hears those it answered from text alone.
     texts: BTreeSet<u64>,
     listened: BTreeSet<u64>,
+    // Board coverage from a single-session reply can precede audio review.
+    // Keep that obligation even when the thread or the editor changes.
+    awaiting_audio: BTreeSet<u64>,
     // The running turn may carry clips. Set with the choice, because a turn
     // reads it only after it has begun.
     listening: bool,
@@ -1139,6 +1142,15 @@ impl Agent {
         state.listened.difference(&state.texts).copied().collect()
     }
 
+    /// The new editor inherits prior work except for captions whose text
+    /// was answered in audio mode and whose clip still needs a review.
+    pub fn editor_seen(&self, covered: &BTreeSet<u64>) -> BTreeSet<u64> {
+        covered
+            .difference(&self.watch.lock().awaiting_audio)
+            .copied()
+            .collect()
+    }
+
     /// Whether a turn under way may receive clips, even if the user has picked
     /// another mode since.
     pub fn listening(&self) -> bool {
@@ -1278,7 +1290,12 @@ impl Agent {
             && let Some(editor) = &self.editor
         {
             // The audio lane finishes its turn before this thread takes over.
-            state.excluded.extend(editor.release().await);
+            let reviewed = editor.release().await;
+            self.watch
+                .lock()
+                .awaiting_audio
+                .retain(|id| !reviewed.contains(id));
+            state.excluded.extend(reviewed);
         }
         if state.session.is_some() {
             if state.effective.web_search != options.web_search {
@@ -2246,8 +2263,17 @@ impl Agent {
         // delivery independently even if an injected row was since muted.
         watched.staged.clear();
         if state.effective.audio == AgentAudio::Single {
+            for id in asked.keys() {
+                if !state.excluded.contains(id) && !watched.listened.contains(id) {
+                    watched.awaiting_audio.insert(*id);
+                }
+            }
+            watched.awaiting_audio.retain(|id| !audio.contains(id));
             watched.listened.extend(audio);
         } else {
+            if state.effective.audio == AgentAudio::Off {
+                watched.awaiting_audio.retain(|id| !asked.contains_key(id));
+            }
             watched.texts.extend(asked.keys());
         }
         watched.covered.extend(asked);

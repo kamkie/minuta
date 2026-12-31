@@ -4074,8 +4074,7 @@ fn audio_lane_leaves_the_clips_of_a_running_single_turn_alone(cx: &mut gpui_kit:
     }
 }
 
-/// A hint request can add captions to a running turn. If the turn answers them,
-/// they are no new speech for the audio lane. Otherwise they still are.
+/// A text steer can answer a caption before the audio turn gets to review it.
 #[gpui_kit::test]
 fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
     cx: &mut gpui_kit::TestAppContext,
@@ -4083,6 +4082,8 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Steer {
         Answered,
+        ClipUnanswered,
+        ClipReviewed,
         Refused,
         Skipped,
         /// The reply does not follow the schema.
@@ -4093,7 +4094,19 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
     for (start, steer, next, heard) in [
         // The clips that the next listener receives once caption 3 arrives.
         (AgentAudio::Off, Steer::Answered, "ephemeral", vec![3]),
-        (AgentAudio::Single, Steer::Answered, "ephemeral", vec![3]),
+        (
+            AgentAudio::Single,
+            Steer::ClipUnanswered,
+            "ephemeral",
+            vec![2, 3],
+        ),
+        (AgentAudio::Single, Steer::Answered, "ephemeral", vec![2, 3]),
+        (
+            AgentAudio::Single,
+            Steer::ClipReviewed,
+            "ephemeral",
+            vec![3],
+        ),
         (AgentAudio::Off, Steer::Refused, "ephemeral", vec![2, 3]),
         (AgentAudio::Single, Steer::Refused, "ephemeral", vec![2, 3]),
         (AgentAudio::Off, Steer::Skipped, "ephemeral", vec![1, 2, 3]),
@@ -4110,7 +4123,9 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
         (AgentAudio::Single, Steer::Answered, "single", vec![2, 3]),
     ] {
         let case = format!("{start:?} {steer:?} {next}");
-        let (Recording { f, dir, context }, agent) = record(cx, start);
+        let expected_pending = heard.contains(&2);
+        let adaptive = matches!(steer, Steer::ClipUnanswered | Steer::ClipReviewed);
+        let (Recording { f, dir, context }, agent) = record_with_options(cx, start, true, adaptive);
         capture(&dir);
         let mut server = attach(&f, &agent, context.path());
         let (single, name, expected) = (next == "single", case.clone(), heard.clone());
@@ -4156,7 +4171,25 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
                         "confidence":0.99,"vocabulary":null}]})),
                     _ => update(json!({})),
                 };
+                let reply = if adaptive {
+                    live_update(false, json!([]))
+                } else {
+                    reply
+                };
                 server.answer("first", &reply, 100).await;
+            }
+            if adaptive {
+                let p = server
+                    .respond("turn/start", json!({"turn":{"id":"clip"}}))
+                    .await;
+                assert_eq!(clips(&p), [2]);
+                if steer == Steer::ClipUnanswered {
+                    server.finish("clip", "completed").await;
+                } else {
+                    server
+                        .answer("clip", &live_update(false, json!([])), 200)
+                        .await;
+                }
             }
             if single {
                 let p = server
@@ -4189,15 +4222,24 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
             assert!(agent.skip(false));
         }
         f.until(cx, idle);
-        act(&f, cx, |v, w, cx| {
+        act(&f, cx, |v, _, _| {
             assert!(v.message.is_empty(), "{case}: {}", v.message);
             let covered = match steer {
-                Steer::Answered | Steer::Rejected => vec![1, 2],
+                Steer::Answered | Steer::Rejected | Steer::ClipUnanswered | Steer::ClipReviewed => {
+                    vec![1, 2]
+                }
                 Steer::Refused => vec![1],
                 Steer::Skipped | Steer::Invalid => vec![],
             };
             let known = v.session.drafts.covered.iter().copied();
             assert_eq!(known.collect::<Vec<_>>(), covered, "{case}");
+        });
+        if adaptive {
+            update_now(&f, cx);
+            f.until(cx, idle);
+            assert_eq!(agent.listened().contains(&2), steer == Steer::ClipReviewed);
+        }
+        act(&f, cx, |v, w, cx| {
             v.click(A::AgentAudio(next.into()), w, cx);
         });
         f.until(cx, idle);
@@ -4213,9 +4255,8 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
             })
         });
         act(&f, cx, |v, w, cx| {
-            if steer == Steer::Answered {
-                // Nothing new to hear yet.
-                assert!(!v.drive_editor(w, cx), "{case}");
+            if !single {
+                assert_eq!(v.audio_pending(&v.turns[1]), expected_pending, "{case}");
             }
             reveal(v, 3, cx);
             if !single {

@@ -247,7 +247,10 @@ impl Desktop {
     }
 
     fn sync_editor(&mut self) {
-        if self.agent().is_some_and(Agent::running) {
+        let Some(agent) = self.agent().cloned() else {
+            return;
+        };
+        if agent.running() {
             return;
         }
         let enabled = self.needs_editor();
@@ -264,26 +267,25 @@ impl Desktop {
         // An update can finish between the switch and this call. Only the
         // agent knows which mode it ran in.
         let rest = editor.filter(|e| single && e.closing.is_none()).map(|e| {
-            let texts = self.agent().map(Agent::texts).unwrap_or_default();
+            let texts = agent.texts();
             self.unheard(e)
                 .map(|(_, id)| id)
                 .filter(|id| texts.contains(id))
                 .collect::<BTreeSet<_>>()
         });
-        let listened = self.agent().map(Agent::listened).unwrap_or_default();
         let Some(live) = self.session.drafts.agent.as_mut() else {
             return;
         };
         match &mut live.editor {
             None if enabled => {
                 live.editor = Some(Editor {
-                    seen: covered.clone(),
+                    seen: agent.editor_seen(covered),
                     ..Default::default()
                 });
             }
             Some(editor) if enabled => {
                 editor.closing = None;
-                editor.seen.extend(listened);
+                editor.seen.extend(agent.listened());
             }
             Some(editor) if single && !editor.off => {
                 editor.closing = editor.closing.take().or(rest);
