@@ -16,7 +16,7 @@ pub(super) struct Hint {
     pub experiment: String,
     pub merge_targets: Vec<String>,
     pub source_turn_ids: Vec<u64>,
-    // Set by a live user request, independent of the model's requested flag.
+    // Whether the user requested this card. The command itself stays separate.
     pub requested: bool,
     pub retiring: bool,
     pub covered_follow_up: bool,

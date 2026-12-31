@@ -561,3 +561,93 @@ fn hidden_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
+
+#[gpui_kit::test]
+fn command_requested_card_retries_without_replaying_private_words(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for case in ["incidental", "requested"] {
+        command_card(cx, case);
+    }
+}
+
+#[gpui_kit::test]
+fn command_reshow_preserves_an_existing_hint_request(cx: &mut gpui_kit::TestAppContext) {
+    command_card(cx, "reshow");
+}
+
+fn command_card(cx: &mut gpui_kit::TestAppContext, case: &str) {
+    use crate::desktop::talk::Destination;
+    const PRIVATE: &str = "Check delivery for my private plan";
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let retry = case != "incidental";
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("warmup").await;
+        let mut fields = card("Can they deliver 40 trays?", json!([1]));
+        let first = if case == "reshow" {
+            fields.clone()
+        } else {
+            json!({})
+        };
+        server.answer("warmup", &update(first), 100).await;
+        let p = server.begin("command").await;
+        assert!(message(&p).contains(PRIVATE));
+        fields["board_ops"] = json!([]);
+        fields["hint_ops"][0]["requested"] = json!(case == "requested");
+        fields["hint_ops"][0]["why"] = json!("New explanation");
+        fields["answer"] = json!("Done.");
+        server.answer("command", &update(fields), 200).await;
+        if retry {
+            let p = server.begin("repair").await;
+            assert!(message(&p).contains("14 trays"));
+            assert!(!p.to_string().contains(PRIVATE));
+            assert_eq!(state(&p)["guidance"]["requested"], true);
+            assert!(state(&p)["guidance"]["voice_request"].is_null());
+            let mut answer = card("Can they deliver 14 trays?", json!([1]));
+            answer["board_ops"] = json!([]);
+            server.answer("repair", &update(answer), 300).await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, _, _| v.prefs.automatic = false);
+    if case == "reshow" {
+        update_hint(&f, cx);
+    } else {
+        update_now(&f, cx);
+    }
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        v.dispatch_voice(
+            1000,
+            Destination::Command,
+            PRIVATE.into(),
+            v.voice_target(cx),
+            w,
+            cx,
+        )
+        .unwrap();
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert_eq!(visible(v), ["Can they deliver 40 trays?"], "{case}");
+        assert_eq!(v.hints[0].why, "New explanation");
+        assert_eq!(v.topics.memory["history"].as_array().unwrap().len(), 1);
+        correct_caption(v, cx, 1, "40", "14", false);
+        assert!(visible(v).is_empty());
+        v.automate(Duration::ZERO, w, cx);
+        assert_eq!(v.streams.contains_key("memory"), retry, "{case}");
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        assert_eq!(visible(v).contains(&"Can they deliver 14 trays?"), retry);
+        assert!(!v.topics.memory.to_string().contains(PRIVATE));
+    });
+    no_repeat(&f, cx);
+    assert_eq!(task(&dir, "voice")["plan_calls"], 1);
+    assert_eq!(task(&dir, "memory")["calls"], if retry { 2 } else { 1 });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}

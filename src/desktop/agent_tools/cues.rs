@@ -193,7 +193,17 @@ fn show(m: &mut Meeting, item: Value) -> Op {
             .hints
             .iter()
             .any(|old| old.hint_id == h.hint_id && !old.hidden);
-        h.requested = run.requested && !m.private_command;
+        // A command can do several things. Only a show explicitly answering
+        // it needs a replacement. Re-showing the same row keeps its origin.
+        h.requested = m
+            .hints
+            .iter()
+            .any(|old| old.record == Some(at) && old.requested)
+            || if m.private_command {
+                item["requested"] == true
+            } else {
+                run.requested
+            };
         if m.hold && fresh {
             h.hidden = true;
             queued = true;
