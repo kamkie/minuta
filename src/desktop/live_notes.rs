@@ -122,7 +122,7 @@ fn working_layers(
     text: &str,
     has_topic_evidence: impl FnOnce() -> bool,
 ) -> (Option<String>, Option<String>) {
-    let (overview, details) = text
+    let (intro, details) = text
         .trim_start()
         .strip_prefix(store::DETAIL_MARKER)
         .map_or_else(|| store::note_parts(text), |details| ("", details));
@@ -134,10 +134,24 @@ fn working_layers(
             .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
             .then_some(text)
     };
-    let overview = layer(overview);
-    if details.is_empty() || (overview.is_some() && has_topic_evidence()) {
+    if details.is_empty() {
+        return (layer(intro), None);
+    }
+    // note_parts can move later sections of a long draft into Details.
+    // Only the explicit marker separates evidence from the working note.
+    let full = text
+        .split_once(store::DETAIL_MARKER)
+        .map_or(text, |(note, _)| note)
+        .trim();
+    let overview = layer(full);
+    if overview.is_some() && has_topic_evidence() {
         return (overview, None);
     }
+    let overview = if full == intro {
+        overview
+    } else {
+        layer(intro)
+    };
     (overview, layer(details))
 }
 
@@ -584,6 +598,23 @@ mod tests {
             working_layers("Rice is ordered.", || unreachable!()),
             (Some("Rice is ordered.".into()), None)
         );
+    }
+
+    #[test]
+    fn topic_evidence_keeps_all_working_sections_before_explicit_details() {
+        let intro = "We reviewed the lunch order. ".repeat(22);
+        let sections = "### Decisions\nRice is ordered.\n\n### Next steps\nAda will collect it.";
+        let note = format!("{}\n\n{sections}", intro.trim());
+        let evidence = "- 00:05 Ada confirms the order.";
+        let mixed = format!("{note}\n\n{}\n\n{evidence}", store::DETAIL_MARKER);
+        for draft in [&note, &mixed] {
+            assert_eq!(working_layers(draft, || true), (Some(note.clone()), None));
+            let (summary, fallback) = working_layers(draft, || false);
+            assert_eq!(summary.as_deref(), Some(intro.trim()));
+            let fallback = fallback.unwrap();
+            assert!(fallback.starts_with(sections));
+            assert_eq!(fallback.contains(evidence), draft == &mixed);
+        }
     }
 
     #[test]
