@@ -234,7 +234,15 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
             let answer = q.answer.as_ref().map(cited);
             (
                 question_item(&q.question_id),
-                fingerprint(&(&q.text, q.state, &q.known, &q.gaps, sources, answer)),
+                fingerprint(&(
+                    &q.text,
+                    q.state,
+                    &q.known,
+                    &q.gaps,
+                    sources,
+                    answer,
+                    q.withdrawal_rev,
+                )),
             )
         });
         [(topic_item(&id), meta), (summary_item(&id), summary)]
@@ -735,6 +743,9 @@ pub(super) fn apply(
                         .iter()
                         .position(|q| q.question_id == *key && q.pending())
                         .ok_or_else(|| Reject::invalid("unknown_open_question", ""))?;
+                    if text.as_ref().is_some_and(|t| *t != item.questions[n].text) {
+                        merge::history::withdraw_answer(item, n);
+                    }
                     let q = &mut item.questions[n];
                     let source = q
                         .sources
@@ -768,10 +779,7 @@ pub(super) fn apply(
                         {
                             changed = true;
                             q.text.clone_from(text);
-                            q.state = AnswerState::Open;
-                            q.answer = None;
-                            q.gaps.clear();
-                            q.known.clear();
+                            q.withdraw();
                         }
                     }
                     old
@@ -846,8 +854,10 @@ pub(super) fn apply(
                 }
                 merge::history::withdraw_answer(item, n);
                 let q = &mut item.questions[n];
+                if q.answer.is_some() {
+                    q.withdraw();
+                }
                 q.state = state;
-                q.answer = None;
                 q.known = known.unwrap_or_default();
                 q.gaps = missing.unwrap_or_default();
                 conversation::sync_questions(item);
