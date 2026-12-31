@@ -2,6 +2,7 @@
 
 import argparse
 from array import array
+from bisect import bisect_left
 from collections import Counter, defaultdict
 import hashlib
 import importlib.metadata
@@ -227,8 +228,9 @@ def events(rows, found, support=None):
     """Evaluate in meeting order before grouping so a speaker change retains context."""
     previous = None
     previous_reference = None
-    changes = [i for i, s in enumerate(rows) if "switch_from" in s]
-    limits = dict(zip(changes, changes[1:] + [len(rows)]))
+    starts = [s["start_ms"] for s in rows]
+    changes = sorted({s["start_ms"] for s in rows if "switch_from" in s})
+    cutoffs = dict(zip(changes, changes[1:] + [float("inf")]))
     for i, s in enumerate(rows):
         p = found.get(s["id"], {})
         target, label = s["language"], p.get("language")
@@ -260,8 +262,7 @@ def events(rows, found, support=None):
             counts.update(switches=1)
             start = s["start_ms"]
             stop = start + 3000
-            limit = limits[i]
-            cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
+            cutoff = cutoffs[start]
             target_stop = min(stop, cutoff)
             # Include both channels and any simultaneous speech already in progress.
             j = i
@@ -278,19 +279,19 @@ def events(rows, found, support=None):
                             window = word_score(other, result, start, target_stop, support)
                         first_target.update(window)
                 j += 1
-            # Grade labels on the target exchange independently of when they arrived.
+            # Include both channels at onset and neither at the next distinct change.
             hits = []
-            for j in range(i, limit):
+            for j in range(bisect_left(starts, start), bisect_left(starts, cutoff)):
                 other = rows[j]
                 result = found.get(other["id"], {})
                 if other["language"] == target and result.get("language") == target:
-                    hits.append(result.get("detected_ms"))
+                    hits.append((other["start_ms"], result.get("detected_ms")))
             counts.update(immediate=int(label == target), missed=int(not hits))
             if hits:
-                if hits[0] is None:
+                if all(t is None for onset, t in hits if onset == hits[0][0]):
                     counts["untimed"] = 1
                 else:
-                    arrival = min(t for t in hits if t is not None)
+                    arrival = min(t for _, t in hits if t is not None)
                     delay = arrival - start
                     counts["late" if arrival > cutoff else "on_time"] = 1
         words = word_score(s, p, s["start_ms"], s["end_ms"], support)

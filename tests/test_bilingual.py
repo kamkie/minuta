@@ -202,6 +202,34 @@ class Scoring(unittest.TestCase):
         self.assertEqual(english["first_3s_target"]["errors"], 0)
         self.assertEqual(groups["direction/en-pl"]["first_3s_target"]["errors"], 4)
 
+    def test_simultaneous_switches_get_the_same_deadline_in_either_channel_order(self):
+        for a, b in [("mic", "system"), ("system", "mic")]:
+            rows = fixture(span("x", 1000, 1500, "en", channel=a, switch_from="pl", text="What went wrong?"),
+                           span("y", 1000, 1500, "pl", channel=b, switch_from="en", text="Tak."),
+                           span("z", 2000, 2500, "en", channel=a, switch_from="pl", text="Okay."))
+            predictions = [dict(id="x", language="en", detected_ms=1500, text=""),
+                           dict(id="y", language="pl", detected_ms=1500, text="Tak."),
+                           dict(id="z", language="en", detected_ms=2500, text="Okay.")]
+            report = replay.score(rows, predictions)["eval/synthetic"]
+            for key in ("x", "y"):
+                self.assertEqual(report["all"]["switch_records"][key], dict(status="on_time", delay_ms=500))
+            self.assertEqual(report["channel/" + a]["first_3s_target"]["rows"], 2)
+            self.assertEqual(report["direction/pl-en"]["first_3s_target"]["errors"], 3)
+            self.assertEqual(report["direction/en-pl"]["first_3s_target"]["words"], 1)
+            predictions[0]["language"] = "pl"
+            report = replay.score(rows, predictions)["eval/synthetic"]["all"]
+            self.assertEqual(report["switch_records"]["x"], dict(status="missed", delay_ms=None))
+
+    def test_hit_search_includes_a_simultaneous_reply_on_either_channel(self):
+        for a, b in [("mic", "system"), ("system", "mic")]:
+            rows = fixture(span("x", 1000, 1500, "en", channel=a, switch_from="pl"),
+                           span("y", 1000, 1500, "en", channel=b))
+            for label in (None, "en"):
+                predictions = [dict(id="x", language=label), dict(id="y", language="en", detected_ms=1400)]
+                report = replay.score(rows, predictions)["eval/synthetic"]["all"]
+                self.assertEqual(report["immediate"], int(label == "en"))
+                self.assertEqual(report["switch_records"]["x"], dict(status="on_time", delay_ms=400))
+
     def test_target_window_clips_overlap_and_ignores_other_languages(self):
         rows = fixture(span("q", 0, 2000, "en", switch_from="pl",
                             words=[["First", 0, 500], ["second", 1000, 1400]]),
