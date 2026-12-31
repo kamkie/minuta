@@ -2719,21 +2719,25 @@ impl Desktop {
             return false;
         }
         let misses = self.session.analysis_misses;
-        let speech = reason == "transient_error"
+        let recoverable = reason == "transient_error"
             && self.prefs.agent_audio == agent::AgentAudio::Single
-            && self
-                .agent()
-                .is_some_and(|a| a.draining() || sent.first < sent.cursor.len());
-        let delay = match misses {
-            1 => 5,
-            2 => 10,
-            _ if !speech => return false,
-            3 => 30,
-            4 => 60,
-            _ => 120,
+            && self.agent().is_some();
+        let speech = sent.first < sent.cursor.len()
+            || self.agent().is_some_and(crate::quality::Agent::draining);
+        let (delay, wait_for_speech) = match misses {
+            1 => (5, false),
+            2 => (10, false),
+            _ if !recoverable => return false,
+            // End timer retries for a quiet note review without disabling
+            // live updates when someone speaks again.
+            _ if !speech => (0, true),
+            3 => (30, false),
+            4 => (60, false),
+            _ => (120, true),
         };
         if let Some(agent) = &mut self.session.drafts.agent {
-            agent.retry_after_turn = (misses >= 5).then(|| {
+            // Count captions that arrived during the failed turn.
+            agent.retry_after_turn = wait_for_speech.then(|| {
                 sent.rows
                     .iter()
                     .map(|r| r.turn_id)

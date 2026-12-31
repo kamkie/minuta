@@ -6839,6 +6839,95 @@ fn silent_tick(f: &Fixture, cx: &mut gpui_kit::TestAppContext, ms: u64, expected
     });
 }
 
+impl Peer {
+    async fn refuse_update(&mut self, code: &str) -> Value {
+        let mut request = self.receive().await.unwrap();
+        assert_eq!(request["method"], "turn/start");
+        self.send(
+            json!({"id":request["id"],"error":{"code":-32001,"message":"offline",
+            "data":{"codexErrorInfo":code}}}),
+        )
+        .await;
+        request["params"].take()
+    }
+}
+
+#[gpui_kit::test]
+fn quiet_review_outage_waits_for_new_speech_unless_permanent(cx: &mut gpui_kit::TestAppContext) {
+    for permanent in [false, true] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.speech("first", &[1]).await;
+            server
+                .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            let p = server.speech("board", &[2]).await;
+            assert_eq!(state(&p)["note_due"], false);
+            server.answer("board", &update(json!({})), 200).await;
+            for attempt in 1..=3 {
+                let p = server
+                    .refuse_update(if permanent && attempt == 3 {
+                        "usageLimitExceeded"
+                    } else {
+                        "serverOverloaded"
+                    })
+                    .await;
+                assert_eq!(state(&p)["note_due"], true);
+                assert_eq!(state(&p)["captions"], json!([]));
+                assert!(clips(&p).is_empty());
+            }
+            if !permanent {
+                let p = server.speech("new", &[3]).await;
+                assert_eq!(state(&p)["note_due"], true);
+                assert!(message(&p).contains("Ben brings the rice"));
+                server
+                    .answer("new", &update(json!({"note_ops":complete_note()})), 300)
+                    .await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        for count in 1..=2 {
+            act(&f, cx, |v, _, cx| {
+                reveal(v, count, cx);
+                v.meter["ms"] = json!(10_000 + count * 10_000);
+            });
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                act(&f, cx, |v, _, _| {
+                    v.session.retry_analysis_at = Some(std::time::Instant::now())
+                });
+            }
+            silent_tick(&f, cx, 70_000, true);
+            f.until(cx, idle);
+        }
+        act(&f, cx, |v, _, cx| {
+            assert_eq!(
+                v.hint_status(cx),
+                if permanent { "Failed" } else { "Retrying" }
+            );
+            assert_eq!(v.session.failed.contains(&"memory"), permanent);
+            assert_eq!(v.session.retry_analysis_at.is_none(), permanent);
+            if !permanent {
+                v.session.retry_analysis_at = Some(std::time::Instant::now());
+            }
+        });
+        silent_tick(&f, cx, 600_000, false);
+        act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+        silent_tick(&f, cx, 610_000, !permanent);
+        f.until(cx, idle);
+        assert_eq!(agent.listened().contains(&3), !permanent);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn deferred_note_catches_up_once_during_silence(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
