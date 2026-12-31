@@ -1,5 +1,6 @@
 """Two bracketed fixed-span contention trials. See docs/DETECTORS.md."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -50,8 +51,12 @@ def compare(doc, before, after):
     summary = doc["summary"]
     result = dict(hashes_equal=hashes, workload=summary["workload"], status=summary["status"],
                   cpu_ms_per_audio_min=summary.get("cpu_ms_per_audio_min"))
+    if "failure" in doc["settings"]:
+        result["failure"] = doc["settings"]["failure"]
     if not all(hashes.values()):
         return dict(result, outcome="output mismatch")
+    if "failure" in result:
+        return dict(result, outcome="detector failed")
     if not summary["workload"]["sufficient"]:
         return dict(result, outcome="insufficient detector work")
     for phase in ("preview", "final"):
@@ -75,13 +80,29 @@ def run(fixture, output, home, assets, split):
     order = list(schedule())
     for i, (name, variant) in enumerate(order, 1):
         print(f"{i}/{len(order)} {name}", flush=True)
+        path = output / (name + ".json")
         args = [sys.executable, "-I", "-B", Path(detectors.__file__).resolve(), fixture,
-                output / (name + ".json"), "--home", home, "--assets", assets, "--load",
+                path, "--home", home, "--assets", assets, "--load",
                 "--split", split, "--backend", variant.split("-")[0]]
         if variant.endswith("-sliding"):
             args.append("--sliding")
-        subprocess.run(args, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            subprocess.run(args, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.CalledProcessError:
+            # Only the optional detector may fail. Its completed control still counts.
+            if variant == "off" or not path.is_file():
+                raise
+            doc = replay.read_json(path)
+            if not doc["settings"].get("failure") or len(doc["controls"]) != 1:
+                raise
+            print(f"{name} detector failed ({doc['settings']['failure']})", flush=True)
 
+    report = summarize(output)
+    replay.write_json(output / "summary.json", report)
+    return report
+
+
+def summarize(output):
     # Keep only compact comparisons here. Individual observations remain in the run files.
     report = {}
     for direction in ("forward", "reverse"):
@@ -90,15 +111,21 @@ def run(fixture, output, home, assets, split):
         after = replay.read_json(output / (prefix + "after.json"))
         report[direction] = {v: compare(replay.read_json(output / (prefix + v + ".json")), before, after)
                              for v in VARIANTS}
-    replay.write_json(output / "summary.json", report)
     return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixture", type=Path)
+    parser.add_argument("fixture", type=Path, nargs="?")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--summarize", action="store_true", help="read a completed directory without inference")
     parser.add_argument("--home", type=Path, default=replay.ROOT / "dist")
-    parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--assets", type=Path)
     parser.add_argument("--split", choices=("tune", "eval"), default="tune")
-    run(**vars(parser.parse_args()))
+    args = parser.parse_args()
+    if args.summarize:
+        print(json.dumps(summarize(args.output), indent=2))
+    elif not args.fixture or not args.assets:
+        parser.error("fixture and --assets required for pacing")
+    else:
+        run(args.fixture, args.output, args.home, args.assets, args.split)

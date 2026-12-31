@@ -1,6 +1,7 @@
 """Synthetic, stock-Python detector tests. No models or recordings required."""
 import io
 import json
+import subprocess
 from pathlib import Path
 import sys
 import threading
@@ -196,6 +197,33 @@ class DetectorTests(unittest.TestCase):
                          "insufficient detector work")
         self.assertEqual(pacing.compare(result(100), before, result(100, digest="other"))["outcome"],
                          "output mismatch")
+        failed = result(100)
+        failed["settings"]["failure"] = "RuntimeError"
+        self.assertEqual(pacing.compare(failed, before, before)["outcome"], "detector failed")
+
+    def test_pacing_recovers_only_a_reported_detector_failure(self):
+        failure = subprocess.CalledProcessError(1, ["python"])
+        output = Path("unused")
+        case = dict(settings=dict(failure="RuntimeError"), controls=[{}])
+        for index, exists, doc, recover in ((4, True, case, True), (4, False, case, False),
+                                            (4, True, dict(settings={}), False), (1, True, case, False)):
+            with patch.object(d.replay, "load_fixture", return_value=[span()]), \
+                    patch.object(Path, "mkdir"), patch.object(Path, "is_file", return_value=exists), \
+                    patch.object(d.replay, "read_json", return_value=doc), \
+                    patch.object(d.replay, "write_json") as save, patch("builtins.print"), \
+                    patch.object(pacing, "compare", return_value={}), \
+                    patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                    patch.object(subprocess, "run", side_effect=[None]*index + [failure] + [None]*12) as launch:
+                if recover:
+                    report = pacing.run(None, output, None, None, "tune")
+                    self.assertEqual(launch.call_count, 13)
+                    self.assertEqual(set(report["reverse"]), set(pacing.VARIANTS))
+                    save.assert_called_once_with(output / "summary.json", report)
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        pacing.run(None, output, None, None, "tune")
+                    self.assertEqual(launch.call_count, index + 1)
+                    save.assert_not_called()
 
     def test_speaker_clock_covers_gaps_and_excluded_or_mic_only_intervals(self):
         spans = [span(channel="mic", start_ms=12, end_ms=97), span(start_ms=125, end_ms=175),

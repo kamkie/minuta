@@ -34,6 +34,7 @@ Install [speaker detection](../speakers.ps1) as well. Choose one continuous meet
 
 ```powershell
 python -I -B tests/detector_pacing.py $fixture _scratch/lid/load-1 --assets $assets
+python -I -B tests/detector_pacing.py --summarize _scratch/lid/load-1
 ```
 
 Discard the initial disabled warm-up. The driver brackets Tiny whole, Tiny sliding, ECAPA whole and ECAPA sliding with disabled runs before and after. It repeats that bracket with the four candidates in reverse order. Each invocation starts fresh processes. `summary.json` reports both directions separately. For preview and final latency, compare each candidate p95 to both disabled p95s. Mark the phase inconclusive if the disabled values differ by at least 50 ms or the result crosses the 100 ms added-latency limit depending on the baseline. Compare Stop against both baselines with a 1,000 ms budget. Require consistent results across directions before drawing conclusions.
@@ -41,6 +42,8 @@ Discard the initial disabled warm-up. The driver brackets Tiny whole, Tiny slidi
 `--load` paces the actual AUTO worker (four threads, CPU or Vulkan reported per meeting) and Nemotron (up to eight CPU threads) independently of a detector with one running and one queued request. It sends growing one-second preview prefixes and exact finalized spans. All variants send 50 ms system packets throughout the timeline, filling partial packets, excluded ranges and gaps with zeros.
 
 The replay requests Smart Turn on every final. Production requests it on finals after a pause. The replay sends every scheduled preview, while production coalesces previews under load. A slow CPU can therefore build an artificial queue here. The live WhisperX turn worker is absent. Silent gap packets keep the speaker clock running but do not reproduce the missing room audio.
+
+The driver continues after a detector error when the result records the failure and includes the completed control. Inspect the reported failure even if subsequent trials succeed. A failed disabled control or missing result stops the run. Use `--summarize` to print the comparison again from a complete directory without inference.
 
 Read `summary.workload` beside CPU cost. Interpret overhead only when at least 90% of eligible windows **and** at least 90% of eligible finals were scored within 500 ms. Include dropped and expired work in the denominators. Otherwise report insufficient detector work, even if the remaining requests were fast.
 
