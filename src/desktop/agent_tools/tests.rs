@@ -3560,6 +3560,8 @@ fn timeline_citations_keep_ranges_and_hyphenated_words_intact() {
         ("three-[[t1:years]]-old", "00:00–00:01 · three-years-old"),
         ("[[t1:5]].5 minutes", "00:00–00:01 · 5.5 minutes"),
         ("[[t1:5]]% share", "00:00–00:01 · 5% share"),
+        ("[[t1:5]]\u{a0}% share", "00:00–00:01 · 5\u{a0}% share"),
+        ("[[t1:5]]\u{202f}% share", "00:00–00:01 · 5\u{202f}% share"),
         ("It took [[t1:5]]!", "It took 5 (00:00–00:01)!"),
         ("Pay €[[t1:5]], please.", "Pay €5 (00:00–00:01), please."),
         (

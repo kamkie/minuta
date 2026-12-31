@@ -325,7 +325,10 @@ impl Citations<'_> {
             let continued = quote.chars().next_back().is_some_and(|last| {
                 (!after.starts_with(char::is_alphabetic)
                     && agent_tools::joins_excerpt(last, after.chars()))
-                    || last.is_numeric() && after.starts_with(['%', '‰', '％'])
+                    || last.is_numeric()
+                        && after
+                            .trim_start_matches(['\u{a0}', '\u{202f}'])
+                            .starts_with(['%', '‰', '％'])
             });
             let leading_time = inline && (statement.is_some() || continued);
             if leading_time && let Some(time) = interval {
