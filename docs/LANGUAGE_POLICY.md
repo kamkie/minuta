@@ -26,7 +26,7 @@ Each meeting starts empty. Short turns can anchor the exchange. A clear third la
 
 When a sliding window ends with a close PL/EN call, a single strong language from an earlier timely window of the same span takes precedence over both context sources only if the most recent clear window still agrees. A contrary raw reading followed by a close final yields a conflict. The final decision carries the final window's receipt time and can anchor the following reply once. An unavailable final window still abstains.
 
-A contrary raw final or a conflict clears the recent exchange without changing meeting votes. An agreeing raw final leaves the original expiry time intact.
+A later winner outside PL/EN, including `other`, also contradicts an earlier strong reading when it reaches the strong threshold or meets both the mass floor and the margin over the runner-up. Low PL/EN mass alone leaves the earlier evidence intact. A contrary raw final or a conflict clears the recent exchange without changing meeting votes. An agreeing raw final leaves the original expiry time intact.
 
 `--sweep` adds `sweep.json` for the tuning split with eight combinations of strong-score floor, combined PL/EN mass and absolute PL/EN margin. The initial command uses illustrative defaults of 0.75, 0.5 and 0.2 with a 5000 ms exchange lifetime. Compare first-reply success at similar coverage, PL-only false switches per hour and switch latency. Inspect both directions and separate spontaneous replies from crops and synthetic clips. Record counts, exposure, skipped audio and failures before selecting settings. A zero denominator supplies no evidence.
 

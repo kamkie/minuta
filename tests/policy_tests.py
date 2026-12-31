@@ -150,6 +150,26 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(result["predictions"][0]["conflict"])
         self.assertEqual([r["language"] for r in result["predictions"]], [None, None])
 
+    def test_outside_winner_blocks_span_carry_but_uncertainty_does_not(self):
+        spans = [span("x", 0, 6000), span("reply", 6000, 500, channel="mic")]
+        for scores, blocks in (([.12, .13, .70, .05], True),  # clear third language
+                               ([.05, .10, .05, .80], True),  # strong other
+                               ([.26, .21, .22, .31], False),  # diffuse outside mass
+                               ([.04, .05, .51, .40], False),  # narrow lead
+                               ([.28, .20, .25, .27], False)):  # low pair mass
+            with self.subTest(scores=scores):
+                cache = cache_for(spans, [scores, CLOSE], sliding=True)
+                cache["observations"][0]["scores"] = EN
+                for row in cache["observations"][-3:-1]:
+                    row["scores"] = CLOSE
+                result = compare(spans, cache)
+                self.assertEqual(result["first_predictions"][0]["language"], "en")
+                final, reply = result["predictions"]
+                self.assertEqual(final["reason"], "conflict" if blocks else "span")
+                self.assertEqual(reply["reason"], "uncertain" if blocks else "exchange")
+                self.assertEqual([final["language"], reply["language"]], [None if blocks else "en"] * 2)
+                self.assertIsNone(policy.direct_pair(final)["language"])
+
     def test_contrary_raw_or_conflicted_final_ends_recent_exchange_without_voting(self):
         spans = [span("x", 0), span("y", 1000), span("z", 2000)]
         raw_pl = [.70, .25, .03, .02]

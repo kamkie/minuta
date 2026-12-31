@@ -196,6 +196,14 @@ def meeting_decisions(spans, grouped, mode, thresholds):
             evidence[key].add(code)
         if reason in ("direct", "raw"):
             latest_clear[key] = code
+        elif reason == "out_of_set" and evidence[key]:
+            # Low pair mass alone says nothing about the previous strong window.
+            probs = row["probs"]
+            best = max(probs, key=probs.get)
+            runner_up = max(p for label, p in probs.items() if label != best)
+            clear_lead = probs[best] >= thresholds.mass and probs[best] - runner_up >= thresholds.margin
+            if best not in detectors.PAIR and (probs[best] >= thresholds.strong or clear_lead):
+                latest_clear[key] = best.split("-")[0]
         decision = abstain(key, reason)
         if len(evidence[key]) > 1 or (reason == "span" and latest_clear[key] != code):
             decision.update(conflict=True, reason="conflict")
