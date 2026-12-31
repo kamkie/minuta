@@ -474,3 +474,90 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
+
+#[gpui_kit::test]
+fn expired_corrected_hints_leave_the_waiting_list(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["expired", "history_only"] {
+        hidden_action(cx, case);
+    }
+}
+
+#[gpui_kit::test]
+fn undo_cannot_revive_a_dismissed_corrected_card(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["dismissed", "unrelated"] {
+        hidden_action(cx, case);
+    }
+}
+
+#[gpui_kit::test]
+fn dismissing_a_retiring_card_prevents_undo_and_retry(cx: &mut gpui_kit::TestAppContext) {
+    hidden_action(cx, "retiring");
+}
+
+fn hidden_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
+    use crate::desktop::opportunities;
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("count").await;
+        server
+            .answer(
+                "count",
+                &update(card("Can they deliver 40 trays?", json!([1]))),
+                100,
+            )
+            .await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    update_hint(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        v.prefs.automatic = case != "retiring";
+        let expired = matches!(case, "expired" | "history_only");
+        if expired {
+            v.hints[0].remaining = Duration::ZERO;
+            v.automate(Duration::ZERO, w, cx);
+            assert!(opportunities::pending(&v.topics).any(|(i, _)| i == 0));
+            if case == "history_only" {
+                v.hints.clear();
+            }
+        } else if case == "retiring" {
+            v.hover = true;
+        } else {
+            v.click(A::Hide(0), w, cx);
+            assert!(v.session.undone.is_some());
+        }
+        if case == "unrelated" {
+            correct_caption(v, cx, 2, "rice", "wheat", false);
+        } else {
+            correct_caption(v, cx, 1, "40", "14", false);
+        }
+        if case == "retiring" {
+            assert!(v.hints[0].retiring && !v.hints[0].hidden);
+            v.click(A::Hide(0), w, cx);
+            v.hover = false;
+            v.reveal_queued_hints(cx);
+        }
+        if expired {
+            v.promote(0, cx).unwrap();
+        } else {
+            v.click(A::UndoHint, w, cx);
+        }
+        assert_eq!(visible(v).len(), usize::from(case == "unrelated"), "{case}");
+        if case != "unrelated" {
+            assert!(v.session.undone.is_none());
+            assert!(opportunities::pending(&v.topics).next().is_none());
+            v.topics = store::topics(&dir).unwrap();
+            assert_eq!(v.topics.memory["history"][0]["state"], "source_changed");
+            v.restore_hints();
+            v.promote(0, cx).unwrap();
+            v.change_hint(0, false, cx).unwrap();
+            assert!(visible(v).is_empty());
+        }
+    });
+    no_repeat(&f, cx);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}

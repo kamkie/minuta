@@ -2646,13 +2646,17 @@ impl Desktop {
         }
     }
     pub(super) fn change_hint(&mut self, index: usize, pin: bool, cx: &App) -> Result<()> {
-        if !pin {
-            self.session.undone = Some(A::Hide(index));
-        }
-        let ms = self.ms();
-        let Some(hint_id) = self.hints.get(index).map(|h| h.hint_id) else {
+        let Some(h) = self.hints.get(index) else {
             return Ok(());
         };
+        if h.hidden && opportunities::outdated(&self.topics, h) {
+            return Ok(());
+        }
+        if !pin {
+            self.session.undone = (!h.retiring).then_some(A::Hide(index));
+        }
+        let hint_id = h.hint_id;
+        let ms = self.ms();
         let mut preview = false;
         for run in self
             .session
@@ -2687,7 +2691,6 @@ impl Desktop {
                     }
                 }
             } else {
-                h.retiring = false;
                 h.hidden = !h.hidden;
             }
             if pin && h.pinned && h.topic.is_empty() {

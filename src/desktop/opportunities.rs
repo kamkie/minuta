@@ -32,6 +32,40 @@ pub(super) fn waiting(row: &Value) -> bool {
     matches!(stage(row), Some(Stage::Pending | Stage::Unaddressed))
 }
 
+// Expired hints can still be promoted and dismissed ones can be undone.
+// History outlives the live list, so invalidate these rows directly.
+pub(super) fn retire_hidden(
+    state: &mut store::MeetingTopics,
+    changed: &std::collections::BTreeSet<u64>,
+) -> bool {
+    let mut dirty = false;
+    let Some(rows) = state
+        .memory
+        .get_mut("history")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    for row in rows {
+        if matches!(stage(row), Some(Stage::Unaddressed | Stage::Dismissed))
+            && row["source_turn_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .any(|id| changed.contains(&id))
+        {
+            row["state"] = json!(Stage::SourceChanged);
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+pub(super) fn outdated(state: &store::MeetingTopics, h: &Hint) -> bool {
+    h.record.and_then(|i| history(state).get(i)).and_then(stage) == Some(Stage::SourceChanged)
+}
+
 // Keep the caption links local to history. An unchanged card can acquire
 // different sources without getting a new history row.
 fn save_sources(row: &mut Value, h: &Hint) {

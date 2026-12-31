@@ -671,7 +671,9 @@ impl Desktop {
             return;
         }
         delta.retire_after_reading = false;
-        let mut save = false;
+        let hidden_changed =
+            !changed.is_empty() && opportunities::retire_hidden(&mut self.topics, changed);
+        let mut withdrew_live = false;
         let mut pins_changed = false;
         for h in &mut self.hints {
             if h.hidden && !delta.queued.contains(&h.hint_id) {
@@ -711,16 +713,24 @@ impl Desktop {
                 {
                     delta.retry_requested_hint = true;
                 }
-                save = true;
+                withdrew_live = true;
             }
             cx.notify();
         }
-        if save {
+        if let Some(A::Hide(i) | A::Pin(i)) = &self.session.undone
+            && self
+                .hints
+                .get(*i)
+                .is_some_and(|h| opportunities::outdated(&self.topics, h))
+        {
+            self.session.undone = None;
+        }
+        if withdrew_live {
             self.schedule_hint_retry(HintRetry::Automatic);
         }
         let result = if pins_changed {
             self.persist_pins(cx)
-        } else if save {
+        } else if withdrew_live || hidden_changed {
             self.save_topics(cx)
         } else {
             return;
