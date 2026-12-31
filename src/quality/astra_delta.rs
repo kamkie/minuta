@@ -299,6 +299,8 @@ pub type Bill = Box<dyn Fn(&'static str, Charge) -> store::Result<()> + Send + S
 
 /// What outlives a connection. Both lanes of an agent session use one copy.
 pub struct Shared {
+    #[cfg(test)]
+    pub(super) replay: std::sync::Mutex<Vec<(std::time::Instant, Value)>>,
     pub(super) calls: mpsc::UnboundedSender<ToolRequest>,
     bill: Bill,
     // Usage stays here until it has been saved.
@@ -313,12 +315,22 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(super) fn record(&self, event: Value) {
+        self.replay
+            .lock()
+            .unwrap()
+            .push((std::time::Instant::now(), event));
+    }
+
     pub(super) fn new(
         summary: Vec<u8>,
         bill: Bill,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<ToolRequest>) {
         let (calls, receiver) = mpsc::unbounded_channel();
         let shared = Self {
+            #[cfg(test)]
+            replay: Default::default(),
             calls,
             bill,
             owed: Default::default(),
@@ -517,6 +529,18 @@ impl Connection {
     // Each report covers one model response. Price them separately, because a
     // long turn must not look like one long-context request.
     fn meter(&mut self, event: &Event) {
+        #[cfg(test)]
+        if event.params["threadId"] == self.thread
+            && (event.method == "thread/compacted"
+                || event.method == "item/completed"
+                    && event.params["item"]["type"] == "contextCompaction")
+        {
+            let turn = event.params["turnId"].as_str().or(self.turn.as_deref());
+            self.shared.record(
+                json!({"event":"compaction","task":self.mode,"method":event.method,
+                "thread":self.thread,"turn":turn,"item":event.params["item"]["id"]}),
+            );
+        }
         let Some(usage) = event
             .usage_delta
             .as_ref()
@@ -529,6 +553,9 @@ impl Connection {
             return;
         }
         self.context = next.input + next.output;
+        #[cfg(test)]
+        self.shared
+            .record(json!({"event":"usage","task":self.mode,"thread":self.thread,"turn":event.params["turnId"],"context":self.context,"charge":next}));
         self.unbilled = Some(match self.unbilled.take() {
             None => next,
             Some(sum) => Charge {
@@ -573,6 +600,8 @@ impl Connection {
             method if failed(method, p) => Err(astra_codex::failure(&p["error"])),
             "turn/started" if ours => {
                 self.turn = p["turn"]["id"].as_str().map(str::to_owned);
+                #[cfg(test)]
+                self.shared.record(json!({"event":"started","task":self.mode,"thread":self.thread,"turn":self.turn}));
                 Ok(false)
             }
             "turn/completed" if ours && self.turn.as_deref() == p["turn"]["id"].as_str() => {
@@ -604,6 +633,8 @@ impl Connection {
                 let sent = self.rpc.steer(&self.thread, &turn, input, context.as_ref());
                 let sent = timeout(SETTLE_TIMEOUT, sent).await;
                 let accepted = matches!(sent, Ok(Ok(())));
+                #[cfg(test)]
+                self.shared.record(json!({"event":"steer","accepted":accepted,"ids":turns.iter().map(|t| &t["turn_id"]).collect::<Vec<_>>()}));
                 if accepted && let Some(watch) = &self.watch {
                     watch.joined(turns);
                 }
@@ -624,7 +655,20 @@ impl Connection {
         self.reply = None;
         self.stopped = false;
         let pass = self.gate.open(&self.thread);
+        #[cfg(test)]
+        let batch = if self.mode == "corrections" {
+            let batch: Value =
+                serde_json::from_str(turn.input[0]["text"].as_str().unwrap()).unwrap();
+            json!({"audio":batch["audio_map"].as_array().into_iter().flatten().map(|c|&c["turn_id"]).collect::<Vec<_>>()})
+        } else if let Some(watch) = &self.watch {
+            watch.replay_batch()
+        } else {
+            Value::Null
+        };
         let started = self.rpc.start_turn(turn).await;
+        #[cfg(test)]
+        self.shared
+            .record(json!({"event":"start","task":self.mode,"ack":started.is_ok(),"thread":self.thread,"turn":started.as_ref().ok(),"batch":batch}));
         if matches!(started, Err(rpc::Fault::Server(_))) {
             // Nothing runs, so there is nothing to interrupt or bill.
             self.started = false;
@@ -705,6 +749,10 @@ impl Connection {
         let result = timeout(limit, self.turn(turn))
             .await
             .unwrap_or_else(|_| Err(astra_codex::deadline()));
+        #[cfg(test)]
+        self.shared
+            .record(json!({"event":"end","task":mode,"ok":result.is_ok(),"stopped":self.stopped,
+                "thread":self.thread,"turn":self.turn,"interrupted":self.stopped || result.is_err() && self.turn.is_some()}));
         result?;
         Ok(self
             .unbilled
@@ -979,6 +1027,16 @@ const GUIDANCE: &[&str] = &[
 ];
 
 impl Delta {
+    #[cfg(test)]
+    pub(crate) async fn finish_replay(&self) {
+        let session = self.state.lock().await.session.take();
+        if let Some(mut session) = session
+            && let Some(connection) = session.connection.take()
+        {
+            connection.close().await;
+        }
+    }
+
     pub fn new(
         tools: Vec<ToolSpec>,
         summary: Vec<u8>,
@@ -1109,6 +1167,9 @@ impl Delta {
             .filter_map(|r| r["turn_id"].as_u64())
             .collect::<Vec<_>>();
         state.reviewed.extend(&heard);
+        #[cfg(test)]
+        self.shared
+            .record(json!({"event":"accepted","task":"corrections","audio":heard}));
         if full {
             // Closing settles late usage in the background. What this thread
             // reviewed stays known, so the next one hears only new speech.

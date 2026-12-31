@@ -103,6 +103,8 @@ pub enum LiveInterruption {
 
 #[derive(Default)]
 struct Watched {
+    collect: bool,
+    staged: BTreeSet<u64>,
     requested: AgentOptions,
     search: WebSearch,
     activity: Option<(Activity, Instant)>,
@@ -118,6 +120,9 @@ struct Watched {
     // session gets clips. It never hears those it answered from text alone.
     texts: BTreeSet<u64>,
     listened: BTreeSet<u64>,
+    // Board coverage from a single-session reply can precede audio review.
+    // Keep that obligation even when the thread or the editor changes.
+    awaiting_audio: BTreeSet<u64>,
     // The running turn may carry clips. Set with the choice, because a turn
     // reads it only after it has begun.
     listening: bool,
@@ -127,7 +132,10 @@ struct Watched {
     // Captions that an accepted update answered.
     covered: Versions,
     audio_map: Vec<Value>,
+    review_clips: Vec<u64>,
     note_due: bool,
+    #[cfg(test)]
+    note_status: Option<String>,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -180,6 +188,15 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
+    pub(super) fn replay_batch(&self) -> Value {
+        let state = self.lock();
+        json!({"ids":state.asked.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),
+            "audio":state.audio_map.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),
+            "review_clips":state.review_clips,
+            "capabilities":state.settings.get("capabilities"),"note_due":state.note_due})
+    }
+
     fn lock(&self) -> MutexGuard<'_, Watched> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -245,9 +262,11 @@ impl Watch {
     }
 }
 
-/// Only the first two complete fields can affect the provisional display.
+/// The adaptive schema can preview the first field by itself. The usual
+/// schema needs both the board and hints, since cards can use board refs.
 /// Scan each byte once, leaving JSON syntax and field validation to serde.
 pub(super) struct LivePrefix {
+    hint_first: bool,
     config: Arc<Config>,
     revisions: Value,
     item: Option<String>,
@@ -260,8 +279,9 @@ pub(super) struct LivePrefix {
 }
 
 impl LivePrefix {
-    fn new(config: Arc<Config>, base: &Value) -> Self {
+    fn new(config: Arc<Config>, base: &Value, hint_first: bool) -> Self {
         Self {
+            hint_first,
             config,
             revisions: json!({"board_rev":base["board_rev"],"hint_rev":base["hint_rev"]}),
             item: None,
@@ -275,7 +295,8 @@ impl LivePrefix {
     }
 
     pub(super) fn observe(&mut self, method: &str, p: &Value) -> Option<Value> {
-        if self.arrays >= 2 {
+        let target = if self.hint_first { 1 } else { 2 };
+        if self.arrays >= target {
             return None;
         }
         let item = &p["item"];
@@ -318,7 +339,7 @@ impl LivePrefix {
                     self.depth = self.depth.saturating_sub(1);
                     if b == b']' && self.depth == 1 {
                         self.arrays += 1;
-                        if self.arrays == 2 {
+                        if self.arrays == target {
                             self.buffer.push_str(&delta[..=i]);
                             self.buffer.push('}');
                             return self.validated();
@@ -335,10 +356,15 @@ impl LivePrefix {
     fn validated(&mut self) -> Option<Value> {
         let mut value: Value = serde_json::from_str(&self.buffer).ok()?;
         let fields = value.as_object_mut()?;
+        let expected: &[&str] = if self.hint_first {
+            &["hint_ops"]
+        } else {
+            &["board_ops", "hint_ops"]
+        };
         if !fields
             .keys()
             .map(String::as_str)
-            .eq(["board_ops", "hint_ops"])
+            .eq(expected.iter().copied())
         {
             return None;
         }
@@ -413,6 +439,8 @@ pub struct AgentOptions {
 }
 
 pub struct Config {
+    /// Opt-in adaptive single session and its history compaction threshold.
+    pub adaptive_limit: Option<u64>,
     pub kind: AgentKind,
     pub options: AgentOptions,
     /// The user's context folder. Without one the thread opens in the
@@ -432,10 +460,14 @@ pub struct Config {
 
 #[derive(Default)]
 struct State {
+    injection_refused: bool,
     effective: AgentOptions,
     session: Option<Session>,
     // Clips the current thread holds. A replacement needs them again.
     heard: BTreeSet<u64>,
+    // Delivery survives an interrupted turn. Caption coverage alone (for
+    // example by a text steer) says nothing about review of a later clip.
+    unreviewed: BTreeSet<u64>,
     // Speech of earlier recordings, reviewed by the audio lane or answered
     // without attached audio. Its clips stay out of every thread of this
     // recording, whatever mode the user picks later.
@@ -598,6 +630,19 @@ fn conforms(value: &Value, schema: &Value) -> bool {
 }
 
 impl Config {
+    fn live_schema(&self) -> Value {
+        let all = &self.schema["properties"];
+        let properties = json!({
+            "hint_ops":all["hint_ops"],
+            "board_ops":all["board_ops"],
+            "transcript_ops":all["transcript_ops"],
+            "note_ops":all["note_ops"],
+            "collect":{"type":"boolean","description":"True for ongoing passive narration where the next few clips can be reviewed together. False when a prompt cue or follow-up may matter."}
+        });
+        let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    }
+
     /// A reply that follows the schema of this session exactly. Anything else
     /// is unusable as a whole, so none of it is applied.
     fn parse(&self, reply: &str, private_command: bool) -> Option<Value> {
@@ -711,6 +756,29 @@ fn guidance(all: &Value) -> Value {
 }
 
 impl State {
+    /// Ask about retained input on the same thread, even if its caption was
+    /// covered earlier. Hidden and muted captions are absent from spoken().
+    fn review_clips(&self, all: &[&Value], last: Option<u64>, message: &mut String) -> Vec<u64> {
+        if self.effective.audio != AgentAudio::Single || self.unreviewed.is_empty() {
+            return vec![];
+        }
+        let ids = all
+            .iter()
+            .filter(|t| last.is_none() || t["index"].as_u64() <= last)
+            .filter(|t| t["display_text"].is_null() || t["memory_edit"] == true)
+            .filter_map(|t| t["turn_id"].as_u64())
+            .filter(|id| self.unreviewed.contains(id) && !self.excluded.contains(id))
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            section(
+                message,
+                "Speech review",
+                "Check the captions in review_clips against their previously supplied audio by turn_id and correct any errors.",
+            );
+        }
+        ids
+    }
+
     async fn close(&mut self) {
         if let Some(mut session) = self.session.take()
             && let Some(connection) = session.connection.take()
@@ -978,15 +1046,109 @@ impl Agent {
         self.watch.lock().covered.keys().copied().collect()
     }
 
+    pub fn adaptive(&self) -> bool {
+        self.config.adaptive_limit.is_some()
+            && self.watch.lock().requested.audio == AgentAudio::Single
+    }
+
+    /// A cue may be needed on the very next caption unless the preceding
+    /// accepted update explicitly asked to listen to more narration.
+    pub fn collecting(&self, eligible: impl Fn(u64) -> bool) -> Option<BTreeSet<u64>> {
+        let mut watch = self.watch.lock();
+        watch.staged.retain(|id| eligible(*id));
+        watch.collect.then(|| watch.staged.clone())
+    }
+
+    /// Inject only between turns. Injecting into a running turn can produce
+    /// another assistant message and replace its structured reply. The state
+    /// lock also serializes private questions, settings changes and Stop.
+    pub async fn stage(&self, app: &App, dir: &Path, id: &str, turn: Value) {
+        if !self.try_stage(app, dir, id, turn).await {
+            self.watch.lock().collect = false;
+        }
+    }
+
+    async fn try_stage(&self, app: &App, dir: &Path, id: &str, turn: Value) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        if !self.adaptive()
+            || state.effective.audio != AgentAudio::Single
+            || state.closing
+            || state.injection_refused
+            || state.terminal.is_some()
+            || !self.watch.lock().collect
+        {
+            return false;
+        }
+        let known = state.heard.union(&state.excluded).copied().collect();
+        let pending = std::sync::atomic::AtomicBool::new(false);
+        let Ok((wav, map)) = prepare_clips(app, dir, id, &[turn], &known, &pending).await else {
+            return false;
+        };
+        let Some(clip) = map.first().and_then(|c| c["turn_id"].as_u64()) else {
+            return false;
+        };
+        if map.len() != 1 || !self.adaptive() {
+            return false;
+        }
+        let Some(connection) = state.connection() else {
+            return false;
+        };
+        let mut audio = audio_input(wav);
+        let item = json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":format!("### Speech clips\naudio_map: {}",json!(map))},
+            {"type":"input_audio","audio_url":audio["url"].take()}
+        ]});
+        let result = connection
+            .rpc
+            .inject_items(&connection.thread, vec![item])
+            .await;
+        #[cfg(test)]
+        self.shared
+            .record(json!({"event":"inject","ack":result.is_ok(),"audio":[clip]}));
+        if result.is_err() {
+            // Older servers can reject raw audio. Take the normal turn path
+            // with its usual transport error handling for this and later clips.
+            state.injection_refused = true;
+            return false;
+        }
+        state.heard.insert(clip);
+        state.unreviewed.insert(clip);
+        // The editor can take over before any reply. Only an accepted
+        // review transfers a clip to the set the editor skips.
+        self.watch.lock().staged.insert(clip);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_expired(&self, ids: &[u64]) {
+        self.shared.record(json!({"event":"expired","ids":ids}));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_events(&self) -> Vec<(std::time::Instant, Value)> {
+        std::mem::take(&mut *self.shared.replay.lock().unwrap())
+    }
+
     /// Captions the meeting thread answered without audio and will not hear.
     pub fn texts(&self) -> BTreeSet<u64> {
         self.watch.lock().texts.clone()
     }
 
-    /// Captions the meeting thread answered while it received the clips.
+    /// Clips reviewed by an accepted single-session update.
     pub fn listened(&self) -> BTreeSet<u64> {
         let state = self.watch.lock();
         state.listened.difference(&state.texts).copied().collect()
+    }
+
+    /// The new editor inherits prior work except for captions whose text
+    /// was answered in audio mode and whose clip still needs a review.
+    pub fn editor_seen(&self, covered: &BTreeSet<u64>) -> BTreeSet<u64> {
+        covered
+            .difference(&self.watch.lock().awaiting_audio)
+            .copied()
+            .collect()
     }
 
     /// Whether a turn under way may receive clips, even if the user has picked
@@ -1071,6 +1233,9 @@ impl Agent {
             if !state.audio_map.is_empty() {
                 signals["audio_map"] = json!(state.audio_map);
             }
+            if !state.review_clips.is_empty() {
+                signals["review_clips"] = json!(state.review_clips);
+            }
             let context = state_context(
                 &delta,
                 &cited,
@@ -1125,7 +1290,12 @@ impl Agent {
             && let Some(editor) = &self.editor
         {
             // The audio lane finishes its turn before this thread takes over.
-            state.excluded.extend(editor.release().await);
+            let reviewed = editor.release().await;
+            self.watch
+                .lock()
+                .awaiting_audio
+                .retain(|id| !reviewed.contains(id));
+            state.excluded.extend(reviewed);
         }
         if state.session.is_some() {
             if state.effective.web_search != options.web_search {
@@ -1184,11 +1354,14 @@ impl Agent {
         cwd: &Path,
     ) -> Result<(), Fault> {
         let requested = self.settle_options();
-        let instructions = if self.config.kind == AgentKind::Followup {
+        let mut instructions = if self.config.kind == AgentKind::Followup {
             FOLLOWUP_GUIDE.to_owned()
         } else {
             format!("{GUIDE}{CAPTIONS_GUIDE}{AUDIO_GUIDE}")
         };
+        if self.config.adaptive_limit.is_some() {
+            instructions.push_str("\nFor live batches whose schema includes collect, use that shorter format. Write hint_ops first so an immediately useful cue arrives early. Prefer an existing topic or subject for it. Send only material changes. Use empty arrays for unchanged parts. Focus on errors that change meaning, names, figures, assignments and commitments. Keep reasons concise. Consolidate related evidence in the next note review. Set collect for continued narration, clear it for conversation that calls for a quick response. Previously supplied speech clips are indexed by turn_id in their own message.");
+        }
         let options = ThreadOptions {
             model: MODEL,
             cwd,
@@ -1196,6 +1369,7 @@ impl Agent {
             instructions: &instructions,
             mode: ThreadMode::Agent {
                 kind: self.config.kind,
+                compact_at: self.config.adaptive_limit,
                 allowed_mcp: &[],
                 web_search: requested.web_search,
                 fast: requested.fast,
@@ -1244,9 +1418,12 @@ impl Agent {
             state.oriented = false;
             state.seeded = false;
             state.heard.clear();
+            state.unreviewed.clear();
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
+            watched.collect = false;
+            watched.staged.clear();
             watched.shown.clear();
             watched.covered.clear();
         }
@@ -1310,7 +1487,17 @@ impl Agent {
         let mut turn = connection.message(input);
         turn.effort = effort;
         turn.additional_context = context;
-        turn.output_schema = Some(self.config.schema.clone());
+        turn.output_schema = Some(
+            if attached
+                && self.config.adaptive_limit.is_some()
+                && mode == "memory"
+                && turn.additional_context.is_some()
+            {
+                self.config.live_schema()
+            } else {
+                self.config.schema.clone()
+            },
+        );
         let previous = connection.turn_id().map(str::to_owned);
         // A late notice can name the turn while an error settles.
         let begun = |connection: &Connection| {
@@ -1408,6 +1595,11 @@ impl Agent {
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
             own.extend(versions(&spoken(receipt.get("captions"))));
+            #[cfg(test)]
+            if field == "note_ops" {
+                self.watch.lock().note_status =
+                    Some(receipt["status"].as_str().unwrap_or("error").to_owned());
+            }
             let shown = if receipt["results"].is_array() {
                 receipt["results"].clone()
             } else {
@@ -1792,6 +1984,7 @@ impl Agent {
                 ),
             );
         }
+        let review = state.review_clips(&all, last, &mut message);
         if message.is_empty() && !map.is_empty() {
             section(
                 &mut message,
@@ -1827,6 +2020,9 @@ impl Agent {
         }
         let mut input = text(message);
         let mut signals = json!({"guidance":guidance(&extra.guidance)});
+        if !review.is_empty() {
+            signals["review_clips"] = json!(review);
+        }
         if !map.is_empty() {
             // A clip may arrive in a later batch than its caption.
             for clip in &mut map {
@@ -1859,12 +2055,18 @@ impl Agent {
             .iter()
             .filter_map(|clip| clip["turn_id"].as_u64())
             .collect::<Vec<_>>();
-        let preview = (extra.guidance["live_hints"] == true)
-            .then(|| LivePrefix::new(self.config.clone(), &delta["state"]));
+        let preview = (extra.guidance["live_hints"] == true).then(|| {
+            LivePrefix::new(
+                self.config.clone(),
+                &delta["state"],
+                self.config.adaptive_limit.is_some() && state.effective.audio == AgentAudio::Single,
+            )
+        });
         self.begin(
             &cited,
             &state.settings,
             map,
+            review,
             preview,
             delta["state"]["note_due"] != false,
         );
@@ -1880,7 +2082,9 @@ impl Agent {
                 },
             )
             .await;
-        if !state.started {
+        if state.started {
+            state.unreviewed.extend(&clips);
+        } else {
             // The clips never reached the thread. The retry sends them again.
             for id in &clips {
                 state.heard.remove(id);
@@ -1938,19 +2142,26 @@ impl Agent {
         cited: &[&Value],
         settings: &Map<String, Value>,
         audio_map: Vec<Value>,
+        review_clips: Vec<u64>,
         preview: Option<LivePrefix>,
         note_due: bool,
     ) {
         let mut watched = self.watch.lock();
         watched.activity = Some((Activity::Thinking, Instant::now()));
+        watched.collect = false;
         watched.interruption = None;
         watched.steered = false;
         watched.preview = preview;
         watched.note_due = note_due;
+        #[cfg(test)]
+        {
+            watched.note_status = None;
+        }
         watched.cancelled = false;
         watched.asked = cited.iter().map(|t| (*t).clone()).collect();
         watched.settings.clone_from(settings);
         watched.audio_map = audio_map;
+        watched.review_clips = review_clips;
     }
 
     fn bill(&self, mode: &'static str, charge: Option<&Charge>) {
@@ -1981,11 +2192,30 @@ impl Agent {
         };
         let (turn, reply) = match ended {
             Ended::Reply(turn, reply) if !cancelled => (turn, reply),
-            _ => return Ok(false),
+            _ => {
+                #[cfg(test)]
+                self.shared.record(json!({"event":"unanswered","task":mode,"cancelled":cancelled,"ids":asked.keys().collect::<Vec<_>>()}));
+                return Ok(false);
+            }
         };
-        let applied = match self.config.parse(&reply, false) {
+        let adaptive = self.config.adaptive_limit.is_some()
+            && state.effective.audio == AgentAudio::Single
+            && mode == "memory";
+        let parsed = if adaptive {
+            serde_json::from_str::<Value>(&reply)
+                .ok()
+                .filter(|v| conforms(v, &self.config.live_schema()))
+        } else {
+            self.config.parse(&reply, false)
+        };
+        let collect = parsed.as_ref().is_some_and(|v| v["collect"] == true);
+        let applied = match parsed {
             Some(update) => self.apply(state, &turn, &update, base, false).await,
             None => {
+                #[cfg(test)]
+                self.shared.record(
+                    json!({"event":"invalid","task":mode,"ids":asked.keys().collect::<Vec<_>>()}),
+                );
                 state.invalid = true;
                 Err(notes::Failure::Transient(
                     crate::i18n::tr(
@@ -1997,14 +2227,53 @@ impl Agent {
             }
         };
         let own = applied.inspect_err(|_| self.bill(mode, charge))?;
-        state.answered.extend(asked.keys());
+        // A text-only steer can answer a caption before its clip is sent.
+        // Keep it eligible beyond the recent text window in adaptive mode.
+        state.answered.extend(
+            asked
+                .keys()
+                .filter(|id| !adaptive || state.heard.contains(*id)),
+        );
         if state.effective.audio != AgentAudio::Single {
             state.excluded.extend(asked.keys());
         }
         let mut watched = self.watch.lock();
+        watched.collect = collect && !state.injection_refused;
+        let audio = watched
+            .audio_map
+            .iter()
+            .filter_map(|t| t["turn_id"].as_u64())
+            .chain(watched.review_clips.iter().copied())
+            .collect::<BTreeSet<_>>();
+        state.unreviewed.retain(|id| !audio.contains(id));
+        state.answered.extend(&audio);
+        #[cfg(test)]
+        let recovered = watched
+            .review_clips
+            .iter()
+            .filter(|id| !watched.staged.contains(id))
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        self.shared.record(
+            json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
+            "audio":audio,"recovered":recovered,
+            "note_due":watched.note_due,"note_status":watched.note_status,"collect":watched.collect}),
+        );
+        // Capacity belongs to one collection cycle. The thread retains
+        // delivery independently even if an injected row was since muted.
+        watched.staged.clear();
         if state.effective.audio == AgentAudio::Single {
-            watched.listened.extend(asked.keys());
+            for id in asked.keys() {
+                if !state.excluded.contains(id) && !watched.listened.contains(id) {
+                    watched.awaiting_audio.insert(*id);
+                }
+            }
+            watched.awaiting_audio.retain(|id| !audio.contains(id));
+            watched.listened.extend(audio);
         } else {
+            if state.effective.audio == AgentAudio::Off {
+                watched.awaiting_audio.retain(|id| !asked.contains_key(id));
+            }
             watched.texts.extend(asked.keys());
         }
         watched.covered.extend(asked);
@@ -2110,11 +2379,15 @@ impl Agent {
         cited.extend(&edited);
         cited.extend(&fresh);
         let mut signals = json!({"guidance":{"live_hints":false},"note_due":true});
+        let review = state.review_clips(&all, None, &mut message);
+        if !review.is_empty() {
+            signals["review_clips"] = json!(review);
+        }
         if !blank(&state.results) {
             signals["last_results"] = state.results.clone();
         }
         let context = state_context(delta, &cited, signals, &state.settings, json!({}));
-        self.begin(&cited, &state.settings, vec![], None, true);
+        self.begin(&cited, &state.settings, vec![], review, None, true);
         let (ended, charge) = self
             .run(
                 state,

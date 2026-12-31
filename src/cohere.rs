@@ -579,6 +579,29 @@ impl Phrase {
     }
 }
 
+/// Follow the same phrase boundaries while replaying packet activity without
+/// loading the recognizer. An eight-second boundary has no decoded sentence
+/// cut to carry over in a replay.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReplayActivity {
+    detector: live::Detector,
+    phrase: Phrase,
+}
+
+#[cfg(test)]
+impl ReplayActivity {
+    pub(crate) fn observe(&mut self, packet: &Packet) -> bool {
+        let speech = self
+            .detector
+            .speech(&packet.pcm, self.phrase.start.is_some());
+        if self.phrase.push(packet, speech, true) {
+            self.phrase = Phrase::default();
+        }
+        speech
+    }
+}
+
 pub async fn stream(
     source: usize,
     rx: &mut mpsc::Receiver<Packet>,
@@ -998,6 +1021,87 @@ mod tests {
             assert_eq!(sustained.push(&packet(n), true, true), n == 159);
         }
     }
+
+    #[tokio::test]
+    async fn local_agent_distinguishes_decoder_backlog_from_quiet_and_lost_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::default();
+        feed.lock().unwrap().connected[1] = true;
+        let (engine, _) = mock::engine(&feed, dir.path(), vec![(None, true)]);
+        // Hold the shared decoder as the other channel can do during a preview.
+        let busy = engine.slot.clone().lock_owned().await;
+        let (tx, mut rx) = mpsc::channel(64);
+        let driver = async {
+            let send = |n: u64, sample| {
+                tx.try_send(Packet {
+                    source: 1,
+                    ms: n * 50,
+                    pcm: vec![sample; 1200],
+                })
+                .unwrap();
+            };
+            let processed = async |expected| {
+                while feed.lock().unwrap().remote_processed != expected {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            for n in 0..20 {
+                send(n, 3000);
+            }
+            processed(Some(1000)).await;
+            // Another second of uninterrupted speech queues during the decode.
+            for n in 20..40 {
+                send(n, 3000);
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            {
+                let c = feed.lock().unwrap();
+                assert_eq!(
+                    (c.remote_processed, c.remote_speech_end),
+                    (Some(1000), Some(1000))
+                );
+                assert!(
+                    c.agent_speaking(2000),
+                    "queued speech should keep collection active"
+                );
+            }
+            drop(busy);
+            for n in 40..54 {
+                send(n, 0);
+            }
+            processed(Some(2700)).await;
+            assert!(feed.lock().unwrap().agent_speaking(3700));
+            send(54, 0);
+            processed(Some(2750)).await;
+            assert!(!feed.lock().unwrap().agent_speaking(3750));
+            send(55, 3000);
+            processed(Some(2800)).await;
+            {
+                let mut c = feed.lock().unwrap();
+                assert!(c.agent_speaking(3800));
+                c.connected[1] = false;
+                assert!(!c.agent_speaking(3800));
+                c.connected[1] = true;
+            }
+            // No packets while paused. The receiver expires even on a frozen
+            // recording clock, and the next voiced packet starts fresh.
+            processed(None).await;
+            assert!(!feed.lock().unwrap().agent_speaking(3800));
+            send(56, 3000);
+            processed(Some(2850)).await;
+            assert!(feed.lock().unwrap().agent_speaking(3850));
+            drop(tx);
+        };
+        timeout(Duration::from_secs(10), async {
+            let (result, ()) =
+                tokio::join!(stream(1, &mut rx, &feed, dir.path(), engine, true), driver);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(!feed.lock().unwrap().agent_speaking(3850));
+    }
+
     #[test]
     fn smart_turn_defers_analysis_without_hiding_text() {
         let dir = tempfile::tempdir().unwrap();

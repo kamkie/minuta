@@ -713,6 +713,7 @@ impl Health {
 
 #[derive(Default)]
 pub struct Captions {
+    pub(crate) agent_activity: Option<RemoteActivity>,
     pub preload: Option<crate::voices::Preload>,
     pub stable: [usize; 2],
     pub defer_turn: Option<u64>,
@@ -2000,6 +2001,64 @@ pub(crate) struct Detector {
     levels: VecDeque<u16>,
     weak: bool,
 }
+
+/// Packet activity for an adaptive agent using cloud transcription. Keep
+/// only the detector history and timing. Transcription can be backlogged.
+#[derive(Default)]
+pub(crate) struct RemoteActivity {
+    detector: Detector,
+    processed: Option<u64>,
+    voice_end: Option<u64>,
+}
+
+/// Match the local recognizer's 15 quiet packets. Silence never moves the
+/// last voiced edge, and the recording clock expires a stalled input.
+pub(crate) fn continuing_speech(now: u64, processed: Option<u64>, voice_end: Option<u64>) -> bool {
+    processed
+        .zip(voice_end)
+        .is_some_and(|(through, voiced)| voiced <= through && now.max(through) - voiced < 750)
+}
+
+impl RemoteActivity {
+    /// Return the raw packet decision separately from the end of speech.
+    pub(crate) fn observe(&mut self, packet: &Packet, adaptive: bool) -> bool {
+        if packet.source != 1 {
+            return false;
+        }
+        if self.processed.is_some_and(|end| end != packet.ms) {
+            *self = Self::default();
+        }
+        let speech = if adaptive {
+            self.detector.speech(
+                &packet.pcm,
+                self.processed.is_some() && self.processed == self.voice_end,
+            )
+        } else {
+            rms(&packet.pcm) > 115.
+        };
+        self.processed = Some(packet.ms + packet.pcm.len() as u64 / 24);
+        if speech {
+            self.voice_end = self.processed;
+        }
+        speech
+    }
+}
+
+impl Captions {
+    pub(crate) fn agent_speaking(&self, ms: u64) -> bool {
+        !self.private
+            && self.connected[1]
+            && self.health[1].failure.is_none()
+            && match &self.agent_activity {
+                Some(activity) => continuing_speech(ms, activity.processed, activity.voice_end),
+                // Cohere can be decoding while speech queues. Measure quiet
+                // on processed packets. Its receive timeout clears this clock.
+                None => self.remote_processed.is_some_and(|through| {
+                    continuing_speech(through, Some(through), self.remote_speech_end)
+                }),
+            }
+    }
+}
 impl Detector {
     pub(crate) fn speech(&mut self, pcm: &[i16], active: bool) -> bool {
         let rms = rms(pcm);
@@ -2325,6 +2384,7 @@ pub async fn run(
     let Incoming { packets: rx, clock } = incoming;
     feed.lock().unwrap().mute.tracked = teams.voice && reader.is_some();
     let offline = crate::cohere::local(&settings.borrow().model);
+    let adaptive = settings.borrow().adaptive;
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
     let mut voices = None;
@@ -2485,6 +2545,10 @@ pub async fn run(
                     }
                     if offline {
                         activity.observe(&p);
+                    } else if p.source == 1
+                        && let Some(activity) = &mut feed.lock().unwrap().agent_activity
+                    {
+                        activity.observe(&p, adaptive);
                     }
                     if voices_enabled && p.source == 1 {
                         voices

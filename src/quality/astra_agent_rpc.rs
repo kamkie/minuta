@@ -185,6 +185,7 @@ pub enum AgentKind {
 pub enum ThreadMode<'a> {
     Agent {
         kind: AgentKind,
+        compact_at: Option<u64>,
         allowed_mcp: &'a [&'a str],
         web_search: WebSearch,
         fast: bool,
@@ -522,6 +523,7 @@ impl Rpc {
         let policy = match &options.mode {
             ThreadMode::Agent {
                 kind,
+                compact_at,
                 allowed_mcp,
                 web_search,
                 fast,
@@ -537,6 +539,9 @@ impl Rpc {
                 // A nested features table replaces the launch-time overrides
                 // on Codex 0.180, re-enabling apps and plugins.
                 params["config"]["features.fast_mode"] = json!(true);
+                if let Some(limit) = compact_at {
+                    params["config"]["model_auto_compact_token_limit"] = json!(limit);
+                }
                 params["serviceTier"] = json!(fast.then_some("fast"));
                 params["config"]["web_search"] = json!(web_search);
                 if !disabled.is_empty() {

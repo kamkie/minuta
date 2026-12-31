@@ -43,6 +43,7 @@ struct Editor {
 
 #[derive(Default)]
 pub(super) struct AgentLive {
+    staging: bool,
     // Dropping the sender releases a final hint that arrived before the
     // desktop processed the steer acknowledgment.
     pub(super) steering: Option<tokio::sync::watch::Sender<()>>,
@@ -156,6 +157,7 @@ impl Desktop {
         let thread = self.session.codex_thread.clone()?;
         let config = AgentConfig {
             kind: AgentKind::Followup,
+            adaptive_limit: None,
             context_dir: thread.cwd.is_absolute().then(|| thread.cwd.clone()),
             name: thread.title.clone(),
             thread: Some(thread),
@@ -245,7 +247,10 @@ impl Desktop {
     }
 
     fn sync_editor(&mut self) {
-        if self.agent().is_some_and(Agent::running) {
+        let Some(agent) = self.agent().cloned() else {
+            return;
+        };
+        if agent.running() {
             return;
         }
         let enabled = self.needs_editor();
@@ -262,26 +267,25 @@ impl Desktop {
         // An update can finish between the switch and this call. Only the
         // agent knows which mode it ran in.
         let rest = editor.filter(|e| single && e.closing.is_none()).map(|e| {
-            let texts = self.agent().map(Agent::texts).unwrap_or_default();
+            let texts = agent.texts();
             self.unheard(e)
                 .map(|(_, id)| id)
                 .filter(|id| texts.contains(id))
                 .collect::<BTreeSet<_>>()
         });
-        let listened = self.agent().map(Agent::listened).unwrap_or_default();
         let Some(live) = self.session.drafts.agent.as_mut() else {
             return;
         };
         match &mut live.editor {
             None if enabled => {
                 live.editor = Some(Editor {
-                    seen: covered.clone(),
+                    seen: agent.editor_seen(covered),
                     ..Default::default()
                 });
             }
             Some(editor) if enabled => {
                 editor.closing = None;
-                editor.seen.extend(listened);
+                editor.seen.extend(agent.listened());
             }
             Some(editor) if single && !editor.off => {
                 editor.closing = editor.closing.take().or(rest);
@@ -298,6 +302,11 @@ impl Desktop {
     }
 
     pub(super) fn start_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let adaptive = std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref() == Ok("1");
+        self.start_agent_with(adaptive, w, cx);
+    }
+
+    fn start_agent_with(&mut self, adaptive: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.private_meeting() {
             return;
         }
@@ -310,6 +319,8 @@ impl Desktop {
             .map(|r| r.turn_id)
             .collect::<BTreeSet<_>>();
         let config = AgentConfig {
+            adaptive_limit: (adaptive && self.prefs.agent_audio == AgentAudio::Single)
+                .then_some(self.prefs.compact_at),
             kind: if self.prefs.agent_persist {
                 AgentKind::Persisted
             } else {
@@ -323,6 +334,14 @@ impl Desktop {
             thread: self.session.codex_thread.clone(),
             previous: previous.clone(),
         };
+        if config.adaptive_limit.is_some()
+            && let Some(session) = self.backend.recording.lock().unwrap().as_ref()
+            && session.meeting.id == id
+            && !session.meeting.private_meeting
+            && !crate::cohere::local(&session.settings.borrow().model)
+        {
+            session.feed.lock().unwrap().agent_activity = Some(Default::default());
+        }
         let summary = store::folder(&self.backend.root, &id)
             .and_then(|dir| store::saved_summary(&dir))
             .unwrap_or_default();
@@ -337,6 +356,91 @@ impl Desktop {
             }),
             ..Default::default()
         });
+    }
+
+    /// Collect up to two adjacent clips without generating another response.
+    /// A speech boundary, missing VAD, local input or a ready batch flushes
+    /// immediately. The normal cursor stays put until a reply is applied.
+    pub(super) fn collect_speech(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let s = &self.session;
+        if s.stopping
+            || s.urgent
+            || s.deferred_question
+            || s.hint_requested
+            || s.direction_pending
+            || s.retry_analysis_at.is_some()
+            || s.qa_due.is_some()
+            || s.refresh_board
+            || !self.streams.is_empty()
+            || self.meter["agent_speaking"] != true
+        {
+            return false;
+        }
+        if s.drafts.agent.as_ref().is_some_and(|a| a.staging) {
+            return true;
+        }
+        let Some(agent) = self.agent().cloned() else {
+            return false;
+        };
+        let Some(staged) = agent.collecting(|id| {
+            self.turns.iter().zip(self.lines.iter()).any(|(r, l)| {
+                r.turn_id == id
+                    && !r.hidden()
+                    && !r.private_audio
+                    && !live::muted_line(l)
+                    && r.manual_edit.is_none()
+                    && r.correction.is_none()
+                    && r.visible() == r.evidence_text()
+            })
+        }) else {
+            return false;
+        };
+        let mut waiting =
+            self.turns
+                .iter()
+                .zip(self.lines.iter())
+                .enumerate()
+                .filter(|(_, (r, l))| {
+                    !r.hidden()
+                        && !r.private_audio
+                        && !live::muted_line(l)
+                        && !s.drafts.covered.contains(&r.turn_id)
+                        && !staged.contains(&r.turn_id)
+                });
+        let Some((i, (_, line))) = waiting.next() else {
+            return !staged.is_empty();
+        };
+        if staged.len() >= 2 || waiting.next().is_some() || actions::split_line(line).1 == "Ja" {
+            return false;
+        }
+        let Some(id) = self.id.clone() else {
+            return false;
+        };
+        let Some(turn) = assistant::turns(&self.transcript, &self.turns[..=i], i).pop() else {
+            return false;
+        };
+        self.session.drafts.agent.as_mut().unwrap().staging = true;
+        let generation = self.generation;
+        self.task(
+            w,
+            cx,
+            move |b| async move {
+                let dir = store::folder(&b.root, &id)?;
+                agent.stage(&b, &dir, &id, turn).await;
+                Ok(())
+            },
+            move |v, result, _, _| {
+                if v.generation == generation
+                    && let Some(live) = &mut v.session.drafts.agent
+                {
+                    live.staging = false;
+                    if let Err(e) = result {
+                        v.message = e;
+                    }
+                }
+            },
+        );
+        true
     }
 
     /// Open the thread right away, so it has a name and knows its folder
@@ -582,6 +686,8 @@ impl Desktop {
                 cx.notify();
             }
             self.log_fields(json!({"kind":"agent_audio_expired","unheard":unheard}));
+            #[cfg(test)]
+            agent.replay_expired(&unheard);
             return running;
         }
         if editor.running {

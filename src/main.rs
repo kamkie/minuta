@@ -862,6 +862,7 @@ impl Sample {
             "defer_turn",
             "remote_speech_end",
             "remote_processed",
+            "agent_speaking",
             // Comes only with a new transcript.
             "suggestions",
         ];
@@ -915,6 +916,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<Sample> {
         "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,
         "remote_speech_end":c.remote_speech_end.map(|t|t+c.offset_ms),
         "remote_processed":c.remote_processed.map(|t|t+c.offset_ms),
+        "agent_speaking":c.agent_speaking(elapsed),
         "revision":c.revision,"interrupted":c.interrupted(),"preview":c.preview()
     });
     Some(Sample { status, transcript })
@@ -923,6 +925,9 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<Sample> {
 fn pause(app: &App, paused: bool) {
     if let Some(s) = app.recording.lock().unwrap().as_ref() {
         s.recorder.pause(paused);
+        if let Some(activity) = &mut s.feed.lock().unwrap().agent_activity {
+            *activity = Default::default();
+        }
         if !paused {
             let elapsed = s.recorder.elapsed_ms();
             s.feed.lock().unwrap().voices.resumed(elapsed);
