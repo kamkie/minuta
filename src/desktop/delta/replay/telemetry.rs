@@ -19,6 +19,7 @@ use std::{
 #[derive(Default)]
 struct Queue {
     pending: BTreeMap<u64, u64>,
+    retired: BTreeMap<u64, u64>,
     samples: Vec<(u64, u64, u64)>,
 }
 
@@ -32,6 +33,22 @@ fn stats(mut values: Vec<u64>) -> Value {
 }
 
 impl Queue {
+    fn visibility(&mut self, id: u64, hidden: bool) {
+        let (from, to) = if hidden {
+            (&mut self.pending, &mut self.retired)
+        } else {
+            (&mut self.retired, &mut self.pending)
+        };
+        if let Some(at) = from.remove(&id) {
+            to.insert(id, at);
+        }
+    }
+
+    fn accepted(&mut self, id: u64) {
+        self.pending.remove(&id);
+        self.retired.remove(&id);
+    }
+
     fn sample(&mut self, now: u64, live: bool) -> Value {
         let age = self
             .pending
@@ -54,7 +71,7 @@ impl Queue {
             json!({"count":stats(samples.clone().map(|x|x.1).collect()),"oldest_ms":stats(samples.map(|x|x.2).collect())})
         };
         json!({"live":section(0,end),"quarters":(0..4).map(|i|section(i*end/4,(i+1)*end/4)).collect::<Vec<_>>(),
-            "remaining":self.pending.keys().collect::<Vec<_>>()})
+            "remaining":self.pending.keys().collect::<Vec<_>>(),"retired":self.retired.keys().collect::<Vec<_>>()})
     }
 }
 
@@ -168,10 +185,10 @@ impl Trace {
             }
             Some("accepted") => {
                 for id in ids(&event["audio"]) {
-                    self.audio.pending.remove(&id);
+                    self.audio.accepted(id);
                 }
                 for id in ids(&event["ids"]) {
-                    self.board.pending.remove(&id);
+                    self.board.accepted(id);
                 }
                 // A note review concerns all previously answered speech, even
                 // when the model chooses to leave the existing sections alone.
@@ -212,7 +229,17 @@ impl Trace {
                 && (r.visible() != text || r.hidden() != *hidden)
             {
                 *text = r.visible().to_owned();
+                let changed = *hidden != r.hidden();
                 *hidden = r.hidden();
+                if changed {
+                    for queue in [&mut self.board, &mut self.audio, &mut self.note] {
+                        queue.visibility(r.turn_id, r.hidden());
+                    }
+                    self.write(
+                        now,
+                        json!({"event":if r.hidden(){"retired"}else{"restored"},"id":r.turn_id}),
+                    );
+                }
                 self.write(
                     now,
                     json!({"event":"edit","id":r.turn_id,"text":r.visible(),"hidden":r.hidden()}),
@@ -286,6 +313,28 @@ impl Trace {
             live.abs_diff(duration) <= 1000,
             "recording clock was off by over a second"
         );
+    }
+}
+
+#[test]
+fn editor_resegment_retires_unanswered_work_and_restores_its_original_age() {
+    let [mut board, mut audio, mut note] = [(); 3].map(|_| Queue::default());
+    for q in [&mut board, &mut audio, &mut note] {
+        q.pending.insert(2, 450);
+    }
+    // The editor emptied the second row before the board received it.
+    for q in [&mut board, &mut audio, &mut note] {
+        q.visibility(2, true);
+        assert_eq!(q.sample(2000, true)["count"], 0);
+        assert_eq!(q.summary(2000)["retired"], json!([2]));
+    }
+    audio.accepted(2);
+    for q in [&mut board, &mut audio, &mut note] {
+        q.visibility(2, false);
+    }
+    assert_eq!(audio.sample(3000, true)["count"], 0);
+    for q in [&mut board, &mut note] {
+        assert_eq!(q.sample(3000, true)["oldest_ms"], 2550);
     }
 }
 
