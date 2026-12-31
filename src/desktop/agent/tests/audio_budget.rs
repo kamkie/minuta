@@ -145,6 +145,10 @@ impl Peer {
     async fn renew(&mut self, editor: bool) {
         let p = self.respond("thread/unsubscribe", json!({})).await;
         assert_eq!(p["threadId"], "a");
+        self.successor(editor).await;
+    }
+
+    async fn successor(&mut self, editor: bool) {
         if editor {
             self.respond(
                 "account/read",
@@ -188,7 +192,8 @@ impl Peer {
 #[gpui_kit::test]
 fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppContext) {
     for action in [
-        "normal", "timeout", "refused", "saved", "stop", "request", "direct", "note",
+        "normal", "timeout", "refused", "saved", "stop", "during", "after", "request", "direct",
+        "note",
     ] {
         let saved = action == "saved";
         let (Recording { f, dir, context }, agent) =
@@ -196,8 +201,15 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
         capture(&dir);
         // Priority defers a one-byte crossing, up to the hard limit.
         let defer = matches!(action, "request" | "direct" | "note");
-        agent.set_audio_budget(2 * CLIP - usize::from(defer));
+        agent.set_audio_budget(if action == "normal" {
+            3 * CLIP - 1
+        } else {
+            2 * CLIP - usize::from(defer)
+        });
         let mut server = attach(&f, &agent, context.path());
+        let stopping = matches!(action, "stop" | "during" | "after");
+        let (released, boundary) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
         let script = f.rt.spawn(async move {
             if saved {
                 server.persist().await;
@@ -232,7 +244,12 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
             } else {
                 server.answer("second", &update(json!({})), 200).await;
             }
-            if !saved {
+            if action == "during" {
+                server.respond("thread/unsubscribe", json!({})).await;
+                released.send(()).unwrap();
+                wait.await.unwrap();
+                server.successor(false).await;
+            } else if !saved {
                 server.renew(false).await;
             }
             let ids: &[u64] = if action == "timeout" { &[2, 3] } else { &[3] };
@@ -252,9 +269,7 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
             } else {
                 server.complete_on_b("last", Some(reply)).await;
             }
-            if action == "stop"
-                && let Some(req) = server.receive().await
-            {
+            if stopping && let Some(req) = server.receive().await {
                 assert_eq!(req["method"], "turn/start");
                 assert!(clips(&req["params"]).is_empty());
                 server
@@ -286,7 +301,22 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
             } else {
                 update_now(&f, cx);
             }
+            if action == "during" && count == 3 {
+                f.until(cx, |_| !boundary.is_empty());
+                f.rt.block_on(boundary).unwrap();
+                act(&f, cx, |v, _, _| {
+                    v.recording = false;
+                    v.end_after = true;
+                    v.session.finishing = true;
+                });
+                resume.send(()).unwrap();
+                f.finish(cx);
+                break;
+            }
             f.until(cx, idle);
+            if action == "after" && count == 3 {
+                stop(&f, cx);
+            }
             if action == "refused" && count == 2 {
                 act(&f, cx, |v, _, _| v.session.refresh_board = true);
                 update_now(&f, cx);
@@ -307,12 +337,20 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
         assert_eq!(rotations.len(), usize::from(!saved));
         if !saved {
             let event = &rotations[0].1;
+            assert_eq!(
+                event["reason"],
+                if action == "normal" {
+                    "audio_budget"
+                } else {
+                    "audio_hard_limit"
+                }
+            );
             assert_eq!(event["audio_bytes"], 2 * CLIP);
             assert_eq!(event["next_bytes"], CLIP);
             assert_eq!(event["previous_thread"], "a");
             assert_eq!(event["thread"], "b");
         }
-        if action == "stop" {
+        if stopping {
             let doc = store::document(&dir).unwrap();
             assert!(doc.transcript.contains("Monday"), "{}", doc.transcript);
             let (overview, details) = store::note_parts(&doc.summary);
