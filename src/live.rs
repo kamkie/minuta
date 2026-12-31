@@ -122,9 +122,9 @@ impl MuteHistory {
             .is_some_and(|d| !d.ranges.iter().all(|&(a, b)| self.inside(a, b)))
     }
     /// Whether a sample shows how the microphone was set up to this point, or
-    /// none is expected.
+    /// none is expected. The clock of a sample is the start of the last packet.
     pub(crate) fn settled(&self, end: u64) -> bool {
-        self.state.is_none() || self.sampled >= end
+        self.state.is_none() || self.sampled.saturating_add(50) >= end
     }
     /// Whether this audio should not share a Gemini session with the audio already
     /// sent. A later answer could not be told apart. Audio from the moment a mute
@@ -222,6 +222,13 @@ impl MuteHistory {
         }
         ranges
     }
+}
+/// Place a mute sample on the recording clock, which stands still while recording
+/// is paused. A sample taken then describes the end of the last packet.
+fn sampled_at(stamp: u64, arrived: std::time::Instant, at: std::time::Instant) -> u64 {
+    let since = at.saturating_duration_since(arrived).as_millis() as u64;
+    let before = arrived.saturating_duration_since(at).as_millis() as u64;
+    (stamp + since.min(50)).saturating_sub(before)
 }
 const LABELS: [&str; 2] = ["Ja", "Rozmówcy"];
 
@@ -896,7 +903,7 @@ impl Captions {
             .mute
             .doubts
             .get(&start)
-            .is_some_and(|d| d.ranges.iter().any(|&(a, b)| self.mute.awaits(a, b)))
+            .is_some_and(|d| !d.ranges.iter().all(|r| self.mute.settled(r.1)))
     }
     pub(crate) fn mic_label(&self, start: u64) -> &str {
         if let Some(label) = self.mute.labels.get(&start) {
@@ -2224,6 +2231,7 @@ pub async fn run(
     let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
     let mut stamp = 0u64;
+    let mut arrived = std::time::Instant::now();
     let offline = crate::cohere::local(&settings.borrow().model);
     let activity = crate::whisper::Activity::default();
     let voices_enabled = settings.borrow().voices;
@@ -2364,8 +2372,8 @@ pub async fn run(
             let mut c = feed.lock().unwrap();
             let updated = teams.voice && {
                 let sample = reader.microphone();
-                let age = sample.map_or(0, |(at, _)| at.elapsed().as_millis() as u64);
-                c.observe_mute(stamp.saturating_sub(age), sample)
+                let ms = sample.map_or(stamp, |(at, _)| sampled_at(stamp, arrived, at));
+                c.observe_mute(ms, sample)
             };
             if c.panel_update(rows, stamp) || updated {
                 c.checkpoint(&dir);
@@ -2375,6 +2383,7 @@ pub async fn run(
             match rx.try_recv() {
                 Ok(p) => {
                     stamp = p.ms;
+                    arrived = std::time::Instant::now();
                     if p.source == 0 && rms(&p.pcm) > 115. {
                         let mut c = feed.lock().unwrap();
                         if c.mute.state != Some(true) {

@@ -3020,6 +3020,8 @@ async fn delayed_gemini_answers_keep_the_time_speaker_and_mute_of_their_speech()
             }
             c.mute
                 .observe(6050, Some((read + Duration::from_millis(5), false)));
+            c.mute
+                .observe(10_000, Some((read + Duration::from_millis(6), false)));
         }
         for (ms, text) in [(2000, "Question?"), (7000, "Answer?")] {
             complete(&take.feed, take.dir.path(), 1, ms, text).unwrap();
@@ -3142,6 +3144,15 @@ async fn queued_speech_without_an_answer_is_reported_after_stop() {
 // true source of every caption. Room noise stays below 20. With `only`, all other
 // audio goes unanswered.
 async fn leveled(only: i16, interims: bool) -> (String, tokio::task::JoinHandle<()>) {
+    // An answer takes a moment.
+    leveled_after(only, interims, if only == 0 { 0 } else { 200 }).await
+}
+
+async fn leveled_after(
+    only: i16,
+    interims: bool,
+    delay: u64,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("ws://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -3165,10 +3176,7 @@ async fn leveled(only: i16, interims: bool) -> (String, tokio::task::JoinHandle<
                     if input["audioStreamEnd"] != true || level < 20 {
                         continue;
                     }
-                    if only != 0 {
-                        // An answer takes a moment.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     for part in ["one", "two"] {
                         let text = format!("Level {level} {part}");
                         let kinds = ["interimInputTranscription", "inputTranscription"];
@@ -3349,6 +3357,144 @@ async fn faint_speech_never_passes_for_the_other_side_of_a_mute() {
     futures_util::future::join_all(runs).await;
 }
 
+// A word can be as short as a click.
+#[tokio::test]
+async fn a_short_word_never_passes_for_the_other_side_of_a_mute_after_stop() {
+    let mut runs = vec![];
+    for length in [50, 100, 150] {
+        for first in [true, false] {
+            for (noise, level) in [(0, 2000), (0, 30), (8, 2000)] {
+                runs.push(async move {
+                    let take = Take::new("gemini-transcribe-live-1");
+                    let (address, server) = leveled(level, true).await;
+                    let muted = if first { (0, 2400) } else { (2400, 9000) };
+                    let phrases = [(800, 800 + length, level), (3200, 4200, 4000)];
+                    record(&take, address, &phrases, 2, (noise, muted, 300, true)).await;
+                    server.abort();
+                    let case = format!("{length} {first} {noise} {level}");
+                    assert_eq!(treated(&take, level), [(true, true, false); 2], "{case}");
+                });
+            }
+        }
+    }
+    futures_util::future::join_all(runs).await;
+}
+
+// The answer comes 1.2 s after the audio, whether or not a mute changed.
+#[tokio::test]
+async fn a_late_answer_to_faint_speech_survives_a_mute_change_and_stop() {
+    let mut runs = vec![];
+    for (muted, stop, treatment) in [
+        ((0, 2400), false, (true, true, false)),
+        ((2400, 9000), false, (false, false, false)),
+        ((0, 2400), true, (true, true, false)),
+        ((2400, 9000), true, (true, true, false)),
+        // No change.
+        ((0, 9000), true, (true, true, true)),
+        ((9000, 12000), true, (false, false, false)),
+    ] {
+        for noise in [0, 8] {
+            runs.push(async move {
+                let take = Take::new("gemini-transcribe-live-1");
+                let (address, server) = leveled_after(30, false, 1200).await;
+                let phrases = [(800, 1800, 30), (3200, 4200, 8)];
+                record(&take, address, &phrases, 2, (noise, muted, 0, stop)).await;
+                server.abort();
+                let rows = treated(&take, 30);
+                let case = format!("{muted:?} {noise} {stop}");
+                assert_eq!(rows.len(), 2, "{case}");
+                for row in rows {
+                    assert_eq!(row.0, treatment.0, "{case}");
+                    assert!(row.1 >= treatment.1, "{case}");
+                    // Whether the mute ended before the answer depends on the noise.
+                    assert!(row.2 == treatment.2 || muted.0 == 0 && !stop, "{case}");
+                }
+            });
+        }
+    }
+    futures_util::future::join_all(runs).await;
+}
+
+// The answer beats the mute samples. Nothing may be shown or saved as ordinary
+// speech until a sample covers it.
+#[tokio::test]
+async fn a_live_caption_waits_for_the_mute_sample_that_covers_it() {
+    for (from, treatment) in [
+        (2400, (true, true, false)),
+        (1500, (true, true, true)),
+        (9000, (false, false, false)),
+    ] {
+        let take = Take::new("gemini-transcribe-live-1");
+        let (address, server) = leveled(0, true).await;
+        let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
+        let (dial, _, _) = dialer(vec![Ok(address)], None);
+        let (_updates, settings) = tokio::sync::watch::channel(take.settings.clone());
+        let ws = dial(take.settings.clone(), 0).await.unwrap();
+        let (dir, read) = (take.dir.path(), std::time::Instant::now());
+        let sample = |ms: u64| {
+            let mut c = take.feed.lock().unwrap();
+            if c.observe_mute(ms, Some((read + Duration::from_millis(ms), ms >= from))) {
+                c.checkpoint(dir);
+            }
+        };
+        let run = crate::gemini::stream(ws, 0, &mut rx, &take.feed, dir, settings, &dial);
+        let feed = async {
+            for ms in (0..=3150).step_by(50) {
+                if ms % 300 == 0 && ms <= 2100 {
+                    sample(ms);
+                }
+                let loud = (2450..2700).contains(&ms);
+                tx.try_send(Packet {
+                    source: 0,
+                    ms,
+                    pcm: vec![if loud { 3000 } else { 0 }; 1200],
+                })
+                .unwrap();
+            }
+            for ms in [2400, 2700] {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert!(treated(&take, 3000).is_empty(), "{from}");
+                let c = take.feed.lock().unwrap();
+                assert!(meeting_speech(&c.transcript()).is_empty());
+                assert!(c.turns().is_empty() && c.next_muted(&Default::default()).is_none());
+                let saved = std::fs::read_to_string(dir.join("turns.json"));
+                assert!(!saved.unwrap_or_default().contains("Level"));
+                drop(c);
+                sample(ms);
+            }
+            let rows = treated(&take, 3000);
+            assert_eq!(rows, [treatment; 2], "{from}");
+            let c = take.feed.lock().unwrap();
+            assert_eq!(meeting_speech(&c.transcript()).is_empty(), treatment.0);
+            drop(c);
+            drop(tx);
+        };
+        let (result, ()) = tokio::join!(run, feed);
+        result.unwrap();
+        server.abort();
+    }
+}
+
+// No packets arrive during a pause, but a caption must not wait for them.
+#[test]
+fn a_mute_sample_during_a_pause_covers_the_last_packet() {
+    let arrived = std::time::Instant::now() + Duration::from_secs(10);
+    let ms = Duration::from_millis;
+    assert_eq!(sampled_at(5000, arrived, arrived - ms(700)), 4300);
+    assert_eq!(sampled_at(5000, arrived, arrived + ms(20)), 5020);
+    assert_eq!(sampled_at(5000, arrived, arrived + ms(9000)), 5050);
+    for muted in [false, true] {
+        // Muting after the pause began does not touch what was said before.
+        let mut history = MuteHistory::default();
+        history.observe(4300, Some((arrived - ms(700), false)));
+        assert!(!history.settled(5050));
+        let at = arrived + ms(700);
+        history.observe(sampled_at(5000, arrived, at), Some((at, muted)));
+        assert!(history.settled(5050));
+        assert!(!history.touches(4000, 5050));
+    }
+}
+
 // Room noise is sent on both sides of every mute and must not hide anything.
 #[tokio::test]
 async fn room_noise_does_not_hide_ordinary_speech_or_commands_around_a_mute() {
@@ -3386,6 +3532,7 @@ async fn queued_mute_changes_open_separate_gemini_sessions() {
             }
             let at = read + Duration::from_millis(6300);
             c.observe_mute(6300, Some((at, false)));
+            c.observe_mute(10_000, Some((at + Duration::from_secs(4), false)));
         }
         let (tx, mut rx) = mpsc::channel(LANE_PACKETS);
         for ms in (0..10_000).step_by(50) {
