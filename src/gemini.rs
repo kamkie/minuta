@@ -650,13 +650,19 @@ async fn drain(
     // Queued audio may have been sent moments ago. Give its answers more time,
     // within the limit after Stop.
     let last = audio.turns.iter().filter_map(|t| t.expires).max();
-    let last = last.unwrap_or(now);
+    let mut last = last.unwrap_or(now);
+    // Speech can also be too faint to have been detected.
+    let faint = stopped && audio.faint && audio.behind(now);
+    if faint {
+        last = last.max(audio.heard.unwrap_or(now) + GRACE);
+    }
     let deadline = (now + Duration::from_secs(6)).max(last.min(now + Duration::from_secs(12)));
     loop {
-        let owed = audio
-            .turns
-            .iter()
-            .any(|t| t.queued && t.voiced > CLICK_FRAMES);
+        let owed = faint
+            || audio
+                .turns
+                .iter()
+                .any(|t| t.queued && t.voiced > CLICK_FRAMES);
         let until = if audio.interim {
             deadline
         } else if owed {

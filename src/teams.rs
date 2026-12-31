@@ -118,7 +118,9 @@ impl Snapshot {
         self.read = read;
         self.status = status;
         if self.readings.len() == READINGS {
+            // What is dropped may have been a mute.
             self.readings.pop_front();
+            self.readings[0] = Reading::Stale;
         }
         self.readings.push_back(Reading::Taken {
             read,
@@ -226,6 +228,8 @@ tokio::task_local! {
     /// Replaces Teams in a recording. Each entry is how long a reading takes in ms
     /// and its value. The last one repeats.
     pub(crate) static SCRIPT: Vec<(u64, Option<bool>)>;
+    /// Every reading that was really taken, whether or not the recording used it.
+    pub(crate) static TAKEN: Arc<Mutex<Vec<Reading>>>;
 }
 
 #[cfg(test)]
@@ -233,12 +237,18 @@ fn watch_script(script: Vec<(u64, Option<bool>)>) -> Watcher {
     let (tx, rx) = mpsc::channel();
     let data = Arc::new(Mutex::new(Snapshot::new()));
     let shared = data.clone();
+    let log = TAKEN.try_with(Clone::clone).unwrap_or_default();
     thread::spawn(move || {
         let mut next = 0;
         follow(&shared, &rx, || {
             let (ms, muted) = script[next.min(script.len() - 1)];
             next += 1;
+            let read = Instant::now();
             thread::sleep(Duration::from_millis(ms));
+            let done = Instant::now();
+            log.lock()
+                .unwrap()
+                .push(Reading::Taken { read, done, muted });
             (1, Status::NoPanel, vec![], muted)
         });
     });
@@ -898,6 +908,16 @@ mod tests {
         assert_eq!(s.take_readings(), []);
         s.completed = ago(1900);
         assert_eq!(s.take_readings(), [Reading::Stale]);
+        // A recording that looks too late learns that something is missing.
+        s.completed = Instant::now();
+        for _ in 0..=READINGS {
+            s.update(Instant::now(), 1, Status::NoPanel, vec![]);
+        }
+        let readings = s.take_readings();
+        assert_eq!(readings.len(), READINGS);
+        assert_eq!(readings[0], Reading::Stale);
+        assert!(!readings[1..].contains(&Reading::Stale));
+        s.completed = ago(1900);
         // Without a reader there is nothing to wait for.
         s.status = Status::Error;
         let last = s.take_readings();
