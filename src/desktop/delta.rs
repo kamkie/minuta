@@ -318,6 +318,7 @@ impl Desktop {
         let skipped = self
             .agent()
             .is_some_and(crate::quality::Agent::take_skipped);
+        let answered = self.agent().map(crate::quality::Agent::covered);
         let now = self.ms();
         let end = rows.len();
         let Some(delta) = &mut self.session.drafts.delta else {
@@ -335,7 +336,7 @@ impl Desktop {
         }
         // A concurrent audio edit can invalidate the note snapshot even
         // though the main lane has finished processing these physical turns.
-        for id in ids {
+        for id in ids.chain(answered.into_iter().flatten()) {
             delta.skipped.remove(&id);
             self.session.drafts.covered.insert(id);
         }
