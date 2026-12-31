@@ -1,6 +1,6 @@
 //! Timeline identity is the original source and quote, independent of the
 //! current caption grouping or a later change to the transcript index.
-use crate::store::{Kind, Topic};
+use crate::store::{Highlight, Kind, Topic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -24,7 +24,7 @@ pub(super) fn append(row: &mut Value, incoming: &Value) -> Vec<Value> {
     added
 }
 
-pub(super) fn undo_shared(rows: &mut [Value], shared: &Value) {
+fn undo_shared(rows: &mut [Value], shared: &Value) {
     for delta in shared.as_array().into_iter().flatten() {
         let Some(row) = rows.iter_mut().find(|row| same(row, delta)) else {
             continue;
@@ -73,10 +73,11 @@ fn proof(row: &Value) -> Value {
 /// A split or Undo already moved the current entries. Take their earlier
 /// readings by ID, even when those were backed by a different quotation.
 /// Legacy strings have no reliable owner and stay with the original topic.
-pub(super) fn take(
+fn take(
     source: &mut Topic,
-    target: &Topic,
     ids: &BTreeMap<String, String>,
+    current: impl Fn(&Value) -> bool,
+    keep: impl Fn(&Value) -> bool,
 ) -> Vec<Value> {
     let mut moved = Vec::new();
     let mut rows = source
@@ -105,7 +106,7 @@ pub(super) fn take(
                 row.as_object_mut().unwrap().remove("revisions");
             }
         }
-        if versions.is_empty() && !cited(target, row) {
+        if versions.is_empty() && !current(row) {
             return true;
         }
         let mut copy = proof(row);
@@ -113,7 +114,7 @@ pub(super) fn take(
             copy["revisions"] = Value::Array(versions);
         }
         insert(&mut moved, copy);
-        cited(source, row) || row["revisions"].is_array()
+        cited(source, row) || row["revisions"].is_array() || keep(row)
     });
     if source
         .fields
@@ -127,7 +128,7 @@ pub(super) fn take(
     moved
 }
 
-pub(super) fn anchor(topic: &mut Topic, rows: &[Value]) {
+fn anchor(topic: &mut Topic, rows: &[Value]) {
     if let Some(row) = rows.iter().rev().find(|row| cited(topic, row)) {
         topic.fields.insert("evidence".into(), proof(row));
         topic.quote = row["quote"].as_str().unwrap_or_default().into();
@@ -150,7 +151,86 @@ pub(in crate::desktop) fn split(source: &mut Topic, target: &mut Topic) {
         .filter(|h| !h.entry_id.is_empty())
         .map(|h| (h.entry_id.clone(), h.entry_id.clone()))
         .collect();
-    let rows = take(source, target, &ids);
+    let rows = take(source, &ids, |row| cited(target, row), |_| false);
     anchor(target, &rows);
     target.fields.insert("timeline".into(), Value::Array(rows));
+}
+
+/// A split or retraction after a merge must not resurrect the snapshot's
+/// old readings when the user undoes the merge.
+pub(super) fn discard(source: &mut Topic, gone: &[Highlight]) {
+    let ids = gone
+        .iter()
+        .map(|h| (h.entry_id.clone(), h.entry_id.clone()))
+        .collect();
+    take(
+        source,
+        &ids,
+        |row| {
+            gone.iter()
+                .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
+        },
+        |_| false,
+    );
+    source.fields.remove("summary");
+}
+
+pub(super) fn restore(
+    source: &mut Topic,
+    dest: &mut Topic,
+    entry: &Value,
+    returned: &BTreeMap<String, String>,
+) {
+    let mut rows = dest
+        .fields
+        .get_mut("timeline")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    undo_shared(&mut rows, &entry["shared"]);
+    // The source snapshot already has these readings. Strip the imported
+    // versions before transferring revisions recorded since the merge.
+    undo_shared(&mut rows, &entry["evidence"]);
+    let imported = |row: &Value| {
+        entry["evidence"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| same(v, row)))
+    };
+    rows.retain(|row| !imported(row) || cited(dest, row) || row["revisions"].is_array());
+    dest.fields.insert("timeline".into(), Value::Array(rows));
+    if returned.is_empty() {
+        return;
+    }
+    let current = |row: &Value| {
+        source.related.iter().any(|h| {
+            row["turn_id"] == h.turn_id
+                && row["quote"] == h.quote
+                && returned.values().any(|id| *id == h.entry_id)
+        })
+    };
+    let moved = take(dest, returned, current, |row| {
+        entry["shared"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| same(v, row)))
+    });
+    let mut restored = source
+        .fields
+        .get_mut("timeline")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    for row in moved {
+        insert(&mut restored, row);
+    }
+    restored.sort_by_key(|row| row["index"].as_u64());
+    if source
+        .fields
+        .get("evidence")
+        .is_none_or(|e| !cited(source, e))
+    {
+        anchor(source, &restored);
+    }
+    source
+        .fields
+        .insert("timeline".into(), Value::Array(restored));
 }

@@ -220,7 +220,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         }
         if let Some(row) = timeline.iter_mut().find(|r| history::same(r, &item)) {
             let added = history::append(row, &item);
-            if !added.is_empty() {
+            if !evidence.iter().any(|e| history::same(e, &item)) {
                 shared.push(
                     json!({"turn_id":item["turn_id"],"quote":item["quote"],"revisions":added}),
                 );
@@ -335,6 +335,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         dest.title = previous.to_owned();
     }
     let mut gone = Vec::new();
+    let mut returned = BTreeMap::new();
     for key in entry["facts"].as_array().into_iter().flatten() {
         if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
             gone.extend(key[0].as_u64().map(|n| n as usize));
@@ -351,9 +352,18 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 .as_u64()
                 .and_then(|n| source.related.get_mut(n as usize))
             {
+                if fact.text != original.text
+                    || fact.turn_id != original.turn_id
+                    || fact.quote != original.quote
+                {
+                    source.fields.remove("summary");
+                }
+                returned.insert(fact.entry_id.clone(), original.entry_id.clone());
                 fact.entry_id.clone_from(&original.entry_id);
                 *original = fact;
             }
+        } else {
+            gone.extend(key[0].as_u64().map(|n| n as usize));
         }
     }
     for q in entry["questions"].as_array().into_iter().flatten() {
@@ -394,7 +404,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let mut kept = Vec::new();
     for (i, h) in std::mem::take(&mut source.related).into_iter().enumerate() {
         if gone.contains(&i) {
-            facts.push(h.entry_id);
+            facts.push(h);
         } else {
             kept.push(h);
         }
@@ -403,19 +413,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     if !gone.is_empty() || !elsewhere.is_empty() {
         conversation::sync_questions(&mut source);
     }
-    if let Some(rows) = dest
-        .fields
-        .get_mut("timeline")
-        .and_then(Value::as_array_mut)
-    {
-        history::undo_shared(rows, &entry["shared"]);
-        rows.retain(|v| {
-            !entry["evidence"].as_array().is_some_and(|list| {
-                list.iter()
-                    .any(|e| e["turn_id"] == v["turn_id"] && e["quote"] == v["quote"])
-            })
-        });
+    if !facts.is_empty() {
+        history::discard(&mut source, &facts);
     }
+    history::restore(&mut source, dest, &entry, &returned);
     if entry["reopened"] == true
         && dest.fields.get("manual") != Some(&Value::Bool(true))
         && conversation::open(dest)
@@ -432,7 +433,8 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
     // An older merge into this topic refers to the same entries by its IDs.
-    moved_out(&mut board.memory, &from, &facts, &elsewhere);
+    let ids = facts.into_iter().map(|h| h.entry_id).collect::<Vec<_>>();
+    moved_out(&mut board.memory, &from, &ids, &elsewhere);
     for prior in entry["completed"].as_array().into_iter().flatten() {
         if let Some(i) = prior["index"].as_u64()
             && let Some(h) = board.memory["history"].get_mut(i as usize)

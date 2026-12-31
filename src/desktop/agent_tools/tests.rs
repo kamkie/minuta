@@ -1133,6 +1133,78 @@ fn delta_stale_question_cannot_replace_a_revised_fact() {
     assert_eq!(live.topic(&ids[1]).related[0].text, revised);
 }
 
+#[gpui_kit::test]
+fn topic_history_merge_undo_restores_the_corrected_fact_and_its_sources(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::desktop::{
+        A,
+        tests::{Fixture, ID},
+    };
+    use gpui_kit::test::TestWindowExt;
+    let mut live = aligned(&["A beam", "A gate", "Cut in 941", "Actually 943"]);
+    let created = live.board(json!([
+        {"op":"create_topic","title":"Timber"},
+        {"op":"create_topic","title":"Site"}
+    ]));
+    let [timber, site] = [0, 1].map(|i| created["results"][i]["topic_id"].as_str().unwrap());
+    let id = live.fact(timber, 1, "beam", "Age unknown");
+    live.fact(site, 2, "gate", "East gate");
+    let change = |topic: &str, entry: &str, turn, year| {
+        json!({"op":"add_fact","topic_id":topic,"kind":"observation",
+        "turn_id":turn,"text":format!("Beam {year}"),"quote":year,"replaces_entry_id":entry})
+    };
+    let reply = live.board(json!([change(timber,&id,3,"941"),
+        {"op":"update_topic","topic_id":timber,"summary":"Beam 941"},
+        {"op":"merge_topics","source_topic_ids":[timber],"target_topic_id":site}]));
+    assert_eq!(statuses(&reply), ["ok", "ok", "ok"], "{reply}");
+    let merged = live.topic(site).related[1].entry_id.clone();
+    assert_ne!(merged, id);
+    let reply = live.board(json!([change(site, &merged, 4, "943")]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let f = Fixture::new(cx, false);
+    f.resize(cx, 1360., 1080.);
+    let dir = cx.update(|cx| f.entity().read(cx).backend.root.join(ID));
+    crate::store::recover_transcript(&dir, &live.transcript).unwrap();
+    crate::store::save_turns(&dir, &live.rows).unwrap();
+    crate::store::save_topics(&dir, &live.topics).unwrap();
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+    });
+    f.until(cx, |v| v.pending == 0);
+    f.run(cx, |_, w, cx| {
+        w.click("UndoMerge", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("topic-fact-0-0").label(), Some("Beam 943"));
+        w.click("TopicHistory(0)", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("topic-0/earlier-3-0").label(),
+            Some("Earlier version · Beam 941")
+        );
+        assert_eq!(
+            w.find("topic-0/fact-0/TurnEvidence(4)").label(),
+            Some("Show in transcript 00:03")
+        );
+    });
+    live.topics = crate::store::topics(&dir).unwrap();
+    let restored = live.topic(timber);
+    assert_eq!(restored.related[0].entry_id, id);
+    assert_eq!(restored.related[0].text, "Beam 943");
+    assert!(!restored.fields.contains_key("summary"));
+    assert_eq!(restored.fields["evidence"]["turn_id"], 4);
+    assert_eq!(restored.quote, "943");
+    let rows = restored.fields["timeline"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, old) in rows.iter().zip(["Age unknown", "Beam 941"]) {
+        assert_eq!(row["revisions"], json!([{"entry_id":id,"text":old}]));
+    }
+    assert_eq!(rows[2]["quote"], "943");
+    let retained = live.topic(site).fields["timeline"].as_array().unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0]["quote"], "gate");
+}
+
 #[test]
 fn topic_history_split_moves_only_the_named_revisions_and_keeps_one_anchor() {
     let mut live = aligned(&["Beam at the gate", "Cut in 943"]);
