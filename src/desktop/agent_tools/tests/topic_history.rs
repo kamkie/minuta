@@ -691,6 +691,35 @@ fn rephrase_across_different_turns_stays_with_its_question_on_undo_and_split() {
 }
 
 #[test]
+fn legacy_projected_answer_is_identified_by_its_value_and_shared_citation() {
+    // Recorded with 01c6f91. Opening the third question changed the intent,
+    // while the card still showed the second answer.
+    for (i, surviving, removed) in [(0, "Hill Fort", "941"), (1, "941", "Hill Fort")] {
+        let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Who?"]);
+        live.topics = serde_json::from_str(include_str!("legacy_answer.json")).unwrap();
+        reload_and_export(&mut live);
+        let card = &live.topics.topics[0];
+        assert_eq!(card.fields["intent"], "owner");
+        assert_eq!(card.detail, "Hill Fort");
+        let id = card.questions[i].question_id.clone();
+        apply(
+            &mut live,
+            json!({"op":"update_question","question_id":id,"state":"open"}),
+        );
+        let notes = reload_and_export(&mut live);
+        let card = &live.topics.topics[0];
+        assert!(card.questions[i].pending() && card.questions[2].pending());
+        assert_eq!(card.questions[1 - i].known, surviving);
+        assert_eq!(card.fields["intent"], card.questions[1 - i].intent);
+        assert_eq!(card.detail, surviving);
+        assert_eq!(card.fields["known"], surviving);
+        assert_eq!(card.fields["evidence"]["turn_id"], 2);
+        assert!(notes.contains(&format!("  - {surviving}")), "{notes}");
+        assert!(!notes.contains(&format!("  - {removed}")), "{notes}");
+    }
+}
+
+#[test]
 fn withdrawn_then_reconfirmed_answer_reaches_both_aliases() {
     for i in [0usize, 1] {
         for reask in [false, true] {

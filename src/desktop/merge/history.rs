@@ -116,6 +116,26 @@ pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
     }
 }
 
+// Older boards could record a later question's intent without replacing
+// the answer on the card. Use intent only to break ties on the same value.
+fn projected_answer(topic: &Topic) -> Option<usize> {
+    let evidence = topic.fields.get("evidence")?;
+    topic
+        .questions
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| {
+            q.answer.as_ref().is_some_and(|proof| same(proof, evidence))
+                && topic
+                    .fields
+                    .get("known")
+                    .is_none_or(|value| *value == q.known)
+                && topic.detail == detail(q)
+        })
+        .max_by_key(|(_, q)| topic.fields.get("intent").is_some_and(|id| *id == q.intent))
+        .map(|(i, _)| i)
+}
+
 pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
     remember_answer(topic, n);
     let q = &topic.questions[n];
@@ -134,8 +154,8 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
                 .as_ref()
                 .is_some_and(|proof| same(proof, answer))
     }) {
-        if topic.fields.get("intent").is_some_and(|id| *id == q.intent) {
-            project_answer(topic, i);
+        if let Some(owner) = projected_answer(topic) {
+            project_answer(topic, if owner == n { i } else { owner });
         }
         return;
     }
@@ -202,18 +222,27 @@ pub(super) fn folded_fact(
 }
 
 pub(super) fn answer_fields(topic: &Topic) -> Value {
-    let owner = topic.questions.iter().find(|q| {
-        !q.question_id.is_empty()
-            && topic.fields.get("intent").is_some_and(|id| *id == q.intent)
-            && topic
-                .fields
-                .get("evidence")
-                .is_some_and(|e| answers(std::slice::from_ref(q), e))
-    });
-    json!({"question_id":owner.map(|q| &q.question_id),
-        "known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
-        "intent":topic.fields.get("intent"),"detail":topic.detail,"evidence":topic.fields.get("evidence"),
-        "quote":topic.quote,"kind":topic.fields.get("kind")})
+    let owner = projected_answer(topic)
+        .map(|i| &topic.questions[i])
+        .or_else(|| {
+            topic.questions.iter().find(|q| {
+                topic.fields.get("intent").is_some_and(|id| *id == q.intent)
+                    && topic
+                        .fields
+                        .get("evidence")
+                        .is_some_and(|e| answers(std::slice::from_ref(q), e))
+            })
+        });
+    json!({
+        "question_id": owner.map(|q| &q.question_id).filter(|id| !id.is_empty()),
+        "known": topic.fields.get("known"),
+        "gaps": topic.fields.get("gaps"),
+        "intent": owner.map(|q| json!(q.intent)).or_else(|| topic.fields.get("intent").cloned()),
+        "detail": topic.detail,
+        "evidence": topic.fields.get("evidence"),
+        "quote": topic.quote,
+        "kind": topic.fields.get("kind")
+    })
 }
 
 pub(super) fn same_content(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
@@ -281,18 +310,24 @@ fn project_answer(topic: &mut Topic, i: usize) {
 }
 
 pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuestion) {
+    let owner = projected_answer(source);
     let old = std::mem::replace(&mut source.questions[i], current);
     let q = &source.questions[i];
     if same_answer(&old, q) {
         return;
     }
     source.fields.remove("summary");
-    if !old.intent.is_empty()
-        && source
-            .fields
-            .get("intent")
-            .is_some_and(|intent| *intent == old.intent)
-    {
+    let owns_card = match owner {
+        Some(index) => index == i,
+        None => {
+            !old.intent.is_empty()
+                && source
+                    .fields
+                    .get("intent")
+                    .is_some_and(|id| *id == old.intent)
+        }
+    };
+    if owns_card {
         project_answer(source, i);
     }
 }

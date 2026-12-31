@@ -1,0 +1,145 @@
+{
+  "goal": "",
+  "topics": [
+    {
+      "title": "Timber",
+      "status": "open",
+      "related": [
+        {
+          "entry_id": "e1-0",
+          "kind": "question",
+          "text": "When?",
+          "turn_id": 1,
+          "quote": "When and where?"
+        },
+        {
+          "entry_id": "e1-1",
+          "kind": "question",
+          "text": "Where?",
+          "turn_id": 1,
+          "quote": "When and where?"
+        },
+        {
+          "entry_id": "e3-2",
+          "kind": "question",
+          "text": "Who?",
+          "turn_id": 3,
+          "quote": "Who?"
+        }
+      ],
+      "questions": [
+        {
+          "question_id": "q-1",
+          "intent": "year",
+          "text": "When?",
+          "sources": [
+            {
+              "turn_id": 1,
+              "quote": "When and where?",
+              "time": "00:00",
+              "speaker": "Ada",
+              "index": 0
+            }
+          ],
+          "state": "answered",
+          "known": "941",
+          "answer": {
+            "turn_id": 2,
+            "quote": "In 941 at Hill Fort",
+            "time": "00:01",
+            "speaker": "Ada",
+            "index": 1
+          }
+        },
+        {
+          "question_id": "q-2",
+          "intent": "site",
+          "text": "Where?",
+          "sources": [
+            {
+              "turn_id": 1,
+              "quote": "When and where?",
+              "time": "00:00",
+              "speaker": "Ada",
+              "index": 0
+            }
+          ],
+          "state": "answered",
+          "known": "Hill Fort",
+          "answer": {
+            "turn_id": 2,
+            "quote": "In 941 at Hill Fort",
+            "time": "00:01",
+            "speaker": "Ada",
+            "index": 1
+          }
+        },
+        {
+          "question_id": "q-3",
+          "intent": "owner",
+          "text": "Who?",
+          "sources": [
+            {
+              "turn_id": 3,
+              "quote": "Who?",
+              "time": "00:02",
+              "speaker": "Ada",
+              "index": 2
+            }
+          ],
+          "state": "open"
+        }
+      ],
+      "detail": "Hill Fort",
+      "quote": "In 941 at Hill Fort",
+      "id": "item-1",
+      "automatic_title": true,
+      "intent": "owner",
+      "timeline": [
+        {
+          "turn_id": 1,
+          "quote": "When and where?",
+          "time": "00:00",
+          "speaker": "Ada",
+          "index": 0
+        },
+        {
+          "turn_id": 2,
+          "quote": "In 941 at Hill Fort",
+          "time": "00:01",
+          "speaker": "Ada",
+          "index": 1
+        },
+        {
+          "turn_id": 3,
+          "quote": "Who?",
+          "time": "00:02",
+          "speaker": "Ada",
+          "index": 2
+        }
+      ],
+      "next_entry": 3,
+      "progress": "partial",
+      "evidence": {
+        "turn_id": 2,
+        "quote": "In 941 at Hill Fort",
+        "time": "00:01",
+        "speaker": "Ada",
+        "index": 1
+      },
+      "kind": "observation",
+      "known": "Hill Fort",
+      "gaps": []
+    },
+    {
+      "title": "Site",
+      "status": "open",
+      "id": "item-2",
+      "automatic_title": true
+    }
+  ],
+  "memory": {
+    "phase": "discussion",
+    "next_question": 4
+  }
+}
