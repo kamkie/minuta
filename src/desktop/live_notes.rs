@@ -358,6 +358,7 @@ impl Desktop {
             .child(div().flex_1())
             .when(ai && self.ui.no_hints, |h| {
                 h.child(self.analysis_status(cx))
+                    .children(self.header_stop(cx))
             })
             .child(
                 self.control(

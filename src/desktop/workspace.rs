@@ -111,6 +111,8 @@ pub(super) struct MeetingSession {
     pub audio_checks: crate::quality::AudioChecks,
     pub verification: crate::quality::Background,
     pub verification_due: u64,
+    /// Start of the oldest clip the background check still owes.
+    pub verification_from: Option<u64>,
     pub recheck_batch: Vec<u64>,
     pub recheck_fallback: std::collections::VecDeque<Vec<u64>>,
     pub repair_rechecks: std::collections::VecDeque<u64>,
@@ -174,6 +176,7 @@ pub(super) struct Workspace {
     pub no_notes: bool,
     pub notes: live_notes::NotesView,
     pub folded: bool,
+    pub metrics_collapsed: bool,
     pub width: f32,
     pub tool_share: f32,
     pub handle: Option<Split>,
@@ -527,6 +530,7 @@ impl Desktop {
             A::TrackNote | A::TrackHighlight(_) => self.track_note(action, w, cx),
             A::Fold if !self.analysis_enabled() || self.ui.no_hints => self.ui.no_notes = true,
             A::Fold => self.ui.folded = !self.ui.folded,
+            A::FoldMetrics => self.ui.metrics_collapsed = !self.ui.metrics_collapsed,
             A::ShowWhy => self.session.why = !self.session.why,
             A::UndoHint => {
                 if let Some(undo) = self.session.undone.take() {

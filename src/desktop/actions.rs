@@ -128,6 +128,7 @@ pub(super) enum UiAction {
     HideHints,
     HideNotes,
     Fold,
+    FoldMetrics,
     ToggleNotes(NotesSection),
     TrackNote,
     TrackHighlight(usize),
@@ -851,8 +852,7 @@ impl Desktop {
 
         self.last_analysis.clear();
         self.meter = json!({});
-        self.peaks.fill(0.);
-        self.meter_width.fill(0.);
+        self.reset_levels();
         self.update_captions(String::new(), vec![], cx);
         self.list.set_follow_mode(FollowMode::Tail);
         for k in [
@@ -968,10 +968,11 @@ impl Desktop {
             ..Default::default()
         };
         self.last_analysis.clone_from(&self.transcript);
-        self.session
-            .drafts
-            .covered
-            .extend(self.turns.iter().map(|r| r.turn_id));
+        // Earlier recordings of this meeting owe no lane anything.
+        let drafts = &mut self.session.drafts;
+        for lane in [&mut drafts.covered, &mut drafts.noted, &mut drafts.drafted] {
+            lane.extend(self.turns.iter().map(|r| r.turn_id));
+        }
         self.session.drafts.next_after(self.ms());
     }
 
@@ -1078,6 +1079,7 @@ impl Desktop {
                     v.devices.active = active;
                     v.devices.reset_retry();
                     v.last_signal = [v.ms(); 2];
+                    v.reset_levels();
                     v.review = Value::Null;
                     v.session.inspect_pending = false;
                     v.list.set_follow_mode(FollowMode::Tail);
@@ -1331,17 +1333,7 @@ impl Desktop {
                         if v.session.urgent {
                             v.automate(Duration::ZERO, w, cx);
                         }
-                        let mut peak = 0f32;
-                        for i in 0..2 {
-                            let level = v.level(i);
-                            v.meter_width[i] = super::meeting::meter_width(level, v.meter_width[i]);
-                            if level > 0.001 {
-                                v.last_signal[i] = v.ms();
-                            }
-                            peak = peak.max(level);
-                        }
-                        v.peaks.rotate_left(1);
-                        v.peaks[91] = peak.sqrt();
+                        v.sample_levels();
                     }
                 },
             );

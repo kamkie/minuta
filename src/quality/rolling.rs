@@ -96,6 +96,16 @@ impl Rolling {
         });
     }
 
+    /// Meeting time of the oldest speech without a pass. None once the worker
+    /// has stopped, for example when the quota ran out.
+    pub fn lane(&self, c: &Captions, file: &str, elapsed: u64) -> Option<Option<u64>> {
+        if self.worker.is_finished() {
+            return None;
+        }
+        let waiting = collect(c, file, elapsed, 1).unwrap_or_default();
+        Some(waiting.first().map(|t| t.start))
+    }
+
     pub async fn finish(self) -> Result<()> {
         self.drain(std::time::Duration::from_secs(15)).await
     }
@@ -207,10 +217,14 @@ fn defer(c: &mut Captions, chunk: &[Turn]) {
 }
 
 pub(in crate::quality) fn snapshot(c: &Captions, file: &str, through: u64) -> Result<Vec<Turn>> {
+    collect(c, file, through, usize::MAX)
+}
+
+fn collect(c: &Captions, file: &str, through: u64, limit: usize) -> Result<Vec<Turn>> {
     let mut turns = Vec::new();
     let mut ends = [0; 2];
     for (&(start, source), &(end, voiced)) in &c.spans {
-        if start >= through {
+        if start >= through || turns.len() >= limit {
             break;
         }
         if source > 1 || start < ends[source] || end < start {
@@ -594,6 +608,30 @@ mod tests {
             .await
             .unwrap();
         assert!(handle.is_finished());
+    }
+
+    #[tokio::test]
+    async fn rolling_lane_follows_unchecked_speech_until_the_worker_stops() {
+        let (clock, _rx) = watch::channel(0);
+        let lane = Rolling {
+            clock,
+            worker: tokio::spawn(std::future::pending()),
+        };
+        let mut c = captions();
+        let start = |c: &Captions, ms| lane.lane(c, "audio-2.wav", ms);
+        assert_eq!(start(&c, 0), Some(None));
+        assert_eq!(start(&c, 40_000), Some(Some(50_000)));
+        let dir = tempfile::tempdir().unwrap();
+        let batch = snapshot(&c, "audio-2.wav", PERIOD - SETTLE).unwrap();
+        let readings = vec![reading("one"), reading("two")];
+        merge(&mut c, dir.path(), batch, readings);
+        assert_eq!(start(&c, 10_000), Some(None));
+        assert_eq!(start(&c, 40_000), Some(Some(64_000)));
+        lane.worker.abort();
+        while !lane.worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(start(&c, 40_000), None);
     }
 
     #[tokio::test]

@@ -12,6 +12,9 @@ pub(super) struct Drafts {
     pub updated_ms: Option<u64>,
     // Physical turns processed for lag. Note freshness is tracked separately.
     pub covered: std::collections::BTreeSet<u64>,
+    // The same for updates that refreshed live notes, and for text drafts.
+    pub noted: std::collections::BTreeSet<u64>,
+    pub drafted: std::collections::BTreeSet<u64>,
     pub writing: bool,
     pub listener: Option<crate::quality::Listener>,
     /// Tool-driven Astra Live. None uses full snapshots.
@@ -121,10 +124,15 @@ impl Desktop {
             .collect::<Vec<_>>()
             .join("\n");
         let speech = notes::speech(&prefix, &self.turns[..end]);
+        let ids = self.turns[..end]
+            .iter()
+            .map(|t| t.turn_id)
+            .collect::<Vec<_>>();
         let state = &mut self.session.drafts;
         let (previous, part) = notes::Draft::resume(state.ready.as_ref(), &speech);
         if part.trim().is_empty() {
             state.next = ms + 15_000;
+            state.drafted.extend(ids);
             return;
         }
         let part = part.to_owned();
@@ -213,6 +221,7 @@ impl Desktop {
                         let current = notes::speech(&v.transcript, &v.turns);
                         if draft.tail(&current).is_some() {
                             drafts.ready = Some(draft);
+                            drafts.drafted.extend(ids);
                         }
                         true
                     }

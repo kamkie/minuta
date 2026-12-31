@@ -20,7 +20,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
     GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
-    Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic,
+    Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic, MicOff, VolumeX,
     SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
@@ -45,7 +45,7 @@ pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
         localized_format!(lang, "{}m {}s", "{}m {}s", seconds / 60, seconds % 60)
     };
     match pending {
-        None => localized_format!(lang, "Audio {duration} behind", "Audio {duration} w tyle"),
+        None => localized_format!(lang, "{duration} behind", "{duration} w tyle"),
         Some(1) => localized_format!(
             lang,
             "{duration} behind · 1 turn",
@@ -56,6 +56,23 @@ pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
             "{duration} behind · {n} turns",
             "{duration} w tyle · {n} wyp."
         ),
+    }
+}
+
+/// The short form for a pill: "Topics: 22s · 3t".
+pub(super) fn lane_label(name: &str, seconds: u64, turns: Option<usize>) -> String {
+    let lang = crate::i18n::current();
+    if seconds == 0 && turns.unwrap_or_default() == 0 {
+        return format!("{name}: {}", t("Caught up"));
+    }
+    let time = if seconds < 60 {
+        localized_format!(lang, "{seconds}s", "{seconds} s")
+    } else {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    };
+    match turns {
+        None => format!("{name}: {time}"),
+        Some(n) => localized_format!(lang, "{name}: {time} · {n}t", "{name}: {time} · {n} wyp."),
     }
 }
 
@@ -518,9 +535,7 @@ pub(super) fn t(key: &str) -> &str {
         "Gemini transcription uses the first 1,000 terms added. The remaining terms stay in your vocabulary." => {
             "Transkrypcja Gemini korzysta z pierwszych 1000 dodanych pojęć. Pozostałe są nadal w słowniku."
         }
-        "Show live costs, response times and audio levels" => {
-            "Pokazuj na żywo koszty, czasy i poziomy dźwięku"
-        }
+        "Show live costs and analysis lag" => "Pokazuj na żywo koszty i opóźnienie analizy",
         "On demand" => "Na żądanie",
         "Restore defaults" => "Przywróć domyślną instrukcję",
         "Use the latest question and answer in hints" => {
@@ -545,7 +560,6 @@ pub(super) fn t(key: &str) -> &str {
         "Search or enter a model ID" => "Szukaj modelu lub wpisz ID",
         "Paused" => "Wstrzymano",
         "Recording" => "Nagrywanie",
-        "Waiting for mic signal" => "Czekam na sygnał mikrofonu",
         "No microphone signal yet. Check that your microphone is on." => {
             "Brak sygnału z mikrofonu. Sprawdź, czy mikrofon jest włączony."
         }

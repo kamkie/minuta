@@ -874,7 +874,7 @@ impl Desktop {
     pub(super) fn prompts(&self, cx: &Context<Self>) -> Div {
         let mut d = column().gap_2().flex_shrink_0().child(self.toggle(
             Flag::Metrics,
-            t("Show live costs, response times and audio levels"),
+            t("Show live costs and analysis lag"),
             self.prefs.metrics,
             cx,
         ));

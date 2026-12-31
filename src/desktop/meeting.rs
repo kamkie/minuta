@@ -8,7 +8,7 @@ pub(super) fn meter_width(peak: f32, previous: f32) -> f32 {
     level.max(previous - 0.1).clamp(0., 1.)
 }
 
-fn caption_ms(row: &store::TranscriptTurn, line: &str) -> Option<u64> {
+pub(super) fn caption_ms(row: &store::TranscriptTurn, line: &str) -> Option<u64> {
     if let Some(span) = row.span {
         return Some(span.start);
     }
@@ -51,6 +51,12 @@ pub(super) fn overlaps(rows: &[store::TranscriptTurn]) -> Vec<Option<(u64, u64)>
     groups
 }
 
+/// The transcript and the recording graph share one color for each channel.
+pub(super) fn voice_color(mic: bool, cx: &App) -> Hsla {
+    let c = cx.theme().colors;
+    if mic { c.primary } else { c.success }
+}
+
 fn time_range(
     turn: &store::TranscriptTurn,
     span: store::TurnSpan,
@@ -58,11 +64,7 @@ fn time_range(
     cx: &App,
 ) -> impl IntoElement {
     let c = cx.theme().colors;
-    let color = if span.source == 0 {
-        c.primary
-    } else {
-        c.foreground
-    };
+    let color = voice_color(span.source == 0, cx);
     let short = |ms: u64| format!("{:02}:{:02}", ms / 60000, ms / 1000 % 60);
     let at = |ms: u64| format!("{}.{:03}", short(ms), ms % 1000);
     let tip = format!(
@@ -342,10 +344,10 @@ pub(super) fn values(cost: &Value, ms: u64) -> Vec<(&'static str, String)> {
 }
 
 impl Desktop {
-    fn bill(&self, width: f32, cx: &Context<Self>) -> (Div, f32) {
+    fn bill(&self, width: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         if !self.meter["costs"].is_object() {
-            return (div(), 0.);
+            return div();
         }
         let metrics = super::billing::meeting_metrics(&self.meter["costs"], self.ms());
         let details = metrics
@@ -426,18 +428,10 @@ impl Desktop {
             }
             items = items.child(strip);
         }
-        let height = if inline {
-            38.
-        } else if columns == 4 {
-            52.
-        } else {
-            90.
-        };
-        let strip = row()
+        row()
             .my_1()
             .flex_shrink_0()
-            .child(bar.child(items).child(icon(Glyph::ChevronDown, 15., cx)));
-        (strip, height)
+            .child(bar.child(items).child(icon(Glyph::ChevronDown, 15., cx)))
     }
     fn vocabulary_strip(&self, width: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
         let c = cx.theme().colors;
@@ -595,7 +589,7 @@ impl Desktop {
         self.list
             .reset_with_uniform_height(self.lines.len() + 1, px(56.));
     }
-    fn turns(&self, live: bool, width: f32, cx: &Context<Self>) -> Div {
+    fn turns(&self, live: bool, width: f32, stop: Option<Button>, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut d = column().flex_1().bg(c.popover).px_3().py_2p5().gap_2();
         if live {
@@ -675,7 +669,8 @@ impl Desktop {
                         .text_xs()
                         .text_color(c.primary)
                         .child(status.join(" / ")),
-                ),
+                )
+                .children(stop),
             );
         }
         let lines = self.lines.clone();
@@ -801,6 +796,7 @@ impl Desktop {
                     .gap_1()
                     .children(preview.lines().enumerate().map(|(index, line)| {
                         let (speaker, words) = line.split_once(" · ").unwrap_or(("", line));
+                        let draft_color = voice_color(live::local(speaker), cx);
                         div()
                             .id(("draft", index))
                             .aria_label(if speaker == "Ja" {
@@ -818,7 +814,7 @@ impl Desktop {
                             .bg(c.secondary)
                             .rounded(px(5.))
                             .border_l_2()
-                            .border_color(c.primary)
+                            .border_color(draft_color)
                             .px_1p5()
                             .py_0p5()
                             .min_h(px(25.))
@@ -827,14 +823,14 @@ impl Desktop {
                                     .w(px(42.))
                                     .flex_shrink_0()
                                     .text_xs()
-                                    .text_color(c.primary)
+                                    .text_color(draft_color)
                                     .font_family("Consolas")
                                     .child(t("Now")),
                             )
                             .child(
                                 div()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(c.primary)
+                                    .text_color(draft_color)
                                     .max_w(relative(0.35))
                                     .truncate()
                                     .child(if speaker == "Ja" {
@@ -933,12 +929,12 @@ impl Desktop {
                 let person = if split {
                     div().text_xs().text_color(c.muted_foreground)
                 } else {
+                    let mic = turns
+                        .get(i)
+                        .and_then(|row| row.span)
+                        .map_or_else(|| live::local(speaker), |span| span.source == 0);
                     div()
-                        .text_color(if live::local(speaker) {
-                            c.primary
-                        } else {
-                            c.foreground
-                        })
+                        .text_color(voice_color(mic, cx))
                         .font_weight(FontWeight::BOLD)
                 }
                 .truncate()
@@ -1146,7 +1142,8 @@ impl Desktop {
                 },
                 accent,
             ))
-            .child(self.analysis_status(cx));
+            .child(self.analysis_status(cx))
+            .children(self.header_stop(cx));
         if self.session.undone.is_some() {
             header = header.child(self.button(A::UndoHint, t("Undo"), cx));
         }
@@ -1376,246 +1373,62 @@ impl Desktop {
             .px_3()
             .py_2p5()
             .gap_1p5()
-            .child(header)
+            .child(header.id("live-hints").test_support())
             .child(items.min_h_0())
             .when(self.ui.modal.is_none(), |d| d.child(self.status(cx)))
     }
-    fn lag_color(delay: u64, pending: Option<usize>, cx: &App) -> Hsla {
-        let c = cx.theme().colors;
-        match pending {
-            Some(0) => c.success,
-            _ if delay >= 60 => c.danger,
-            _ if delay >= 30 => c.warning,
-            _ => c.muted_foreground,
-        }
-    }
-
-    fn lag_strip(&self, cx: &Context<Self>) -> Div {
-        let mut pending = 0;
-        let mut oldest = None;
-        let mut audio = None;
-        let mut now = self.ms();
-        for (row, line) in self.turns.iter().zip(self.lines.iter()) {
-            if row.hidden() || row.private_audio || live::muted_line(line) {
-                continue;
-            }
-            if let Some(span) = row.span {
-                now = now.max(span.end);
-            }
-            let drafts = &self.session.drafts;
-            if !drafts.covered.contains(&row.turn_id)
-                && !drafts
-                    .delta
-                    .as_ref()
-                    .is_some_and(|d| d.skipped.contains(&row.turn_id))
-            {
-                pending += 1;
-                oldest = oldest.or_else(|| caption_ms(row, line));
-            }
-            if audio.is_none() && self.audio_pending(row) {
-                audio = caption_ms(row, line);
-            }
-        }
-        let seconds = |start: Option<u64>| now.saturating_sub(start.unwrap_or(now)) / 1000;
-        let tag = |id: &'static str, delay, turns| {
-            let label = resources::lag_label(delay, turns);
-            self.small(label.clone())
-                .id(id)
-                .test_support()
-                .aria_label(label)
-                .text_color(Self::lag_color(delay, turns, cx))
-                .truncate()
-                .min_w_0()
-        };
-        let delay = seconds(oldest);
-        // Short batching intervals are normal unless speech is queuing rapidly.
-        let pending = if delay < 15 && pending < 8 {
-            0
-        } else {
-            pending
-        };
-        row()
-            .gap_2()
-            .min_w_0()
-            .child(tag("analysis-lag", delay, Some(pending)))
-            .when(seconds(audio) >= 15, |d| {
-                d.child(tag("audio-lag", seconds(audio), None))
-            })
-    }
-
-    fn astra_progress(&self) -> String {
-        let name = if self.agent().is_some() {
-            "Astra Agent"
-        } else {
-            "Astra Live"
-        };
-        let state = if let Some(activity) = self.agent_activity() {
-            activity
-        } else if let Some(reply) = self.streams.get("memory") {
-            let elapsed = reply.started.elapsed().as_secs();
-            let updating = tr("Updating note", "Aktualizuję notatkę");
-            format!("{updating} · {elapsed} s")
-        } else if self.session.failed.contains(&"memory") {
-            tr("Update failed", "Błąd aktualizacji").into()
-        } else if self.session.retry_analysis_at.is_some() {
-            tr("Retrying", "Ponawiam").into()
-        } else if self.paused {
-            t("Paused").into()
-        } else if self.session.note_due.is_some()
-            || (self.last_analysis != self.transcript && self.has_meeting_speech())
-        {
-            tr("Update pending", "Oczekuję na aktualizację").into()
-        } else if self.session.drafts.ready.is_none()
-            && self.transcript != self.session.initial_text
-            && self.has_meeting_speech()
-        {
-            tr("Draft needs refresh", "Szkic wymaga odświeżenia").into()
-        } else {
-            tr("Listening", "Słucham").into()
-        };
-        if let Some(ms) = self.session.drafts.updated_ms {
-            let at = clock(ms);
-            let updated = tr("Last update", "Ostatnia aktualizacja");
-            format!("{name} · {state} · {updated} {at}")
-        } else {
-            format!("{name} · {state}")
-        }
-    }
-
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let a = self.analysis_enabled() && !self.ui.no_hints;
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
         let wide = width >= 1200. && a && n && !self.ui.folded;
-        let mut head = column()
-            .flex_shrink_0()
-            .px_2p5()
-            .mt_2p5()
-            .child(self.deck(width, h, cx));
-        let mut header_height = if h <= 700. { 99. } else { 117. };
-        let warning = self.audio_status();
-        let show_astra = self.session.drafts.listener.is_some() && self.analysis_enabled();
-        let show_lag = self.recording
-            && self.analysis_enabled()
-            && (self.prefs.auto_notes || self.prefs.automatic || show_astra);
-        if self.prefs.metrics {
-            let inner = width - 20.;
-            let mut meters = row().gap_2().h(px(30.)).min_w_0();
-            if let Some(message) = warning {
-                meters = meters.child(
-                    self.small(message.clone())
-                        .truncate()
-                        .min_w_0()
-                        .text_color(c.primary)
-                        .id("audio-warning")
-                        .test_support()
-                        .tooltip(move |w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(message.clone()).build(w, cx)
-                        }),
-                );
-            }
-            for (i, key) in ["Microphone", "Computer"].into_iter().enumerate() {
-                if self.devices.active[i].is_none() {
-                    continue;
-                }
-                let silent = !self.paused && self.ms().saturating_sub(self.last_signal[i]) >= 5000;
-                meters = meters
-                    .child(self.small(t(key)).flex_shrink_0())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(20.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(c.secondary)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(c.primary)
-                                    .w(relative(self.meter_width[i])),
-                            ),
-                    )
-                    .when(silent, |d| {
-                        d.child(self.small(tr("No signal", "Brak sygnału")).truncate())
-                    });
-            }
-            if show_lag && !show_astra {
-                meters = meters.child(self.lag_strip(cx));
-            }
-            // Leave room for both inputs and their no-signal warnings.
-            let together = inner >= 1020.;
-            let (bill, bill_height) = self.bill(if together { inner - 420. } else { inner }, cx);
-            let meters = meters
-                .when(together, |d| d.flex_1())
-                .id("audio-meters")
-                .test_support();
-            if together {
-                head = head.child(row().gap_3().child(meters).child(bill));
-                header_height += bill_height.max(30.);
-            } else {
-                head = head.child(meters).child(bill);
-                header_height += 30. + bill_height;
-            }
-        } else if !show_astra || warning.is_some() {
-            head = head
-                .child(
-                    row()
-                        .gap_2()
-                        .h(px(18.))
-                        .child(
-                            self.small(warning.unwrap_or_default())
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(c.primary),
-                        )
-                        .when(show_lag && !show_astra, |d| d.child(self.lag_strip(cx))),
-                )
-                .mb_1();
+        let mut head = column().flex_shrink_0().child(self.deck(width, h, cx));
+        let mut header_height = if h <= 700. { 89. } else { 107. };
+        if let Some(warning) = self.audio_warning(cx) {
+            head = head.child(warning);
             header_height += 22.;
         }
-        if show_astra {
-            let label = self.astra_progress();
-            let progress = self
-                .small(label.clone())
-                .id("astra-live-progress")
-                .test_support()
-                .aria_label(label)
-                .h(px(22.))
-                .truncate()
-                .text_color(c.primary);
-            let mut strip = row()
-                .gap_1p5()
-                .h(px(22.))
-                .child(progress.flex_1().min_w_0())
-                .when(show_lag, |d| d.child(self.lag_strip(cx)));
-            if let Some(agent) = self.agent().filter(|a| a.running()) {
-                let (action, label, short) = if agent.answering() {
-                    (A::StopAnswer, t("Stop answer"), t("Stop answer"))
-                } else {
-                    (A::SkipTurn, t("Skip this update"), t("Skip"))
-                };
-                strip = strip.child(
-                    self.control(action, label, false, true, cx)
-                        .h(px(22.))
-                        .child(short),
-                );
-            }
-            head = head.child(strip);
-            header_height += 22.;
-        }
+        // METRICS sits on top of the pane next to the transcript.
+        let side_width = if wide {
+            width * 0.263
+        } else if narrow || !(a || n) {
+            width
+        } else {
+            width / 2.
+        };
+        let body = (h - header_height).max(1.);
+        // The panes keep their minimum height and some travel for the divider.
+        let panes = if a && n && !self.ui.folded && !wide {
+            222. + 16.
+        } else {
+            112.
+        };
+        let most = if narrow && (a || n) { 0.75 } else { 1. };
+        let room = body * most - panes - 2.;
+        let (metrics, metrics_height) = match self.metrics_panel(side_width, room, cx) {
+            Some((panel, height)) => (Some(panel), height + 2.),
+            None => (None, 0.),
+        };
+        let share = if !narrow {
+            1.
+        } else if metrics.is_some() {
+            ((metrics_height + panes) / body).clamp(0.65, most.max(0.65))
+        } else {
+            0.65
+        };
+        let edge = view::panel_edge(cx);
         let mut panes = div()
             .flex()
             .min_h_0()
             .flex_1()
             .border_t_1()
             .border_color(c.border)
-            .bg(view::panel_edge(cx))
+            .bg(edge)
             .gap(px(2.))
-            .when(narrow, |d| d.flex_col())
-            .child(self.turns(
+            .when(narrow, |d| d.flex_col());
+        let transcript = self
+            .turns(
                 true,
                 if wide {
                     width * 0.424
@@ -1624,40 +1437,60 @@ impl Desktop {
                 } else {
                     width * 0.5
                 },
+                // Without hints and live notes nothing else can hold the control.
+                (!a && !n).then(|| self.header_stop(cx)).flatten(),
                 cx,
-            ));
+            )
+            .id("live-transcript")
+            .test_support();
+        let stack = || column().gap(px(2.)).bg(edge);
         if wide {
             panes = panes
-                .child(self.advice(width * 0.263, cx).w(relative(0.263)))
+                .child(transcript)
+                .child(
+                    stack()
+                        .w(relative(0.263))
+                        .children(metrics)
+                        .child(self.advice(side_width, cx).flex_1()),
+                )
                 .child(self.live_notes(cx).w(relative(0.313)));
         } else if a || n {
-            let mut side = column()
-                .bg(c.background)
-                .when(narrow, |d| d.h(relative(0.65)))
-                .when(!narrow, |d| d.w(relative(0.5)));
-            let total = (h - header_height) * if narrow { 0.65 } else { 1. };
-            let hints = || self.advice(if narrow { width } else { width / 2. }, cx);
+            let mut side = stack()
+                .when(narrow, |d| d.h(relative(share)))
+                .when(!narrow, |d| d.w(relative(0.5)))
+                .children(metrics);
+            let total = (body * share - metrics_height).max(1.);
+            let hints = || self.advice(side_width, cx);
             if a && n && !self.ui.folded {
-                side = side.child(self.split(
+                side = side.child(column().flex_1().bg(c.background).child(self.split(
                     Split::Live,
                     total * self.prefs.hint_share,
                     hints().size_full(),
                     self.live_notes(cx).size_full(),
                     cx,
-                ));
+                )));
             } else {
+                let mut rest = column().flex_1().bg(c.background);
                 if a {
-                    side = side.child(hints().flex_1());
+                    rest = rest.child(hints().flex_1());
                 }
                 if n {
-                    side = side.child(
+                    rest = rest.child(
                         self.live_notes(cx)
                             .when(!a, |d| d.flex_1())
                             .when(a, |d| d.min_h(px(44.)).flex_shrink_0()),
                     );
                 }
+                side = side.child(rest);
             }
-            panes = panes.child(side);
+            panes = panes.child(transcript).child(side);
+        } else {
+            panes = panes.child(
+                stack()
+                    .flex_1()
+                    .children(metrics)
+                    .child(transcript.flex_1()),
+            );
         }
         column()
             .flex_1()
@@ -1811,7 +1644,7 @@ impl Desktop {
                     ),
             )
             .children(self.thread_controls(cx))
-            .child(self.bill(width, cx).0);
+            .child(self.bill(width, cx));
         use gpui_kit::component::tab::{Tab as PageTab, TabBar};
         let pages = [
             (Tab::Brief, tr("Note", "Notatka")),
@@ -1912,7 +1745,7 @@ impl Desktop {
                     .child(Textarea::new(&self.areas["manual"]).aria_label(t("My notes")).readonly(self.busy.is_some()).flex_1().min_h_0())
                     .child(self.small(tr("Included in Minuta.md. Regenerate the meeting note to use these edits in the summary.","Te notatki trafiają do Minuta.md. Aby uwzględnić zmiany w podsumowaniu, wygeneruj notatkę ponownie."))))
             }
-            Tab::Full => d.child(self.turns(false, width, cx)),
+            Tab::Full => d.child(self.turns(false, width, None, cx)),
             Tab::Questions => d.child(self.qa(cx)),
             Tab::Quality | Tab::History => {
                 let (id, content) = if self.session.tab == Tab::Quality {
@@ -2062,21 +1895,8 @@ impl Desktop {
 }
 #[cfg(test)]
 mod tests {
-    use super::{ActiveTheme, Desktop, caption_ms, store};
+    use super::{caption_ms, store};
 
-    #[gpui_kit::test]
-    fn lag_color_tracks_backlog_thresholds(cx: &mut gpui_kit::TestAppContext) {
-        let f = crate::desktop::tests::Fixture::new(cx, true);
-        f.run(cx, |_, _, cx| {
-            let c = cx.theme().colors;
-            assert_eq!(Desktop::lag_color(75, Some(0), cx), c.success);
-            assert_eq!(Desktop::lag_color(29, Some(1), cx), c.muted_foreground);
-            assert_eq!(Desktop::lag_color(30, Some(3), cx), c.warning);
-            assert_eq!(Desktop::lag_color(59, None, cx), c.warning);
-            assert_eq!(Desktop::lag_color(60, None, cx), c.danger);
-            assert_eq!(Desktop::lag_color(75, Some(8), cx), c.danger);
-        });
-    }
     #[test]
     fn legacy_voice_positions_use_meeting_elapsed_time() {
         let row = store::TranscriptTurn::new(1, "Later");

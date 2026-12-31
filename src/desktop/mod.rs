@@ -16,6 +16,7 @@ mod hints;
 mod live_notes;
 mod meeting;
 mod merge;
+mod metrics;
 mod opportunities;
 mod panels;
 mod preferences;
@@ -301,7 +302,7 @@ struct Desktop {
     message: String,
     meter: Value,
     meter_width: [f32; 2],
-    peaks: [f32; 92],
+    peaks: metrics::Peaks,
     last_signal: [u64; 2],
     sampling: bool,
     generation: u64,
@@ -422,6 +423,8 @@ impl Desktop {
                 c.muted_foreground = rgb(0xabbcd0).into();
             } else {
                 c.secondary_active = rgb(0xdceafb).into();
+                // Speaker names use this green as text on white.
+                c.success = rgb(0x15803d).into();
             }
             c.primary = rgb(if dark { 0x88c8ec } else { 0x1556db }).into();
             c.tab_bar = c.background;
@@ -575,7 +578,7 @@ impl Desktop {
             message,
             meter: json!({}),
             meter_width: [0.; 2],
-            peaks: [0.; 92],
+            peaks: [[0.; metrics::BARS]; 2],
             last_signal: [0; 2],
             sampling: false,
             generation: 0,

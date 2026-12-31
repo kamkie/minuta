@@ -810,6 +810,11 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
     if let Some(rolling) = &s.rolling {
         rolling.tick(elapsed);
     }
+    let audio_lane = s
+        .rolling
+        .as_ref()
+        .and_then(|r| r.lane(&c, &s.audio_file, elapsed))
+        .map(|from| serde_json::json!({"from":from}));
     let changed = revision != c.revision || voice_revision != c.voices.revision;
     Some(serde_json::json!({
         "costs":report, "muted":c.mute.state,
@@ -819,7 +824,7 @@ fn meter(app: &App, revision: u64, voice_revision: u64) -> Option<serde_json::Va
         "currentVoice":c.current_voice(elapsed),"mixedVoices":changed.then(||c.mixed_voices()),
         "voiceChoices":c.voice_choices(),"splitDeferred":c.voices.deferred,
         "suggestions":(revision!=c.revision).then(||c.discovery.candidates()),
-        "mic_signal":s.recorder.mic_signal(),
+        "mic_signal":s.recorder.mic_signal(),"audio_lane":audio_lane,
         "ms":s.meeting.duration.saturating_add(elapsed),"levels":s.recorder.levels(),"error":s.recorder.error().or_else(||c.warning()),
         "turns":changed.then(||c.turns()),
         "local_draft":s.settings.borrow().model == cohere::ID, "stable":c.stable,"defer_turn":c.defer_turn,

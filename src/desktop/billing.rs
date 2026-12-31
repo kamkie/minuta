@@ -21,6 +21,10 @@ pub(super) fn cache_rate(tasks: &[Value], mode: &str) -> Option<String> {
 }
 
 fn cache_hit<'a>(tasks: impl Iterator<Item = &'a Value>) -> Option<String> {
+    cache_ratio(tasks).map(|share| format!("{:.1}%", 100. * share))
+}
+
+fn cache_ratio<'a>(tasks: impl Iterator<Item = &'a Value>) -> Option<f64> {
     let (mut input, mut cached) = (0_u128, 0_u128);
     for task in tasks {
         let (Some(tokens), Some(hits)) = (task["input"].as_u64(), task["cached"].as_u64()) else {
@@ -31,35 +35,86 @@ fn cache_hit<'a>(tasks: impl Iterator<Item = &'a Value>) -> Option<String> {
             cached += u128::from(hits);
         }
     }
-    (input > 0).then(|| format!("{:.1}%", 100. * cached as f64 / input as f64))
+    (input > 0).then_some(cached as f64 / input as f64)
+}
+
+fn tasks(cost: &Value) -> &[Value] {
+    cost["tasks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Share of cached input tokens, from 0 to 1.
+pub(super) fn cache_share(cost: &Value) -> Option<f32> {
+    cache_ratio(tasks(cost).iter()).map(|share| share as f32)
+}
+
+/// Total cost and cache hits on one short line.
+pub(super) fn summary(cost: &Value) -> String {
+    let spent = Spent::new(cost);
+    let usd = spent.audio + spent.thinking;
+    let partial = spent.partial_audio || spent.partial_thinking;
+    let total = if partial && usd == 0. {
+        "—".into()
+    } else {
+        let prefix = if partial { "≥ " } else { "" };
+        // Cents hide the first charges of a meeting.
+        let digits = if usd > 0. && usd < 0.01 { 4 } else { 2 };
+        format!("{prefix}${usd:.digits$}")
+    };
+    match cache_hit(tasks(cost).iter()) {
+        Some(hit) => format!("{total} · {hit}"),
+        None => total,
+    }
+}
+
+struct Spent {
+    audio: f64,
+    thinking: f64,
+    partial_audio: bool,
+    partial_thinking: bool,
+}
+
+impl Spent {
+    fn new(cost: &Value) -> Self {
+        let audio = crate::costs::AudioCharges::from_costs(cost);
+        // llm_usd already includes all paid tasks. Only plan estimates are separate.
+        let mut thinking = cost["llm_usd"].as_f64().unwrap_or_default();
+        let mut partial_thinking = false;
+        // Report::resume counts unpriced audio segments alongside missing paid calls.
+        // A later repair can give such a segment a nonzero price.
+        let mut missing_audio = count(&cost["missing"]);
+        for task in tasks(cost) {
+            let plan = crate::costs::PlanEstimate::from_task(task);
+            thinking += plan.usd;
+            let missing = count(&task["missing"]);
+            missing_audio = missing_audio.saturating_sub(missing);
+            partial_thinking |= plan.missing > 0 || missing > 0;
+        }
+        let plan = crate::costs::PlanEstimate::from_task(&cost["astra_plan"]);
+        let audio_total = audio.total + plan.usd;
+        let partial_audio = audio.transcription.is_none()
+            || cost["partial_audio"] == true
+            || missing_audio > 0
+            || plan.missing > 0;
+        Self {
+            audio: audio_total,
+            thinking,
+            partial_audio,
+            partial_thinking,
+        }
+    }
 }
 
 /// One meeting clock and the same two cost buckets during and after recording.
 pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String); 4] {
-    let audio = crate::costs::AudioCharges::from_costs(cost);
-    let tasks = cost["tasks"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    // llm_usd already includes all paid tasks. Only plan estimates are separate.
-    let mut thinking = cost["llm_usd"].as_f64().unwrap_or_default();
-    let mut partial_thinking = false;
-    // Report::resume counts unpriced audio segments alongside missing paid calls.
-    // A later repair can give such a segment a nonzero price.
-    let mut missing_audio = count(&cost["missing"]);
-    for task in tasks {
-        let plan = crate::costs::PlanEstimate::from_task(task);
-        thinking += plan.usd;
-        let missing = count(&task["missing"]);
-        missing_audio = missing_audio.saturating_sub(missing);
-        partial_thinking |= plan.missing > 0 || missing > 0;
-    }
-    let plan = crate::costs::PlanEstimate::from_task(&cost["astra_plan"]);
-    let audio_total = audio.total + plan.usd;
-    let partial_audio = audio.transcription.is_none()
-        || cost["partial_audio"] == true
-        || missing_audio > 0
-        || plan.missing > 0;
+    let Spent {
+        audio: audio_total,
+        thinking,
+        partial_audio,
+        partial_thinking,
+    } = Spent::new(cost);
     let partial = partial_audio || partial_thinking;
     let money = |usd: f64, incomplete: bool, hourly: bool| {
         if (incomplete && usd == 0.) || (hourly && ms == 0) {
@@ -77,7 +132,7 @@ pub(super) fn meeting_metrics(cost: &Value, ms: u64) -> [(&'static str, String);
         (t("Thinking"), money(thinking, partial_thinking, false)),
         (
             t("Cache hit"),
-            cache_hit(tasks.iter()).unwrap_or_else(|| "—".into()),
+            cache_hit(tasks(cost).iter()).unwrap_or_else(|| "—".into()),
         ),
         (
             t("Cumulative rate"),
