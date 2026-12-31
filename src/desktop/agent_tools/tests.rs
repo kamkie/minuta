@@ -1206,6 +1206,39 @@ fn topic_history_merge_undo_restores_the_corrected_fact_and_its_sources(
 }
 
 #[test]
+fn topic_history_restatement_moves_the_first_quote_without_an_earlier_reading() {
+    let mut live = aligned(&[
+        "Beam 941",
+        "Confirmed 941",
+        "Actually 943",
+        "Gate faces east",
+    ]);
+    let made = live.board(json!([{"op":"create_topic","title":"Site"}]));
+    let site = made["results"][0]["topic_id"].as_str().unwrap();
+    let beam = live.fact(site, 1, "Beam 941", "Beam 941");
+    live.fact(site, 4, "Gate faces east", "East gate");
+    assert_eq!(live.fact(site, 2, "Confirmed 941", "Beam 941"), beam);
+    let reply=live.board(json!([
+        {"op":"add_fact","topic_id":site,"kind":"observation","turn_id":3,"quote":"943","text":"Beam 943","replaces_entry_id":beam},
+        {"op":"split_topic","source_topic_id":site,"new_title":"Timber","move_entry_ids":[beam]}
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    let timber = live.topic(reply["results"][1]["topic_id"].as_str().unwrap());
+    let rows = timber.fields["timeline"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["quote"], "Beam 941");
+    assert_eq!(rows[0]["revisions"], json!([{"entry_id":beam}]));
+    assert_eq!(rows[1]["revisions"][0]["text"], "Beam 941");
+    assert_eq!(
+        live.topic(site).fields["timeline"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn topic_history_split_moves_only_the_named_revisions_and_keeps_one_anchor() {
     let mut live = aligned(&["Beam at the gate", "Cut in 943"]);
     let created = live.board(json!([{"op":"create_topic","title":"Site"}]));

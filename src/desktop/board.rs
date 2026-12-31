@@ -97,7 +97,7 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     }
     if let Some(index) = target {
         let old = &mut rows[index];
-        if old.text != h.text
+        if (old.text != h.text || old.turn_id != h.turn_id || old.quote != h.quote)
             && let Some(previous) = topic
                 .fields
                 .get_mut("timeline")
@@ -110,10 +110,16 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
             if !previous["revisions"].is_array() {
                 previous["revisions"] = json!([]);
             }
-            previous["revisions"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"entry_id":h.entry_id,"text":old.text}));
+            // A change of source alone transfers ownership of the original
+            // quote. Only a change in wording has earlier text to display.
+            let mut revision = json!({"entry_id":h.entry_id});
+            if old.text != h.text {
+                revision["text"] = json!(old.text);
+            }
+            let revisions = previous["revisions"].as_array_mut().unwrap();
+            if !revisions.contains(&revision) {
+                revisions.push(revision);
+            }
         }
         let tracked = topic.fields.contains_key("question")
             || topic.fields.contains_key("asked")
