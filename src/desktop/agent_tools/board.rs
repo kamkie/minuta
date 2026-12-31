@@ -202,6 +202,9 @@ pub(super) fn topic(board: &MeetingTopics, id: &str) -> Result<usize, Reject> {
 fn topic_item(id: &str) -> String {
     format!("topic:{id}")
 }
+fn summary_item(id: &str) -> String {
+    format!("summary:{id}")
+}
 fn fact_item(topic: &str, entry: &str) -> String {
     format!("fact:{topic}/{entry}")
 }
@@ -212,12 +215,8 @@ fn question_item(id: &str) -> String {
 pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)> {
     board.topics.iter().flat_map(|t| {
         let id = topic_key(t);
-        let meta = fingerprint(&(
-            &t.title,
-            &t.status,
-            t.fields.get("manual"),
-            t.fields.get("summary"),
-        ));
+        let meta = fingerprint(&(&t.title, &t.status, t.fields.get("manual")));
+        let summary = fingerprint(&t.fields.get("summary"));
         let facts = t
             .related
             .iter()
@@ -238,7 +237,8 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
                 fingerprint(&(&q.text, q.state, &q.known, &q.gaps, sources, answer)),
             )
         });
-        std::iter::once((topic_item(&id), meta))
+        [(topic_item(&id), meta), (summary_item(&id), summary)]
+            .into_iter()
             .chain(facts)
             .chain(questions)
             .collect::<Vec<_>>()
@@ -485,6 +485,7 @@ pub(super) fn apply(
                 item.status = status;
             }
             if let Some(text) = summary {
+                ledger.fresh(&summary_item(&id), base)?;
                 set_summary(&mut board.topics[at], &text)?;
             }
             Ok(json!({"topic_id":id}))
@@ -571,7 +572,7 @@ pub(super) fn apply(
                 if old.turn_id != turn_id
                     && old.text != text
                     && let Some(summary) = item.fields.get("summary")
-                    && ledger.fresh(&topic_item(&id), base).is_ok()
+                    && ledger.fresh(&summary_item(&id), base).is_ok()
                     && topic(m.topics, &id)
                         .is_ok_and(|i| m.topics.topics[i].fields.get("summary") == Some(summary))
                 {

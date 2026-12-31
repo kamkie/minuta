@@ -2113,8 +2113,12 @@ fn topic_history_correction_updates_the_answer_by_id(cx: &mut gpui_kit::TestAppC
     });
 }
 
-#[test]
-fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction() {
+#[gpui_kit::test]
+fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::desktop::tests::Fixture;
+    use gpui_kit::test::TestWindowExt;
     for rename in [false, true] {
         let mut live = aligned(&["Beam 941", "Actually 943", "Make that 945"]);
         let made = live.board(json!([{"op":"create_topic","title":"Site","summary":"Beam 941"}]));
@@ -2133,7 +2137,14 @@ fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction() {
             "topic_id":id,"kind":"observation","turn_id":turn,"text":format!("Beam {year}"),
             "quote":year,"replaces_entry_id":entry}]})
         };
-        assert_eq!(statuses(&live.call(spec::BOARD, change(2, "943"))), ["ok"]);
+        let mut correction = change(2, "943");
+        correction["ops"].as_array_mut().unwrap().push(json!({
+            "op":"update_topic","topic_id":id,"summary":"Revised date: 943"
+        }));
+        assert_eq!(
+            statuses(&live.call(spec::BOARD, correction)),
+            ["ok", "stale"]
+        );
         assert_eq!(
             statuses(&live.call(spec::BOARD, change(3, "945"))),
             ["stale"]
@@ -2142,6 +2153,20 @@ fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction() {
         assert_eq!(topic.related[0].text, "Beam 943");
         if rename {
             assert_eq!(topic.title, "Renamed");
+            assert!(!topic.fields.contains_key("summary"));
+            let f = Fixture::new(cx, true);
+            f.run(cx, |v, w, cx| {
+                v.update(cx, |v, cx| {
+                    v.recording = true;
+                    v.begin_session();
+                    v.ui.no_hints = true;
+                    v.update_captions(live.transcript, live.rows, cx);
+                    v.topics = live.topics;
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find("topic-fact-0-0").label(), Some("Beam 943"));
+            });
         } else {
             assert_eq!(topic.fields["summary"], "Beam 943");
         }
