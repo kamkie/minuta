@@ -233,12 +233,21 @@ impl Peer {
 #[gpui_kit::test]
 fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppContext) {
     for action in [
-        "normal", "timeout", "refused", "saved", "stop", "during", "after", "request", "direct",
+        "normal",
+        "timeout",
+        "refused",
+        "saved",
+        "stop",
+        "during",
+        "after",
+        "request",
+        "direct",
         "note",
+        "no_folder",
     ] {
         let saved = action == "saved";
         let (Recording { f, dir, context }, agent) =
-            record_with_persistence(cx, AgentAudio::Single, saved);
+            record_with_context(cx, AgentAudio::Single, saved, false, action != "no_folder");
         capture(&dir);
         // Priority defers a one-byte crossing, up to the hard limit.
         let defer = matches!(action, "request" | "direct" | "note");
@@ -298,6 +307,10 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
             assert_eq!(p["threadId"], if saved { "a" } else { "b" });
             assert!(state(&p)["review_clips"].is_null());
             assert_eq!(message(&p).contains("Meeting background"), !saved);
+            assert_eq!(
+                message(&p).contains("Recheck the folder instructions"),
+                !saved && action != "no_folder"
+            );
             assert_eq!(message(&p).contains("40 trays of salmn"), !saved);
             if !saved {
                 assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
@@ -523,10 +536,12 @@ fn failed_renewal_at_stop_drains_more_than_eight_pending_clips(cx: &mut gpui_kit
             .speech("retry", &[11, 12, 13, 14, 15, 16, 17, 18])
             .await;
         assert!(message(&p).contains("Meeting background"));
+        assert!(message(&p).contains("Recheck the folder instructions"));
         assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
         next.answer("retry", &update(json!({})), 100).await;
         let p = next.speech("last", &[19, 20, 21, 22, 23, 24]).await;
         assert!(!message(&p).contains("Meeting background"));
+        assert!(!message(&p).contains("Recheck the folder instructions"));
         next.answer("last", &update(json!({"note_ops":complete_note()})), 200)
             .await;
         if let Some(req) = next.receive().await {

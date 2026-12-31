@@ -191,6 +191,16 @@ fn record_with_options(
     persist: bool,
     adaptive: bool,
 ) -> (Recording, Agent) {
+    record_with_context(cx, audio, persist, adaptive, true)
+}
+
+fn record_with_context(
+    cx: &mut gpui_kit::TestAppContext,
+    audio: AgentAudio,
+    persist: bool,
+    adaptive: bool,
+    folder: bool,
+) -> (Recording, Agent) {
     let f = Fixture::new(cx, false);
     let mut dir = PathBuf::new();
     f.run(cx, |entity, _, cx| {
@@ -207,7 +217,7 @@ fn record_with_options(
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.prefs.account = "personal".into();
-            v.prefs.agent_context_dir = Some(context.path().to_owned());
+            v.prefs.agent_context_dir = folder.then(|| context.path().to_owned());
             v.prefs.agent_audio = audio;
             v.prefs.agent_persist = persist;
             v.session.mode = Some(Mode::Device);

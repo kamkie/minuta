@@ -1905,6 +1905,13 @@ impl Agent {
     // Keep previously answered text out of the operations, coverage, and audio
     // of this turn. Outstanding and revised captions have their own sections.
     fn background(&self, message: &mut String, all: &[&Value]) {
+        if self.config.context_dir.is_some() {
+            section(
+                message,
+                "Meeting folder",
+                "Recheck the folder instructions, rubrics and glossaries you need to continue this meeting.",
+            );
+        }
         let watch = self.watch.lock();
         let known = all
             .iter()
