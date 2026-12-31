@@ -863,3 +863,142 @@ fn folded_rewording_retires_the_answer_to_the_previous_question() {
     revise_folded_question(true, 1);
     revise_folded_question(true, 2);
 }
+
+fn correct_answer_line(live: &mut Live, heard: &str, likely: &str) {
+    let rev = live.rev("transcript_rev");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev, "ops":[
+        {"op":"correct","turn_id":2,"heard":heard,"likely":likely,"confidence":1.0,"reason":"Audio"}
+    ]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+}
+
+#[test]
+fn chair_shared_corrected_answer_survives_withdrawing_either_question() {
+    for withdrawn in [0, 1] {
+        let mut live = aligned(&["When and where?", "In 941 at Hill Fort"]);
+        let [a, _] = topics(&mut live);
+        let ids = [("When?", "year"), ("Where?", "site")]
+            .map(|(text, intent)| ask(&mut live, &a, text, intent, 1));
+        correct_answer_line(&mut live, "941", "942");
+        let values = ["942", "Hill Fort"];
+        for (id, value) in ids.iter().zip(values) {
+            let mut op = answer(id, 2, value);
+            op["answer_quote"] = json!("In 942 at Hill Fort");
+            apply(&mut live, op);
+        }
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        apply(
+            &mut live,
+            json!({"op":"update_question","question_id":ids[withdrawn],"state":"open"}),
+        );
+        let card = live.topic(&a);
+        let other = &card.questions[1 - withdrawn];
+        assert!(card.questions[withdrawn].pending());
+        assert_eq!(card.detail, values[1 - withdrawn]);
+        assert_eq!(card.quote, "In 941 at Hill Fort");
+        assert_eq!(other.question_id, ids[1 - withdrawn]);
+        assert_eq!(other.state, AnswerState::Answered);
+        let proof = other.answer.as_ref().unwrap();
+        assert_eq!(proof["quote"], "In 941 at Hill Fort");
+        assert_eq!(proof["turn_id"], 2);
+        let (shown, target) = crate::desktop::citations::Citations::new(&live.rows)
+            .resolution(proof)
+            .unwrap();
+        assert_eq!((shown.as_str(), target), ("In 942 at Hill Fort", Some(1)));
+    }
+}
+
+#[test]
+fn chair_summary_compares_the_original_passage_after_projection() {
+    for (first, retained) in [("Friday", false), ("Monday", true)] {
+        let mut live = aligned(&["When?", "Friday, sorry, Monday."]);
+        let [a, _] = topics(&mut live);
+        let id = ask(&mut live, &a, "When?", "date", 1);
+        apply(&mut live, answer(&id, 2, first));
+        apply(&mut live, summary(&a, "Rollout scheduled"));
+        correct_answer_line(&mut live, "Monday", "Tuesday");
+        apply(&mut live, answer(&id, 2, "Tuesday"));
+        let card = live.topic(&a);
+        assert_eq!(card.detail, "Tuesday");
+        assert_eq!(
+            card.questions[0].answer.as_ref().unwrap()["quote"],
+            "Monday"
+        );
+        assert_eq!(card.fields.contains_key("summary"), retained);
+    }
+}
+
+#[test]
+fn chair_shared_anchor_does_not_establish_the_number() {
+    let mut live = aligned(&[
+        "How many chairs and when?",
+        "We lend fifteen chairs on Friday.",
+    ]);
+    let [a, _] = topics(&mut live);
+    let count = ask(&mut live, &a, "How many chairs?", "quantity", 1);
+    let date = ask(&mut live, &a, "When?", "date", 1);
+    correct_answer_line(&mut live, "fifteen", "fifty");
+    // Both answers cite the same untouched words. Neither the number nor the
+    // day follows from that excerpt alone. The engine verifies the anchor.
+    for (id, value) in [(&count, "50 chairs"), (&date, "Friday")] {
+        let mut op = answer(id, 2, value);
+        op["answer_quote"] = json!("We lend");
+        apply(&mut live, op);
+    }
+    let rows = &live.topic(&a).questions;
+    assert_eq!(rows.len(), 2);
+    for (q, expected) in rows.iter().zip(["50 chairs", "Friday"]) {
+        assert_eq!(q.known, expected);
+        let proof = q.answer.as_ref().unwrap();
+        assert_eq!(proof["quote"], "We lend");
+        assert_eq!(proof["turn_id"], 2);
+        let (shown, target) = crate::desktop::citations::Citations::new(&live.rows)
+            .resolution(proof)
+            .unwrap();
+        assert_eq!((shown.as_str(), target), ("We lend", Some(1)));
+    }
+}
+
+#[test]
+fn chair_corrected_alias_survives_reload_and_merge_undo() {
+    use crate::store;
+    let mut live = aligned(&["How many?", "We lend 115 chairs on Friday."]);
+    let [a, b] = topics(&mut live);
+    let ids = [&a, &b].map(|topic| ask(&mut live, topic, "How many?", "quantity", 1));
+    merge_topics(&mut live, &a, &b);
+    correct_answer_line(&mut live, "115", "150");
+    apply(&mut live, answer(&ids[0], 2, "150 chairs"));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20261214120000999".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::recover_transcript(dir, &live.transcript).unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    live.topics = store::topics(dir).unwrap();
+    merge::undo(&mut live.topics).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    live.topics = store::topics(dir).unwrap();
+    let doc = store::document(dir).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &doc.transcript, &doc.turns);
+    for (topic, id) in [&a, &b].into_iter().zip(ids) {
+        let q = &live.topic(topic).questions[0];
+        assert_eq!(q.question_id, id);
+        assert_eq!(q.known, "150 chairs");
+        let proof = q.answer.as_ref().unwrap();
+        assert_eq!(proof["turn_id"], 2);
+        assert_eq!(proof["quote"], "115 chairs");
+        assert_eq!(doc.turns[1].raw_text.matches("115 chairs").count(), 1);
+        let (shown, target) = crate::desktop::citations::Citations::new(&doc.turns)
+            .resolution(proof)
+            .unwrap();
+        assert_eq!((shown.as_str(), target), ("150 chairs", Some(1)));
+    }
+}

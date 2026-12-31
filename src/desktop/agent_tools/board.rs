@@ -366,6 +366,26 @@ fn evidence<'a>(
     Ok(turn)
 }
 
+fn answer_source<'a>(m: &'a Meeting, turn_id: u64, quote: &'a str) -> Result<&'a str, Reject> {
+    let mut sources = m.rows.iter().filter(|row| row.turn_id == turn_id);
+    let row = sources
+        .next()
+        .ok_or_else(|| Reject::invalid("unknown_turn", ""))?;
+    if sources.next().is_some() || row.private_audio || row.hidden() {
+        return Err(Reject::locked("unavailable_source", ""));
+    }
+    if row.evidence_text().contains(quote) {
+        if crate::desktop::citations::answer_moved(row, quote) {
+            return Err(Reject::invalid(
+                "ambiguous_quote",
+                "Quote a longer, unique passage.",
+            ));
+        }
+        return Ok(quote);
+    }
+    Ok(crate::desktop::citations::original_answer(row, quote).unwrap_or(quote))
+}
+
 fn propose(m: &Meeting, board: &mut MeetingTopics, turns: &[Value], change: Value) {
     let before = board.topics.clone();
     conversation::merge(
@@ -890,7 +910,7 @@ pub(super) fn apply(
                     "Give answer_turn_id and answer_quote.",
                 ));
             };
-            let quote = quote.trim();
+            let quote = answer_source(m, turn_id, quote.trim())?;
             let turn = evidence(m, turns, turn_id, Some(quote))?;
             let independent = speaker_independent == Some(true);
             if resolved

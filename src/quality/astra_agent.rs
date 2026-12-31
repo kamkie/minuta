@@ -670,6 +670,27 @@ fn versions(turns: &[&Value]) -> Versions {
         .collect()
 }
 
+// Only wording corrections keep the same physical turns and speakers. A
+// resegmentation or attribution still needs the board's original ordering.
+fn correct_before_board(update: &Value) -> bool {
+    let (Some(edits), Some(board)) = (
+        update["transcript_ops"].as_array(),
+        update["board_ops"].as_array(),
+    ) else {
+        return false;
+    };
+    edits.iter().all(|edit| edit["op"] == "correct")
+        && board.iter().any(|op| {
+            op["op"] == "update_question"
+                && op["state"] != "open"
+                && op["answer_quote"].is_string()
+                && op["answer_turn_id"].is_u64()
+                && edits
+                    .iter()
+                    .any(|edit| edit["turn_id"] == op["answer_turn_id"])
+        })
+}
+
 const LATE: &str = "These captions have no update yet. Cover them now without further research.\n";
 const EDITED: &str =
     "These replace the earlier wording. Revise facts and note sections that relied on it.\n";
@@ -1788,16 +1809,19 @@ impl Agent {
         let thread = connection.thread.clone();
         let mut results = Map::new();
         let mut own = Versions::new();
-        // Hints may name topics of the board operations, so those come first.
-        // Board and hint quotes use the captions as sent. Notes may cite a
-        // correction from this reply, so render them after accepted edits.
-        for (field, tool, revision) in [
+        // Hints may name board topics. Notes may cite accepted corrections.
+        let mut fields = [
             ("command_ops", "private_command", "board_rev"),
             ("board_ops", "board_apply", "board_rev"),
             ("hint_ops", "hint", "hint_rev"),
             ("transcript_ops", "transcript_patch", "transcript_rev"),
             ("note_ops", "note_patch", "note_rev"),
-        ] {
+        ];
+        let early = !command && !separate && correct_before_board(update);
+        if early {
+            fields[1..=3].rotate_right(1);
+        }
+        for (field, tool, revision) in fields {
             let mut ops = update[field].as_array().cloned().unwrap_or_default();
             if ops.is_empty() || (separate || command) && field == "transcript_ops" {
                 continue;
@@ -1829,6 +1853,17 @@ impl Agent {
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
             own.extend(versions(&spoken(receipt.get("captions"))));
+            if early && field == "transcript_ops" && !own.is_empty() {
+                // A hint in this reply can already rely on its own saved edit.
+                // Only advance versions already shown to this thread. Coverage
+                // still waits for the entire reply to finish.
+                let mut watched = self.watch.lock();
+                for (id, version) in &own {
+                    if let Some(shown) = watched.shown.get_mut(id) {
+                        *shown = *version;
+                    }
+                }
+            }
             if field == "note_ops" {
                 self.watch.lock().note_status =
                     Some(receipt["status"].as_str().unwrap_or("error").to_owned());

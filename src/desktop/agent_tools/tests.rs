@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::{AnswerState, Correction, TopicStatus};
 
+mod answer_corrections;
 mod topic_history;
 
 /// A meeting without a window. It applies effects the way Desktop does.

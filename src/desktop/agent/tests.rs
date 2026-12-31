@@ -20,6 +20,7 @@ use std::{
 };
 use tokio::io::{BufReader, duplex, split};
 
+mod answer_corrections;
 mod hint_corrections;
 
 pub(super) const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\

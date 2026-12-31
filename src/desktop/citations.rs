@@ -50,6 +50,68 @@ fn unique(text: &str, quote: &str) -> bool {
         .is_some_and(|at| Some(at) == text.rfind(quote))
 }
 
+/// An original quote may also occur at a different location inside the
+/// replacement. Check every possible start, including overlapping copies.
+pub(super) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
+    let Some(edit) = row.correction.as_ref() else {
+        return false;
+    };
+    if quote.is_empty()
+        || row.manual_edit.is_some()
+        || row.resegment.is_some()
+        || edit.source != "memory"
+    {
+        return false;
+    }
+    let Some(at) = row.raw_text.find(&edit.heard) else {
+        return false;
+    };
+    let end = at + edit.likely.len();
+    row.display_text
+        .char_indices()
+        .take_while(|(i, _)| *i < end)
+        .any(|(i, _)| {
+            i + quote.len() > at
+                && row.display_text[i..].starts_with(quote)
+                && row.raw_text.get(i..i + quote.len()) != Some(quote)
+        })
+}
+
+/// Invert a saved wording correction for a question answer. Keep the physical
+/// quote as the evidence used by reconciliation, topic history and Undo.
+pub(super) fn original_answer<'a>(row: &'a TranscriptTurn, quote: &str) -> Option<&'a str> {
+    let edit = row.correction.as_ref()?;
+    let raw = &row.raw_text;
+    let shown = &row.display_text;
+    if row.manual_edit.is_some()
+        || row.resegment.is_some()
+        || row.mixed_voices
+        || !row.dialogue.is_empty()
+        || edit.source != "memory"
+        || !(0.95..=1.0).contains(&edit.confidence)
+        || edit.heard.trim().is_empty()
+        || edit.likely.trim().is_empty()
+        || quote.is_empty()
+        || quote.chars().count() > 600
+        || !unique(shown, quote)
+    {
+        return None;
+    }
+    // Both endpoints must lie outside the replacement. Its interior has no
+    // reliable byte-to-byte correspondence with the original wording.
+    let start = shown.find(quote)?;
+    let end = start + quote.len();
+    let at = raw.find(&edit.heard)?;
+    if start > at || end < at + edit.likely.len() {
+        return None;
+    }
+    let original = raw.get(start..end - edit.likely.len() + edit.heard.len())?;
+    // The existing forward projection verifies uniqueness, the full display
+    // and each recorded component of a multi-part correction.
+    (original.trim() == original && corrected_quote(row, original).as_deref() == Some(quote))
+        .then_some(original)
+}
+
 // The reversible correction can span several edits, only some of which
 // fall inside the quote. All offsets refer to the original physical turn.
 fn corrected_quote(source: &TranscriptTurn, quote: &str) -> Option<String> {
