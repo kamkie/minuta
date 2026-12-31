@@ -126,6 +126,14 @@ pub(super) fn suggest(state: &mut MeetingTopics, before: &[Topic], data: &Value)
     }
 }
 
+fn mirrors(h: &store::Highlight, q: &store::SpokenQuestion) -> bool {
+    h.kind == store::Kind::Question
+        && q.text == h.text
+        && q.sources
+            .iter()
+            .any(|s| s["turn_id"] == h.turn_id && s["quote"] == h.quote)
+}
+
 pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     let pos = index(board, from)
         .filter(|_| from != to && index(board, to).is_some())
@@ -143,6 +151,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let mut evidence = Vec::new();
     let mut shared = Vec::new();
     let mut folded = Vec::new();
+    let mut asking_turns = Vec::new();
     let mut renamed = BTreeMap::new();
     let mut counter = dest
         .fields
@@ -150,6 +159,21 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         .and_then(Value::as_u64)
         .unwrap_or_default();
     for (i, h) in source.related.iter().enumerate() {
+        // Questions can fold across turns. Keep one board entry and journal
+        // both its destination ID and the original question that owned it.
+        if let Some(q) = source.questions.iter().find(|q| mirrors(h, q))
+            && let Some(peer) = dest.questions.iter().find(|peer| peer.text == q.text)
+            && let Some(other) = dest.related.iter().find(|other| mirrors(other, peer))
+            && h.turn_id != other.turn_id
+            && !other.entry_id.is_empty()
+            && !q.question_id.is_empty()
+        {
+            renamed.insert(h.entry_id.clone(), other.entry_id.clone());
+            facts.push(json!([i, other.entry_id, true, other, q.question_id]));
+            folded.push(other.entry_id.clone());
+            asking_turns.push((h, other.entry_id.clone()));
+            continue;
+        }
         if let Some(other) = dest.related.iter().find(|other| {
             other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text
         }) {
@@ -237,6 +261,11 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
                 .and_then(|id| paired.get(id))
             {
                 revision["question_id"] = json!(id);
+            }
+        }
+        for (h, id) in &asking_turns {
+            if item["turn_id"] == h.turn_id && item["quote"] == h.quote {
+                history::append(&mut item, &json!({"revisions":[{"entry_id":id}]}));
             }
         }
         if let Some(row) = timeline.iter_mut().find(|r| history::same(r, &item)) {
@@ -336,6 +365,34 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     Ok(())
 }
 
+fn return_question_entry(
+    source: &mut Topic,
+    dest: &Topic,
+    entry: &Value,
+    i: usize,
+    current: &store::SpokenQuestion,
+) {
+    let old = &source.questions[i];
+    let old_entry = entry["facts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|key| key[4] == old.question_id)
+        .and_then(|key| key[0].as_u64())
+        .and_then(|index| source.related.get(index as usize))
+        // Older journals kept the two entries separate.
+        .or_else(|| source.related.iter().find(|h| mirrors(h, old)));
+    if let Some(previous) = old_entry
+        && let Some(h) = dest.related.iter().find(|h| mirrors(h, current))
+        && let Some(proof) = current.sources.iter().find(|s| s["turn_id"] == h.turn_id)
+    {
+        let mut copy = h.clone();
+        copy.entry_id.clone_from(&previous.entry_id);
+        source.fields.remove("summary");
+        super::board::attach(source, copy, proof.clone());
+    }
+}
+
 pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let entry = board
         .memory
@@ -362,6 +419,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
             gone.extend(key[0].as_u64().map(|n| n as usize));
         } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
+            if key[4].is_string() {
+                // This question had its own asking turn. Only a re-ask
+                // should replace that entry, together with the question.
+                continue;
+            }
             let mut fact = if key[2] == true {
                 let Some(original) = key[0].as_u64().and_then(|n| source.related.get(n as usize))
                 else {
@@ -478,6 +540,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         }
         if !changed && !reasked && reanchors.is_empty() {
             continue;
+        }
+        if reasked {
+            return_question_entry(&mut source, dest, &entry, i, current);
         }
         questions.insert(current.question_id.clone(), original.question_id.clone());
         if changed {

@@ -641,6 +641,56 @@ fn withdrawal_survives_reusing_a_previously_withdrawn_quote() {
 }
 
 #[test]
+fn rephrase_across_different_turns_stays_with_its_question_on_undo_and_split() {
+    for answered in [false, true] {
+        let mut live = aligned(&["When?", "When?", "Gate", "When exactly?", "943"]);
+        let [a, b] = topics(&mut live);
+        let left = ask(&mut live, &a, "When?", "year", 1);
+        ask(&mut live, &b, "When?", "year", 2);
+        live.fact(&a, 3, "Gate", "East gate");
+        let original = live.topic(&a).related[0].entry_id.clone();
+        merge_topics(&mut live, &a, &b);
+        let mut unchanged = live.topics.clone();
+        merge::undo(&mut unchanged).unwrap();
+        for (i, topic) in unchanged.topics.iter().enumerate() {
+            assert_eq!(topic.related[0].turn_id, i as u64 + 1);
+            assert_eq!(topic.questions[0].sources.len(), 1);
+        }
+        let right = ask(&mut live, &b, "When exactly?", "year", 4);
+        if answered {
+            apply(&mut live, answer(&right, 5, "943"));
+        }
+        let merged = reload_and_export(&mut live);
+        assert!(!merged.contains("  - When?"), "{merged}");
+        merge::undo(&mut live.topics).unwrap();
+        let notes = reload_and_export(&mut live);
+        for id in [&a, &b] {
+            let topic = live.topic(id);
+            let q = &topic.questions[0];
+            assert_eq!(q.text, "When exactly?");
+            assert_eq!(topic.related[0].text, q.text);
+            assert_eq!(topic.related[0].turn_id, 4);
+            assert_eq!(q.sources.len(), 2);
+            assert_eq!(q.sources[1]["turn_id"], 4);
+        }
+        assert!(!notes.contains("  - When?"), "{notes}");
+        let new = apply(
+            &mut live,
+            json!({"op":"split_topic","source_topic_id":a,"new_title":"Dating","move_entry_ids":[left]}),
+        );
+        let notes = reload_and_export(&mut live);
+        let moved = live.topic(new["topic_id"].as_str().unwrap());
+        assert_eq!(moved.related[0].entry_id, original);
+        assert_eq!(moved.related[0].text, "When exactly?");
+        assert_eq!(moved.fields["timeline"][0]["revisions"][0]["text"], "When?");
+        assert_eq!(live.topic(&a).related.len(), 1);
+        assert_eq!(live.topic(&a).related[0].text, "East gate");
+        assert_eq!(notes.matches("  - When exactly?").count(), 2, "{notes}");
+        assert!(!notes.contains("  - When?"), "{notes}");
+    }
+}
+
+#[test]
 fn withdrawn_then_reconfirmed_answer_reaches_both_aliases() {
     for i in [0usize, 1] {
         for reask in [false, true] {
