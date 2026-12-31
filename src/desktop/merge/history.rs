@@ -123,6 +123,37 @@ fn answers(questions: &[SpokenQuestion], row: &Value) -> bool {
         .any(|proof| same(proof, row))
 }
 
+// A folded pair shared text, turn and kind at merge time. Older journals
+// recorded only that match, so retain independent task details in that case.
+pub(super) fn folded_fact(
+    original: &Highlight,
+    current: &Highlight,
+    snapshot: &Value,
+) -> Highlight {
+    let mut fact = original.clone();
+    fact.entry_id.clone_from(&current.entry_id);
+    fact.text.clone_from(&current.text);
+    fact.kind = current.kind;
+    if current.turn_id != original.turn_id
+        || snapshot.is_object() && snapshot["quote"] != current.quote
+    {
+        fact.turn_id = current.turn_id;
+        fact.quote.clone_from(&current.quote);
+    }
+    if let Ok(before) = serde_json::from_value::<Highlight>(snapshot.clone()) {
+        if before.owner != current.owner {
+            fact.owner.clone_from(&current.owner);
+        }
+        if before.deadline != current.deadline {
+            fact.deadline.clone_from(&current.deadline);
+        }
+        if before.intent != current.intent {
+            fact.intent.clone_from(&current.intent);
+        }
+    }
+    fact
+}
+
 pub(super) fn answer_fields(topic: &Topic) -> Value {
     json!({"known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
         "intent":topic.fields.get("intent"),"detail":topic.detail,"evidence":topic.fields.get("evidence"),

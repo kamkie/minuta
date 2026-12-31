@@ -1,6 +1,8 @@
 use super::*;
 use crate::store::{AnswerState, Correction, TopicStatus};
 
+mod topic_history;
+
 /// A meeting without a window. It applies effects the way Desktop does.
 #[derive(Default)]
 pub(in crate::desktop) struct Live {
