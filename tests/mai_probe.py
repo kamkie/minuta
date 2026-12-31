@@ -1,0 +1,319 @@
+"""Opt-in MAI after-Stop experiment for #114 synthetic fixtures. See docs/MAI_PROBE.md."""
+import argparse
+import base64
+from dataclasses import dataclass
+import hashlib
+import http.client
+import io
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import time
+import wave
+
+MODEL = "microsoft/mai-transcribe-2.5"
+HOST = "openrouter.ai"
+ROUTE = "/api/v1/audio/transcriptions"
+TIMEOUT = 65  # seconds, allowing for the documented 60 s upstream timeout
+PROFILES = {"personal": "MINUTA_OPENROUTER_PERSONAL", "work": "MINUTA_OPENROUTER_WORK"}
+
+
+def request_body(pcm):
+    if not 0 < len(pcm) <= 8000 * 48 or len(pcm) % 48:
+        raise ValueError("Expected 1–8000 ms of 24 kHz mono PCM16")
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", ""))
+        wav.writeframes(pcm)
+    return json.dumps({
+        "model": MODEL,
+        "input_audio": {"format": "wav", "data": base64.b64encode(data.getvalue()).decode()},
+        "response_format": "verbose_json",
+        "timestamp_granularities": ["word", "segment"],
+        "provider": {"options": {"azure": {"diarization": {"enabled": True}}}},
+    }).encode()
+
+
+def post(key, body):
+    connection = http.client.HTTPSConnection(HOST, timeout=TIMEOUT)
+    try:
+        connection.request("POST", ROUTE, body, {
+            "Content-Type": "application/json", "Authorization": "Bearer " + key,
+        })
+        response = connection.getresponse()
+        return response.status, response.getheader("X-Generation-Id"), response.read(2_000_000)
+    finally:
+        connection.close()
+
+
+def number(value):
+    return type(value) in (float, int) and 0 <= value < math.inf
+
+
+def reading(reply, span, attempt):
+    """Use one clock per request. Never promote a provider index to a meeting identity."""
+    text = reply["text"]
+    if not isinstance(text, str) or not text.strip() or not isinstance(reply["words"], list):
+        raise ValueError
+    start = span["start_ms"]
+    if "duration" in reply:
+        duration = reply["duration"]
+        if not number(duration) or round(duration * 1000) != span["end_ms"] - start:
+            raise ValueError
+    words, speakers = [], []
+    for row in reply["words"]:
+        word, a, b = row["word"], row["start"], row["end"]
+        if not isinstance(word, str) or not word.strip() or not number(a) or not number(b):
+            raise ValueError
+        left, right = start + round(a * 1000), start + round(b * 1000)
+        if not start <= left < right <= span["end_ms"] or (words and left < words[-1][2]):
+            raise ValueError
+        speaker = row.get("speaker")
+        if type(speaker) is not int or speaker < 0:
+            speaker = None
+        words.append([word, left, right])
+        speakers.append([attempt, speaker] if speaker is not None else None)
+    if not words or text.split() != " ".join(w[0] for w in words).split():
+        raise ValueError
+    return dict(id=span["id"], text=text, words=words, local_speakers=speakers)
+
+
+def interval(span):
+    return {k: span[k] for k in ("meeting", "channel", "start_ms", "end_ms")}
+
+
+def overlaps(a, b):
+    return (a["meeting"] == b["meeting"] and a["channel"] == b["channel"]
+            and a["start_ms"] < b["end_ms"] and b["start_ms"] < a["end_ms"])
+
+
+def excluded(span, control):
+    flags = {"private", "muted", "manual_edit"}
+    return (span["kind"] != "synthetic"
+            or any(row.get(k) for row in (span, control) for k in flags)
+            or any(row.get("manual_edit") == "" for row in (span, control))
+            or not flags.isdisjoint(span.get("tags", [])))
+
+
+def eligible(spans, controls, prior):
+    """Reject the entire window on an intersection, including aliases of protected PCM."""
+    protected = [s for s in spans if excluded(s, controls[s["id"]])]
+
+    def source(s):
+        return dict(meeting=s["wav"], channel=s["track"],
+                    start_ms=s["start_ms"] - s["origin_ms"], end_ms=s["end_ms"] - s["origin_ms"])
+
+    selected = []
+    for span in spans:
+        if any(overlaps(span, p) or overlaps(source(span), source(p)) for p in protected):
+            continue
+        if any(overlaps(span, p) for p in prior):
+            continue
+        if any(overlaps(span, s) or overlaps(source(span), source(s)) for s in selected):
+            continue
+        selected.append(span)
+    return selected
+
+
+@dataclass
+class Session:
+    profile: str
+    enabled: bool = False
+    private: bool = False
+    stopped: bool = False
+    cancelled: bool = False
+    revision: int = 0
+
+    def allowed(self):
+        return self.enabled and not self.private and self.stopped and not self.cancelled
+
+
+class Review:
+    """A disposable overlay. Controls, confirmed identities and the first pass stay intact."""
+    def __init__(self, first, session, prior=()):
+        self.first = first
+        self.session = session
+        self.prior = list(prior)
+        self.attempts = []
+        self.changes = {}
+
+    def predictions(self):
+        return [self.changes.get(k, v) for k, v in self.first.items()]
+
+    def submit(self, span, pcm, send, keys):
+        session = self.session
+        if not session.allowed() or not eligible([span], self.first, self.prior + self.attempts):
+            return
+        profile, revision = session.profile, session.revision
+        key = keys.get(PROFILES[profile])
+        if not key:
+            raise ValueError("Missing selected OpenRouter profile key")
+        if len(pcm) != (span["end_ms"] - span["start_ms"]) * 48:
+            raise ValueError("Audio length mismatch")
+        body = request_body(pcm)
+        event = dict(interval(span), id=span["id"], provider="mai", status="pending",
+                     seconds=None, usd=None, attempt=len(self.attempts) + 1)
+        self.attempts.append(event)
+        started = time.monotonic()
+        try:
+            status, generation, raw = send(key, body)
+            event.update(http=status, generation=generation)
+            if status != 200:
+                event["status"] = f"http-{status}"
+                return
+            if generation and any(e.get("generation") == generation for e in self.attempts[:-1]):
+                event["status"] = "duplicate"
+                return
+            reply = json.loads(raw)
+            usage = reply.get("usage")
+            if isinstance(usage, dict):
+                for name, field in (("cost", "usd"), ("seconds", "seconds")):
+                    if number(usage.get(name)):
+                        event[field] = usage[name]
+            if not session.allowed() or (profile, revision) != (session.profile, session.revision):
+                event["status"] = "stale"
+                return
+            if time.monotonic() - started > TIMEOUT:
+                event["status"] = "late"
+                return
+            if "error" in reply:
+                raise ValueError
+            result = reading(reply, span, event["attempt"])
+            previous = self.first[span["id"]]
+            for name in ("speaker", "confirmed"):
+                if name in previous:
+                    result[name] = previous[name]
+            self.changes[span["id"]] = result
+            event["status"] = "changed" if result["text"] != previous["text"] else "unchanged"
+        except KeyboardInterrupt:
+            session.cancelled = True
+            event["status"] = "cancelled"
+        except TimeoutError:
+            event["status"] = "timeout"
+        except (OSError, http.client.HTTPException):
+            event["status"] = "transport"
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            event["status"] = "invalid"
+        finally:
+            event["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+
+    def totals(self, selected):
+        complete = all(e["usd"] is not None and e["seconds"] is not None for e in self.attempts)
+        return dict(requests=len(self.attempts), accepted=len(self.changes),
+                    corrections=sum(e["status"] == "changed" for e in self.attempts),
+                    known_paid=sum((e["usd"] or 0) > 0 for e in self.attempts),
+                    known_usd=sum(e["usd"] or 0 for e in self.attempts),
+                    known_seconds=sum(e["seconds"] or 0 for e in self.attempts),
+                    accounting="complete" if complete else "partial",
+                    remaining=[s["id"] for s in selected if s["id"] not in self.changes])
+
+
+def control(shared, spans, digest, path):
+    data = shared["read_json"](path)
+    if data["version"] != 1 or data["fixture_sha256"] != digest:
+        raise ValueError("Mismatched control fixture")
+    rows = shared["predictions_by_id"](spans, data["predictions"])
+    if len(rows) != len(spans) or any("text" not in p for p in rows.values()):
+        raise ValueError("Expected text for every span in the control")
+    return rows
+
+
+def plan(spans, first, prior, smoke, pcm24):
+    candidates = eligible(spans, first, prior)
+    selected = [s for s in candidates if (s["id"] == smoke if smoke is not None else s["split"] == "eval")]
+    if not selected:
+        raise ValueError("No eligible synthetic spans")
+    return [(s, pcm24(s)) for s in selected]
+
+
+def prior_intervals(data, digest):
+    if isinstance(data, dict):
+        if data["fixture_sha256"] != digest:
+            raise ValueError("Mismatched prior review fixture")
+        data = data.get("prior", []) + data["attempts"]
+    if not isinstance(data, list):
+        raise ValueError("Expected prior review intervals")
+    for row in data:
+        if (row["channel"] not in ("mic", "system") or not row["meeting"]
+                or not 0 <= row["start_ms"] < row["end_ms"]):
+            raise ValueError("Invalid prior interval")
+    return data
+
+
+def preview(batch, digest, profile):
+    rows = [dict(interval(s), id=s["id"], pcm_sha256=hashlib.sha256(pcm).hexdigest())
+            for s, pcm in batch]
+    seconds = sum(len(pcm) for _, pcm in batch) / 48000
+    details = dict(host=HOST, model=MODEL, profile=profile, fixture_sha256=digest,
+                   seconds=seconds, estimate_usd=seconds * 0.10 / 3600, uploads=rows)
+    details["approval"] = hashlib.sha256(json.dumps(details, sort_keys=True).encode()).hexdigest()
+    return details
+
+
+def evaluate(review, batch, send, keys):
+    started = time.monotonic()
+    profile, revision = review.session.profile, review.session.revision
+    for span, pcm in batch:
+        if not review.session.allowed() or (profile, revision) != (review.session.profile, review.session.revision):
+            break
+        review.submit(span, pcm, send, keys)
+        if review.attempts and review.attempts[-1].get("http") in (400, 401, 402, 403, 429):
+            break
+    return round((time.monotonic() - started) * 1000)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("first", type=Path)
+    parser.add_argument("--replay", type=Path, default=Path(__file__).with_name("bilingual.py"),
+                        help="location of the #114 bilingual.py scorer")
+    parser.add_argument("--astra", type=Path, help="independent matched Astra control")
+    parser.add_argument("--prior", type=Path, help="previous result or JSON list of covered or unresolved intervals")
+    parser.add_argument("--smoke", help="single synthetic span ID, instead of the eval split")
+    parser.add_argument("--profile", choices=PROFILES, required=True)
+    parser.add_argument("--upload-after-stop", metavar="APPROVAL", help="send exactly the previewed audio")
+    parser.add_argument("--output", type=Path, help="new local result JSON for a paid run")
+    args = parser.parse_args()
+    if bool(args.output) != bool(args.upload_after_stop):
+        parser.error("Use --output and --upload-after-stop together")
+    shared = runpy.run_path(str(args.replay))
+    manifest = shared["read_json"](args.fixture)
+    if manifest.get("private") or manifest.get("muted"):
+        parser.error("Ineligible fixture")
+    spans = shared["load_fixture"](args.fixture)
+    digest = shared["fixture_sha256"](spans)
+    first = control(shared, spans, digest, args.first)
+    controls = {"first": first}
+    if args.astra:
+        controls["astra"] = control(shared, spans, digest, args.astra)
+    prior = prior_intervals(shared["read_json"](args.prior), digest) if args.prior else []
+    batch = plan(spans, first, prior, args.smoke, shared["pcm24"])
+    details = preview(batch, digest, args.profile)
+    if not args.upload_after_stop:
+        print(json.dumps(details, indent=2))
+        return
+    if args.upload_after_stop != details["approval"]:
+        parser.error("Preview changed")
+    if not os.environ.get(PROFILES[args.profile]):
+        parser.error("Missing selected OpenRouter profile key")
+    session = Session(args.profile, enabled=True, stopped=True)
+    review = Review(first, session, prior)
+    selected = [s for s, _ in batch]
+    scores = {name: shared["score"](selected, [rows[s["id"]] for s in selected])
+              for name, rows in controls.items()}
+    with args.output.open("x", encoding="utf-8") as output:
+        elapsed = evaluate(review, batch, post, os.environ)
+        predictions = review.predictions()
+        selected_ids = {s["id"] for s in selected}
+        scores["mai"] = shared["score"](selected, [p for p in predictions if p["id"] in selected_ids])
+        report = dict(version=1, fixture_sha256=digest, variant="mai-after-stop",
+                      settings=details, predictions=predictions, scores=scores,
+                      prior=prior, attempts=review.attempts, totals=review.totals(selected), review_ms=elapsed)
+        json.dump(report, output, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+if __name__ == "__main__":
+    main()

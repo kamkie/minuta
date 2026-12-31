@@ -1,0 +1,294 @@
+"""Offline contract and schedule tests. Run with python -I -B tests/mai_review.py."""
+import base64
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mai_probe as probe
+
+
+def span(i, **options):
+    row = dict(id=f"s{i}", meeting="demo", channel="system", start_ms=9000 + i * 500,
+               end_ms=9500 + i * 500, kind="synthetic", split="eval", origin_ms=9000,
+               wav="demo.wav", track=1)
+    return row | options
+
+
+def response(generation="a", **fields):
+    reply = dict(text="Tak sure", usage=dict(seconds=0.5, cost=0.000014),
+                 words=[dict(word="Tak", start=0, end=0.25, speaker=0),
+                        dict(word="sure", start=0.25, end=0.5, speaker=1)])
+    return 200, generation, json.dumps(reply | fields).encode()
+
+
+def decode(body):
+    data = json.loads(body)["input_audio"]["data"]
+    with wave.open(io.BytesIO(base64.b64decode(data, validate=True))) as wav:
+        return wav.getparams()[:3], wav.readframes(wav.getnframes())
+
+
+KEYS = {"MINUTA_OPENROUTER_PERSONAL": "p", "MINUTA_OPENROUTER_WORK": "w"}
+PCM = b"\x01\x00" * 12000
+REPLAY = Path(__file__).with_name("bilingual.py")
+if "--replay" in sys.argv:
+    index = sys.argv.index("--replay")
+    REPLAY = Path(sys.argv[index + 1])
+    del sys.argv[index:index + 2]
+
+
+class Probe(unittest.TestCase):
+    def setUp(self):
+        self.first = {f"s{i}": dict(id=f"s{i}", text="old", speaker="Me" if i == 0 else "A")
+                      for i in range(5)}
+        self.session = probe.Session("personal", enabled=True, stopped=True)
+        self.review = probe.Review(self.first, self.session)
+        self.batch = [(span(i), PCM) for i in range(5)]
+
+    def run_batch(self, send, n=5):
+        probe.evaluate(self.review, self.batch[:n], send, KEYS)
+
+    def test_wire_and_profile_isolation(self):
+        for profile, key in [("personal", "p"), ("work", "w")]:
+            session = probe.Session(profile, enabled=True, stopped=True)
+            review = probe.Review(self.first, session)
+            with patch.object(probe.http.client, "HTTPSConnection") as https:
+                connection = https.return_value
+                reply = connection.getresponse.return_value
+                reply.status, reply.getheader.return_value, reply.read.return_value = response()
+                review.submit(span(0), PCM, probe.post, KEYS)
+                https.assert_called_once_with("openrouter.ai", timeout=65)
+                method, route, body, headers = connection.request.call_args.args
+                self.assertEqual((method, route), ("POST", "/api/v1/audio/transcriptions"))
+                self.assertEqual(headers, {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+                data = json.loads(body)
+                self.assertEqual(data.pop("input_audio")["format"], "wav")
+                self.assertEqual(data, {
+                    "model": "microsoft/mai-transcribe-2.5", "response_format": "verbose_json",
+                    "timestamp_granularities": ["word", "segment"],
+                    "provider": {"options": {"azure": {"diarization": {"enabled": True}}}},
+                })
+                self.assertEqual(decode(body), ((1, 2, 24000), PCM))
+                self.assertEqual(review.attempts[0]["generation"], "a")
+                connection.close.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.review.submit(span(0), PCM, Mock(), {"MINUTA_OPENROUTER_WORK": "w"})
+
+    def test_cap_and_binding(self):
+        self.assertLess(len(probe.request_body(bytes(8000 * 48))), 513000)
+        for size in (0, 47, 8001 * 48):
+            with self.assertRaises(ValueError):
+                probe.request_body(bytes(size))
+        with self.assertRaises(ValueError):
+            self.review.submit(span(0), PCM[:-48], Mock(), KEYS)
+        original = probe.preview(self.batch, "hash", "work")
+        for changed in (probe.preview(self.batch, "hash", "personal"),
+                        probe.preview(self.batch, "other", "work"),
+                        probe.preview([(span(0), bytes(len(PCM)))] + self.batch[1:], "hash", "work")):
+            self.assertNotEqual(changed["approval"], original["approval"])
+        self.assertAlmostEqual(original["estimate_usd"], 2.5 * 0.1 / 3600)
+
+    def test_off_private_reopen_resume_and_recording(self):
+        send = Mock()
+        for state in [probe.Session("personal", stopped=True),
+                      probe.Session("personal", enabled=True),
+                      probe.Session("personal", enabled=True, stopped=True, private=True)]:
+            for stopped in (False, True):
+                if state.enabled and not state.private and stopped:
+                    continue
+                state.revision += 1
+                state.stopped = stopped
+                probe.Review(self.first, state).submit(span(0), PCM, send, {})
+        send.assert_not_called()
+        self.session.cancelled = True
+        self.run_batch(send)
+        send.assert_not_called()
+
+    def test_no_protected_pcm_or_aliases(self):
+        rows = [span(0), span(1, tags=["private"]), span(2, muted=True), span(3),
+                span(4, meeting="alias", origin_ms=10500)]
+        self.first["s3"]["manual_edit"] = True
+        markers = {s["id"]: bytes([i + 1, 0]) * 12000 for i, s in enumerate(rows)}
+        batch = probe.plan(rows, self.first, [], None, lambda s: markers[s["id"]])
+        send = Mock(return_value=response())
+        probe.evaluate(self.review, batch, send, KEYS)
+        send.assert_called_once()
+        self.assertEqual(decode(send.call_args.args[1])[1], PCM)
+        self.assertEqual(self.review.predictions()[3], self.first["s3"])
+        for row in [span(0, kind="cropped"), span(0, kind="natural"), span(0, split="tune")]:
+            with self.assertRaises(ValueError):
+                probe.plan([row], self.first, [], None, Mock())
+        self.assertFalse(probe.eligible([span(0), span(1, start_ms=9499, private=True)], self.first, []))
+
+    def test_adjacent_words_and_request_local_speakers(self):
+        self.run_batch(Mock(side_effect=[response(), response("b")]), 2)
+        a, b = self.review.predictions()[:2]
+        self.assertEqual(a["words"], [["Tak", 9000, 9250], ["sure", 9250, 9500]])
+        self.assertEqual(b["words"][0], ["Tak", 9500, 9750])
+        self.assertEqual(a["local_speakers"], [[1, 0], [1, 1]])
+        self.assertEqual(b["local_speakers"], [[2, 0], [2, 1]])
+        self.assertEqual((a["speaker"], b["speaker"]), ("Me", "A"))
+        self.assertEqual(self.first["s0"]["text"], "old")
+        self.review.changes.clear()
+        self.assertEqual(self.review.predictions(), list(self.first.values()))
+
+    def test_missing_speakers_and_incomplete_usage(self):
+        self.run_batch(Mock(return_value=response(text="old", words=[dict(word="old", start=0, end=.5)],
+                                                  usage={"seconds": 0.5})), 1)
+        self.assertEqual(self.review.predictions()[0]["local_speakers"], [None])
+        totals = self.review.totals([s for s, _ in self.batch])
+        self.assertEqual((totals["accepted"], totals["corrections"]), (1, 0))
+        self.assertEqual(totals["accounting"], "partial")
+        self.assertIsNone(self.review.attempts[0]["usd"])
+
+    def test_partial_timeout_and_rate_limit(self):
+        send = Mock(side_effect=[response(), TimeoutError(), response("b", words=[]), (429, None, b"")])
+        self.run_batch(send)
+        self.assertEqual([e["status"] for e in self.review.attempts],
+                         ["changed", "timeout", "invalid", "http-429"])
+        self.assertEqual(self.review.predictions()[1:], list(self.first.values())[1:])
+        totals = self.review.totals([s for s, _ in self.batch])
+        self.assertEqual((totals["requests"], totals["known_paid"], totals["corrections"]), (4, 2, 1))
+        self.assertEqual((totals["accounting"], totals["known_seconds"]), ("partial", 1))
+        self.assertAlmostEqual(totals["known_usd"], 0.000028)
+        self.assertEqual(totals["remaining"], ["s1", "s2", "s3", "s4"])
+        self.review.submit(span(1), PCM, send, KEYS)
+        self.assertEqual(send.call_count, 4)
+
+    def test_cut_crossing_duplicate_and_partial_words(self):
+        with self.assertRaises(ValueError):
+            probe.reading(json.loads(response(duration=.25)[2]), span(0), 1)
+        for words in ([dict(word="Tak sure", start=-0.1, end=0.5)],
+                      [dict(word="Tak sure", start=0, end=0.501)],
+                      [dict(word="Tak", start=0, end=0.2)],
+                      [dict(word="Tak", start=0, end=0.2), dict(word="sure", start=0, end=0.2)],
+                      [dict(word="Tak sure", start=True, end=0.5)]):
+            with self.assertRaises(ValueError):
+                probe.reading(json.loads(response(words=words)[2]), span(0), 1)
+        self.run_batch(Mock(side_effect=[(200, None, b"{"), response("a"), response("a")]), 3)
+        self.assertEqual([e["status"] for e in self.review.attempts], ["invalid", "changed", "duplicate"])
+        self.assertEqual(self.review.totals([s for s, _ in self.batch])["known_paid"], 1)
+
+    def test_prior_coverage_including_other_reviewers(self):
+        for provider in ("astra", "mai", "repair"):
+            prior = [dict(probe.interval(span(0)), provider=provider)]
+            rows = [span(0), span(1, start_ms=9499), span(2, channel="mic", track=0, start_ms=9000),
+                    span(3, meeting="other", wav="other.wav", start_ms=9000)]
+            self.assertEqual(probe.eligible(rows, self.first, prior), rows[2:])
+        send = Mock(return_value=response())
+        self.run_batch(send, 1)
+        self.run_batch(send, 1)
+        send.assert_called_once()
+        report = dict(fixture_sha256="hash", attempts=self.review.attempts)
+        with self.assertRaises(ValueError):
+            probe.prior_intervals(report, "different")
+        previous = probe.prior_intervals(report, "hash")
+        self.assertEqual(probe.eligible([span(0), span(1)], self.first, previous), [span(1)])
+
+    def test_preview_fails_closed_on_missing_or_stale_controls(self):
+        data = dict(version=1, fixture_sha256="hash", predictions=[])
+        shared = dict(read_json=lambda _: data, predictions_by_id=lambda spans, rows: {})
+        for digest in ("hash", "changed"):
+            with self.assertRaises(ValueError):
+                probe.control(shared, [span(0)], digest, "first")
+        for s in (span(0, private=True), span(0, tags=["muted"]), span(0, kind="natural")):
+            with self.assertRaises(ValueError):
+                probe.plan([s], self.first, [], s["id"], Mock())
+        self.first["s0"]["manual_edit"] = ""
+        self.assertFalse(probe.eligible([span(0)], self.first, []))
+
+    def test_cancel_after_upload_and_late_success(self):
+        self.run_batch(Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(self.review.attempts[0]["status"], "cancelled")
+        self.assertEqual(self.review.totals([s for s, _ in self.batch])["accounting"], "partial")
+        self.session.cancelled = False
+        with patch.object(probe.time, "monotonic", side_effect=[0, 66, 66]):
+            self.review.submit(span(1), PCM, Mock(return_value=response()), KEYS)
+        self.assertEqual(self.review.attempts[1]["status"], "late")
+        self.assertEqual(self.review.totals([s for s, _ in self.batch])["known_paid"], 1)
+        self.assertFalse(self.review.changes)
+
+    def test_slow_after_stop_response_and_duplicate_stop(self):
+        def finish(key, body):
+            self.session.stopped = True
+            self.review.submit(span(0), PCM, finish, KEYS)
+            return response()
+
+        with patch.object(probe.time, "monotonic", side_effect=[0, 16, 16]):
+            self.review.submit(span(0), PCM, finish, KEYS)
+        self.assertEqual(len(self.review.attempts), 1)
+        self.assertEqual(self.review.attempts[0]["elapsed_ms"], 16000)
+        self.assertEqual(self.review.attempts[0]["status"], "changed")
+
+    def test_stale_after_upload_still_counts_cost(self):
+        for field, value in [("revision", 2), ("private", True), ("cancelled", True),
+                             ("stopped", False), ("enabled", False), ("profile", "work")]:
+            session = probe.Session("personal", enabled=True, stopped=True)
+            review = probe.Review(self.first, session)
+
+            def finish(key, body):
+                setattr(session, field, value)
+                return response()
+
+            review.submit(span(0), PCM, finish, KEYS)
+            self.assertEqual(review.attempts[0]["status"], "stale")
+            self.assertFalse(review.changes)
+            self.assertEqual(review.totals([s for s, _ in self.batch])["accounting"], "complete")
+            self.assertEqual(review.totals([s for s, _ in self.batch])["known_paid"], 1)
+
+    @unittest.skipUnless(REPLAY.is_file(), "paired scoring needs #114 bilingual.py")
+    def test_paired_cli_with_real_scorer(self):
+        # A stereo recording with one eligible half-second on track 1.
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((2, 2, 24000, 0, "NONE", ""))
+            wav.writeframes(b"\x03\x00\x01\x00" * 12000 + b"\x04\x00\x02\x00" * 12000)
+        original_open = wave.open
+
+        def open_audio(path, mode="rb"):
+            return original_open(io.BytesIO(audio.getvalue()) if isinstance(path, str) else path, mode)
+
+        fixture = Path("fixture.json")
+        rows = [span(0, language="mixed", speaker="A", text="Tak sure"),
+                span(1, language="en", speaker="B", text="old", tags=["muted"])]
+        files = {fixture: dict(version=1, spans=rows)}
+        args = ["mai_probe.py", str(fixture), "auto", "--profile", "work",
+                "--astra", "astra", "--replay", str(REPLAY)]
+        shared = probe.runpy.run_path(str(REPLAY))
+        with (patch.object(wave, "open", side_effect=open_audio),
+              patch.object(Path, "read_text", lambda path, **kw: json.dumps(files[path])),
+              patch.object(probe, "post", return_value=response()) as send,
+              patch.dict(probe.os.environ, KEYS, clear=True), patch.object(sys, "argv", args)):
+            digest = shared["fixture_sha256"](shared["load_fixture"](fixture))
+            for name, text in [("auto", "old"), ("astra", "Tak")]:
+                files[Path(name)] = dict(version=1, fixture_sha256=digest,
+                                         predictions=[dict(id="s0", text=text), self.first["s1"]])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                probe.main()
+            send.assert_not_called()
+            details = json.loads(out.getvalue())
+            self.assertEqual(details["seconds"], 0.5)
+            args.extend(["--upload-after-stop", details["approval"], "--output", "result.json"])
+            output = io.StringIO()
+            with patch.object(Path, "open", return_value=contextlib.nullcontext(output)) as new:
+                probe.main()
+                new.assert_called_once_with("x", encoding="utf-8")
+            send.assert_called_once()
+            self.assertEqual(decode(send.call_args.args[1])[1], PCM)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["fixture_sha256"], digest)
+            self.assertEqual(result["predictions"][1], self.first["s1"])
+            self.assertEqual(result["totals"]["remaining"], [])
+            self.assertEqual([score["eval/synthetic"]["all"]["full"]["errors"]
+                              for score in result["scores"].values()], [2, 1, 0])
+            self.assertEqual(shared["score"](shared["load_fixture"](fixture), result["predictions"])
+                             ["eval/synthetic"]["all"]["full"]["errors"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

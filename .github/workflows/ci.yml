@@ -29,6 +29,7 @@ jobs:
             throw "Expected tag v$version, got $env:GITHUB_REF_NAME"
           }
       - run: cargo fmt --all --check
+      - run: python -I -B tests/mai_review.py
       - run: python -I -B tests/speakers.py
       - run: python -I -B tests/cohere.py
       - run: python -I -B tests/test_bilingual.py
