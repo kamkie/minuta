@@ -126,3 +126,104 @@ fn joined_hint_source_retries_once_only_if_previously_sent(cx: &mut gpui_kit::Te
         f.rt.block_on(script).unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn requested_hint_replaced_once_with_automatic_hints_off(cx: &mut gpui_kit::TestAppContext) {
+    for case in [
+        "plain",
+        "hover",
+        "queued",
+        "new_request",
+        "silent",
+        "automatic",
+    ] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let turn = server.begin("count").await;
+            assert_eq!(
+                state(&turn)["guidance"]["requested"] == true,
+                case != "automatic"
+            );
+            let mut first = card("Can they deliver 40 trays?", json!([1]));
+            // The request comes from the UI, regardless of the model's flag.
+            first["hint_ops"][0]["requested"] = json!(case == "automatic");
+            server.answer("count", &update(first), 100).await;
+            if case != "automatic" {
+                let next = server.begin("repair").await;
+                assert_eq!(state(&next)["guidance"]["requested"], true);
+                assert!(message(&next).contains("14 trays"));
+                let mut answer = card("Can they deliver 14 trays?", json!([1]));
+                answer["board_ops"] = json!([]);
+                if case == "silent" {
+                    answer["hint_ops"] = json!([]);
+                }
+                server.answer("repair", &update(answer), 200).await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, w, cx| {
+            v.prefs.automatic = case == "automatic";
+            if case == "queued" {
+                let mut reading = crate::desktop::assistant::hint_from(
+                    &json!({"kind":"ask","text":"Who brings the rice?"}),
+                )
+                .unwrap();
+                crate::desktop::hints::remember(&mut v.topics, &mut reading, 1);
+                v.hints.push(reading);
+                v.hover = true;
+            }
+            v.session.hint_requested = case != "automatic";
+            v.request_with("memory", None, true, w, cx).unwrap();
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            v.prefs.automatic = false;
+            let old = v.hints.len() - 1;
+            assert!(v.hints[old].record.is_some());
+            assert_eq!(v.hints[old].hidden, case == "queued");
+            if case == "hover" {
+                v.hover = true;
+            }
+            correct_caption(v, cx, 1, "40", "14", false);
+            if case == "hover" {
+                assert!(!v.hints[old].hidden);
+                v.automate(Duration::ZERO, w, cx);
+                assert!(!v.streams.contains_key("memory"));
+            }
+            v.hover = false;
+            v.reveal_queued_hints(cx);
+            assert!(v.hints[old].hidden);
+            if case == "new_request" {
+                v.click(A::Hint, w, cx);
+            }
+            v.automate(Duration::ZERO, w, cx);
+            assert_eq!(
+                v.streams.contains_key("memory"),
+                case != "automatic",
+                "{case}"
+            );
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert_eq!(
+                visible(v).contains(&"Can they deliver 14 trays?"),
+                !matches!(case, "automatic" | "silent"),
+                "{case}"
+            );
+            assert_eq!(
+                visible(v).contains(&"Who brings the rice?"),
+                case == "queued"
+            );
+        });
+        no_repeat(&f, cx);
+        assert_eq!(
+            task(&dir, "memory")["calls"],
+            if case == "automatic" { 1 } else { 2 }
+        );
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}

@@ -193,6 +193,7 @@ fn show(m: &mut Meeting, item: Value) -> Op {
             .hints
             .iter()
             .any(|old| old.hint_id == h.hint_id && !old.hidden);
+        h.requested = run.requested && !m.private_command;
         if m.hold && fresh {
             h.hidden = true;
             queued = true;

@@ -1165,6 +1165,7 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
             v.hints.push(super::assistant::Hint {
                 hint_id: usize::MAX,
                 source_turn_ids: vec![],
+                requested: false,
                 retiring: false,
                 covered_follow_up: false,
                 record: None,

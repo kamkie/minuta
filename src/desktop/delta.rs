@@ -32,6 +32,7 @@ pub(super) struct DeltaLive {
     queued: Vec<usize>,
     // At least one card must retire when the reader leaves.
     retire_after_reading: bool,
+    pub(super) retry_requested_hint: bool,
 }
 
 impl DeltaLive {
@@ -647,6 +648,14 @@ impl Desktop {
                 == Some(Stage::Live)
             {
                 opportunities::change(&mut self.topics, h, Stage::SourceChanged);
+                if h.requested
+                    && !self.prefs.automatic
+                    && self.recording
+                    && !self.session.finishing
+                    && !self.session.stopping
+                {
+                    delta.retry_requested_hint = true;
+                }
                 save = true;
             }
             cx.notify();

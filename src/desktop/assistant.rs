@@ -16,6 +16,8 @@ pub(super) struct Hint {
     pub experiment: String,
     pub merge_targets: Vec<String>,
     pub source_turn_ids: Vec<u64>,
+    // Set by a live user request, independent of the model's requested flag.
+    pub requested: bool,
     pub retiring: bool,
     pub covered_follow_up: bool,
     pub pinned: bool,
@@ -456,6 +458,7 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .filter_map(Value::as_u64)
             .collect(),
         retiring: false,
+        requested: false,
         qa: None,
         subject: item["subject"]
             .as_str()
@@ -1101,6 +1104,10 @@ impl Desktop {
             self.drive_editor(w, cx);
             if self.streams.contains_key("memory") {
                 self.preempt_agent(w, cx);
+            } else if let Some(delta) = &mut self.session.drafts.delta {
+                // Steering the old turn would send the request without the
+                // new wording. A fresh request can share the replacement.
+                self.session.hint_requested |= std::mem::take(&mut delta.retry_requested_hint);
             }
             if self.auto_audio_repair()
                 && !self.session.stopping
@@ -1530,6 +1537,9 @@ impl Desktop {
                 return Ok(());
             }
             let enabled = hints.is_some();
+            if enabled && let Some(delta) = &mut self.session.drafts.delta {
+                delta.retry_requested_hint = false;
+            }
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
