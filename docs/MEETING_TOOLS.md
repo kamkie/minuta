@@ -226,7 +226,7 @@ You can change Fast mode, web search and audio during a recording. Choose the co
 
 With **1-session audio**, **Live updates delayed** means two consecutive live speech updates timed out. Recording continues locally. Minuta reconnects once and catches up in batches of up to eight eligible clips. A temporary session starts a fresh thread. With **Keep in Codex Desktop**, Minuta resumes the same thread to preserve its history and link. If the delay comes from that history, reconnecting may not resolve it. Further timeouts space automatic retries out to two minutes. You can still ask a question, request an update or stop recording.
 
-If recovery leaves audio unreviewed or Astra never updates the stalled note, Minuta flags incomplete analysis at Stop and in the saved note. Check the transcript for the missing part.
+When a temporary thread restarts, Minuta supplies the visible transcript, working note and topic history as background. During catch-up Astra reviews the stalled note at the start and again with the last batch. Intermediate batches follow the normal note schedule. If recovery leaves audio unreviewed or Astra never updates the stalled note, Minuta flags incomplete analysis at Stop and in the saved note. Check the transcript for the missing part.
 
 **Ask** waits for the current update and answers in the same thread without changing the note or topics. Use **Stop answer** to cancel a live answer. After Stop, questions resume the saved thread with the latest transcript excerpt and **My notes**. If Codex Desktop has it open, ask there or close it first.
 

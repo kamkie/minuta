@@ -470,6 +470,9 @@ impl Desktop {
             .agent()
             .and_then(crate::quality::Agent::take_interruption);
         let answered = self.agent().map(crate::quality::Agent::covered);
+        let reviewed_drain = self
+            .agent()
+            .is_some_and(crate::quality::Agent::take_drain_review);
         let now = self.ms();
         let end = rows.len();
         let Some(delta) = &mut self.session.drafts.delta else {
@@ -506,6 +509,10 @@ impl Desktop {
             return;
         }
         // A successful review can also return an empty note_ops array.
+        if reviewed_drain {
+            delta.defer_note = false;
+            delta.review_at = None;
+        }
         if !delta.defer_note {
             delta.retry_available = false;
         }

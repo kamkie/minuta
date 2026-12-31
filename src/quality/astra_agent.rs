@@ -168,6 +168,7 @@ struct Watched {
     // that the final audio drain finished.
     recovery_note: bool,
     recovery_audio: bool,
+    reviewed_drain: bool,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -1119,6 +1120,15 @@ impl Agent {
     pub fn recovery_pending(&self) -> bool {
         let watch = self.watch.lock();
         watch.recovery_note || watch.recovery_audio
+    }
+
+    pub fn draining(&self) -> bool {
+        let watch = self.watch.lock();
+        watch.recovery_audio && watch.requested.audio == AgentAudio::Single
+    }
+
+    pub fn take_drain_review(&self) -> bool {
+        std::mem::take(&mut self.watch.lock().reviewed_drain)
     }
 
     /// Only passive live updates observe the cooldown. Ask, commands, Stop
@@ -2087,6 +2097,7 @@ impl Agent {
         self.shared.settle();
         let reconnect = {
             let mut watch = self.watch.lock();
+            watch.reviewed_drain = false;
             watch.recovery.retry = false;
             std::mem::take(&mut watch.recovery.reconnect)
         };
@@ -2099,15 +2110,9 @@ impl Agent {
         self.connect(&mut state, app, dir, id).await?;
         state.check_compaction();
         state.remember(request);
-        let mut replacement;
+        let replacement;
         let delta = if state.rebuilding {
             replacement = self.snapshot(&mut state, false).await?;
-            replacement["state"]["note_due"] = json!(
-                extra
-                    .delta
-                    .as_ref()
-                    .is_some_and(|d| d["state"]["note_due"] == true)
-            );
             &replacement
         } else {
             extra.delta.as_ref().unwrap_or(&Value::Null)
@@ -2191,6 +2196,13 @@ impl Agent {
         } else {
             Default::default()
         };
+        // Only preparation knows which batch contains the last readable clip.
+        let last_drain = self.draining() && !more && !more_review;
+        let note_due = last_drain
+            || extra
+                .delta
+                .as_ref()
+                .is_none_or(|d| d["state"]["note_due"] != false);
         if message.is_empty() && !map.is_empty() {
             section(
                 &mut message,
@@ -2198,7 +2210,7 @@ impl Agent {
                 "Check the previously supplied captions against this audio.",
             );
         }
-        if message.is_empty() && !batch.is_empty() {
+        if message.is_empty() && !batch.is_empty() && !last_drain {
             if !extra.explicit_live_request {
                 // An urgent request already carried these captions, and the
                 // update that answered it covers them.
@@ -2210,7 +2222,7 @@ impl Agent {
                 "The user asks to refresh the notes. Check the board and the note against the meeting so far and fix what is missing or wrong.",
             );
         }
-        if message.is_empty() && delta["state"]["note_due"] == true {
+        if message.is_empty() && note_due {
             section(
                 &mut message,
                 "Working note review",
@@ -2225,7 +2237,7 @@ impl Agent {
             );
         }
         let mut input = text(message);
-        let mut signals = json!({"guidance":guidance(&extra.guidance)});
+        let mut signals = json!({"guidance":guidance(&extra.guidance),"note_due":note_due});
         if !review.is_empty() {
             signals["review_clips"] = json!(review);
         }
@@ -2265,14 +2277,7 @@ impl Agent {
                 self.config.adaptive_limit.is_some() && state.effective.audio == AgentAudio::Single,
             )
         });
-        self.begin(
-            &cited,
-            &state.settings,
-            map,
-            review,
-            preview,
-            delta["state"]["note_due"] != false,
-        );
+        self.begin(&cited, &state.settings, map, review, preview, note_due);
         let result = self
             .run(
                 &mut state,
@@ -2361,6 +2366,12 @@ impl Agent {
                 pending.store(true, std::sync::atomic::Ordering::Release);
             }
             if matches!(accepted, Ok(true)) {
+                // An unchanged note can be a valid last review. A rejected
+                // patch or a still-stale note must retain its own retry path.
+                watch.reviewed_drain = last_drain
+                    && !state.bounded
+                    && watch.note_status.is_none()
+                    && !watch.recovery_note;
                 watch.recovery_audio = state.bounded;
             } else if watch.recovery.timeouts >= 2 || needs_drain {
                 watch.recovery_audio = true;

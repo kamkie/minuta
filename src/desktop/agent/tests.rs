@@ -3659,6 +3659,7 @@ fn stalled_audio_skip_defers_large_review_to_stop_without_reconnecting(
             let turn = format!("drain{i}");
             let p = server.speech(&turn, &[]).await;
             assert_eq!(state(&p)["review_clips"], json!(batch));
+            assert_eq!(state(&p)["note_due"], i != 1);
             server
                 .answer(
                     &turn,
@@ -3715,18 +3716,20 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
             if stop_midway && i == 1 {
                 let lost = next.receive().await.unwrap();
                 assert_eq!(clips(&lost["params"]), ids);
+                assert_eq!(state(&lost["params"])["note_due"], false);
                 // Lose the transport before the start acknowledgment.
                 next = peer(replacement_server.take().unwrap());
                 next.temporary_or_resume(false).await;
             }
             let p = next.speech(&turn, &ids).await;
             assert!(state(&p)["review_clips"].is_null());
+            assert_eq!(state(&p)["note_due"], i != 1, "{turn}, stop={stop_midway}");
             if i == 0 {
                 assert!(message(&p).contains("Order 24"));
             }
             next.answer(
                 &turn,
-                &update(json!({"note_ops":complete_note()})),
+                &update(json!({"note_ops":if i == 0 { complete_note() } else { json!([]) }})),
                 100 * (i as u64 + 1),
             )
             .await;
@@ -3766,11 +3769,18 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
     });
     for last in [12, 20, 24] {
         act(&f, cx, |v, w, cx| {
+            v.meter["ms"] = json!(40_000 + last * 100);
             v.automate(Duration::ZERO, w, cx);
             assert!(v.streams.contains_key("memory"), "through {last}");
         });
         f.until(cx, idle);
         assert!(agent.covered().contains(&23));
+        act(&f, cx, |v, _, _| {
+            assert_eq!(
+                v.session.drafts.updated_ms,
+                Some(if last == 24 { 42_400 } else { 41_200 })
+            );
+        });
         assert_eq!(
             agent.listened(),
             std::iter::once(1).chain(5..=last).collect()

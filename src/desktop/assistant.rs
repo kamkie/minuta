@@ -1129,9 +1129,6 @@ impl Desktop {
             if backoff && !self.session.hint_requested && !self.session.refresh_board {
                 return;
             }
-            if retry && !self.streams.contains_key("memory") {
-                self.session.note_due = Some(ms);
-            }
             let note_due = self.session.note_due.is_some_and(|at| ms >= at);
             if self.streams.contains_key("memory")
                 || self.session.failed.contains(&"memory")
@@ -1148,12 +1145,14 @@ impl Desktop {
                 && due
                 && (self.has_meeting_speech() || self.session.hint_requested && !no_preview);
             let settling = !adaptive && self.session.hint_due.is_some_and(|at| ms < at);
-            let analyze = self.session.retry_analysis_at.is_some()
+            let analyze = retry
+                || self.session.retry_analysis_at.is_some()
                 || (self.prefs.auto_notes || automatic || self.session.drafts.listener.is_some())
                     && (changed && !settling || note_due);
             // Coalesce passive narration. Local speech and direct questions clear
             // this deadline at commit. A new caption never pushes it further out.
-            if (suggest || analyze)
+            if !retry
+                && (suggest || analyze)
                 && ((!adaptive && self.batch_listening(ms, note_due))
                     || self.editor_busy(ms)
                     || adaptive && changed && !note_due && self.collect_speech(w, cx))
@@ -1410,6 +1409,11 @@ impl Desktop {
         }
         let snapshot = self.transcript.clone();
         let refreshing = self.session.refresh_board;
+        // Audio can need another pass even with the text cursor at the end.
+        // Its wake-up is independent of the working note's review clock.
+        let draining =
+            mode == "memory" && self.agent().is_some_and(crate::quality::Agent::draining);
+        let pending_work = draining || self.session.note_due.is_some();
         let explicit_live_request = !self.session.finishing
             && (mode == "final" || refreshing || self.session.hint_requested);
         let replay = self
@@ -1452,7 +1456,7 @@ impl Desktop {
                     let rows = &self.turns[..cursor.len()];
                     batch = turns(&snapshot, rows, first.saturating_sub(12));
                 }
-            } else if first == cursor.len() && self.session.note_due.is_none() && !suggest {
+            } else if first == cursor.len() && !pending_work && !suggest {
                 self.last_analysis = snapshot.clone();
                 return Ok(());
             }
@@ -1491,7 +1495,7 @@ impl Desktop {
                 self.session.urgent = false;
                 self.session.deferred_question = false;
             }
-            if hints.is_none() && first == cursor.len() && self.session.note_due.is_none() {
+            if hints.is_none() && first == cursor.len() && !pending_work {
                 self.last_analysis = snapshot;
                 return Ok(());
             }
@@ -1621,8 +1625,9 @@ impl Desktop {
             }
         }
         let review_note = mode == "final"
-            || self.session.finishing
-            || refreshing
+            || self.session.finishing && !draining
+            || refreshing && !self.session.finishing
+            || draining && self.agent().is_some_and(crate::quality::Agent::delayed)
             || replay.is_some()
             || self.session.note_due.is_some();
         if mode == "memory" {
