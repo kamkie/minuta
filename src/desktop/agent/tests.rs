@@ -5752,6 +5752,20 @@ fn refused_deferred_note_gets_one_more_review(cx: &mut gpui_kit::TestAppContext)
                 Some(120_000)
             );
         });
+        let events = agent.replay_events();
+        let review = events
+            .iter()
+            .rev()
+            .find(|(_, e)| e["event"] == "accepted")
+            .unwrap();
+        assert_eq!(
+            review.1["note_status"],
+            if case == "partial" {
+                "partial"
+            } else {
+                "rejected"
+            }
+        );
         silent_tick(&f, cx, 71_000, false);
         if case == "stop" {
             stop(&f, cx);

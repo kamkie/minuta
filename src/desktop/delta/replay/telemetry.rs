@@ -160,6 +160,7 @@ pub(super) struct Trace {
     eligible: BTreeSet<u64>,
     sent: BTreeMap<u64, usize>,
     recovered: BTreeSet<u64>,
+    note_receipts: BTreeMap<String, usize>,
     board: Queue,
     audio: Queue,
     note: Queue,
@@ -207,6 +208,7 @@ impl Trace {
             eligible,
             sent: Default::default(),
             recovered: Default::default(),
+            note_receipts: Default::default(),
             board: Default::default(),
             audio: Default::default(),
             note: Default::default(),
@@ -274,7 +276,11 @@ impl Trace {
                 }
                 // A note review concerns all previously answered speech, even
                 // when the model chooses to leave the existing sections alone.
-                if event["note_due"] == true {
+                let status = event["note_status"].as_str();
+                if let Some(status) = status {
+                    *self.note_receipts.entry(status.to_owned()).or_default() += 1;
+                }
+                if status == Some("ok") || status.is_none() && event["note_due"] == true {
                     self.note
                         .pending
                         .retain(|id, _| self.board.pending.contains_key(id));
@@ -355,6 +361,7 @@ impl Trace {
         result["note"] = self.note.summary(duration);
         result["recovered_clips"] = json!(self.recovered);
         result["recovered_count"] = json!(self.recovered.len());
+        result["note_receipts"] = json!(self.note_receipts);
         result["missing_clips"] = json!(
             self.eligible
                 .iter()

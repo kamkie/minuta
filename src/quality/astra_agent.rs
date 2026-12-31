@@ -130,6 +130,8 @@ struct Watched {
     covered: Versions,
     audio_map: Vec<Value>,
     note_due: bool,
+    #[cfg(test)]
+    note_status: Option<String>,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -1561,6 +1563,11 @@ impl Agent {
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
             own.extend(versions(&spoken(receipt.get("captions"))));
+            #[cfg(test)]
+            if field == "note_ops" {
+                self.watch.lock().note_status =
+                    Some(receipt["status"].as_str().unwrap_or("error").to_owned());
+            }
             let shown = if receipt["results"].is_array() {
                 receipt["results"].clone()
             } else {
@@ -2106,6 +2113,10 @@ impl Agent {
         watched.steered = false;
         watched.preview = preview;
         watched.note_due = note_due;
+        #[cfg(test)]
+        {
+            watched.note_status = None;
+        }
         watched.cancelled = false;
         watched.asked = cited.iter().map(|t| (*t).clone()).collect();
         watched.settings.clone_from(settings);
@@ -2193,7 +2204,7 @@ impl Agent {
         self.shared.record(
             json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
             "audio":audio,"recovered":recovered,
-            "note_due":watched.note_due,"collect":watched.collect}),
+            "note_due":watched.note_due,"note_status":watched.note_status,"collect":watched.collect}),
         );
         watched.staged.retain(|id| !asked.contains_key(id));
         if state.effective.audio == AgentAudio::Single {
