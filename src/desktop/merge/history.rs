@@ -99,7 +99,7 @@ pub(super) fn prior_versions(
 }
 
 // Keep superseded answer citations attached to the question across later moves.
-pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
+pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize, withdrawn: bool) {
     let question = &topic.questions[n];
     if !question.question_id.is_empty()
         && let Some(answer) = &question.answer
@@ -109,15 +109,16 @@ pub(in crate::desktop) fn remember_answer(topic: &mut Topic, n: usize) {
             .and_then(Value::as_array_mut)
             .and_then(|rows| rows.iter_mut().find(|row| same(row, answer)))
     {
-        append(
-            row,
-            &json!({"revisions":[{"question_id":question.question_id}]}),
-        );
+        let mut marker = json!({"question_id":question.question_id});
+        if withdrawn {
+            marker["withdrawn"] = json!(true);
+        }
+        append(row, &json!({"revisions":[marker]}));
     }
 }
 
 pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
-    remember_answer(topic, n);
+    remember_answer(topic, n, true);
     let q = &topic.questions[n];
     let Some(answer) = &q.answer else { return };
     if !topic
@@ -125,6 +126,18 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
         .get("evidence")
         .is_some_and(|e| same(e, answer))
     {
+        return;
+    }
+    if let Some((i, _)) = topic.questions.iter().enumerate().find(|(i, other)| {
+        *i != n
+            && other
+                .answer
+                .as_ref()
+                .is_some_and(|proof| same(proof, answer))
+    }) {
+        if topic.fields.get("intent").is_some_and(|id| *id == q.intent) {
+            project_answer(topic, i);
+        }
         return;
     }
     if topic
@@ -169,7 +182,8 @@ pub(super) fn folded_fact(
     fact.text.clone_from(&current.text);
     fact.kind = current.kind;
     if current.turn_id != original.turn_id
-        || snapshot.is_object() && snapshot["quote"] != current.quote
+        || current.text != original.text
+        || snapshot["quote"] == original.quote
     {
         fact.turn_id = current.turn_id;
         fact.quote.clone_from(&current.quote);
@@ -189,15 +203,52 @@ pub(super) fn folded_fact(
 }
 
 pub(super) fn answer_fields(topic: &Topic) -> Value {
-    json!({"known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
+    let owner = topic.questions.iter().find(|q| {
+        !q.question_id.is_empty()
+            && topic.fields.get("intent").is_some_and(|id| *id == q.intent)
+            && topic
+                .fields
+                .get("evidence")
+                .is_some_and(|e| answers(std::slice::from_ref(q), e))
+    });
+    json!({"question_id":owner.map(|q| &q.question_id),
+        "known":topic.fields.get("known"),"gaps":topic.fields.get("gaps"),
         "intent":topic.fields.get("intent"),"detail":topic.detail,"evidence":topic.fields.get("evidence"),
         "quote":topic.quote,"kind":topic.fields.get("kind")})
 }
 
-pub(super) fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
-    old.state == q.state
-        && old.known == q.known
-        && old.gaps == q.gaps
+pub(super) fn same_content(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
+    old.state == q.state && old.known == q.known && old.gaps == q.gaps
+}
+
+// Reconciliation also opens a question when a caption is edited or muted.
+// Only an explicit withdrawal since this merge can retire an independent answer.
+pub(super) fn withdrawn(topic: &Topic, entry: &Value, id: &str) -> bool {
+    let marked = |row: &Value| {
+        row["revisions"].as_array().is_some_and(|versions| {
+            versions
+                .iter()
+                .any(|v| v["question_id"] == id && v["withdrawn"] == true)
+        })
+    };
+    topic
+        .fields
+        .get("timeline")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                marked(row)
+                    && !["prior", "shared", "evidence"].iter().any(|key| {
+                        entry[*key]
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|r| same(row, r) && marked(r)))
+                    })
+            })
+        })
+}
+
+fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
+    same_content(old, q)
         && match (&old.answer, &q.answer) {
             (Some(a), Some(b)) => same(a, b),
             (None, None) => true,
@@ -210,6 +261,24 @@ fn detail(q: &SpokenQuestion) -> String {
         q.known.clone()
     } else {
         q.gaps.join(" · ")
+    }
+}
+
+fn project_answer(topic: &mut Topic, i: usize) {
+    let q = &topic.questions[i];
+    topic.fields.insert("intent".into(), json!(q.intent));
+    topic.fields.insert("known".into(), json!(q.known));
+    topic.fields.insert("gaps".into(), json!(q.gaps));
+    topic.detail = detail(q);
+    if let Some(answer) = &q.answer {
+        topic.fields.insert("evidence".into(), answer.clone());
+        topic.quote = answer["quote"].as_str().unwrap_or_default().into();
+        let kind = if q.state == crate::store::AnswerState::Deferred {
+            Kind::Deferred
+        } else {
+            Kind::Observation
+        };
+        topic.fields.insert("kind".into(), json!(kind));
     }
 }
 
@@ -226,13 +295,7 @@ pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuest
             .get("intent")
             .is_some_and(|intent| *intent == old.intent)
     {
-        source.fields.insert("known".into(), json!(q.known));
-        source.fields.insert("gaps".into(), json!(q.gaps));
-        source.detail = detail(q);
-        if let Some(answer) = &q.answer {
-            source.fields.insert("evidence".into(), answer.clone());
-            source.quote = answer["quote"].as_str().unwrap_or_default().into();
-        }
+        project_answer(source, i);
     }
 }
 
@@ -252,11 +315,15 @@ fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) 
     // The journal tells us which question used to supply the card. Its
     // answer may have changed before the departing question took its place.
     let mut before = before.clone();
-    if let Some(kept) = topic
-        .questions
-        .iter()
-        .find(|q| before["intent"] == q.intent)
-    {
+    if let Some(kept) = topic.questions.iter().find(|q| {
+        // Older journals have no owner ID. An intent alone can point at
+        // a different open question, so require a matching citation too.
+        if let Some(id) = before["question_id"].as_str() {
+            q.question_id == id
+        } else {
+            before["intent"] == q.intent && answers(std::slice::from_ref(q), &before["evidence"])
+        }
+    }) {
         before["known"] = json!(kept.known);
         before["gaps"] = json!(kept.gaps);
         before["detail"] = json!(detail(kept));

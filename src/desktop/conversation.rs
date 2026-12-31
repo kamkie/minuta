@@ -344,7 +344,9 @@ fn update_question(
         // citation with this ID before replacing the stored question.
         match (&item.questions[i].answer, &q.answer) {
             (Some(_), None) => history::withdraw_answer(item, i),
-            (Some(old), Some(new)) if !history::same(old, new) => history::remember_answer(item, i),
+            (Some(old), Some(new)) if !history::same(old, new) => {
+                history::remember_answer(item, i, false)
+            }
             _ => {}
         }
         item.questions[i] = q;
@@ -751,9 +753,6 @@ pub(super) fn merge(
             continue;
         }
         let intent = field(resolution, "intent", 600);
-        if !intent.is_empty() {
-            item.fields.insert("intent".into(), json!(intent));
-        }
         let proof = evidence(turn, &quote);
         if !update_question(
             &mut item,
@@ -913,6 +912,12 @@ pub(super) fn merge(
             );
         }
         item.fields.remove("standalone");
+        // Opening another question leaves the current answer and its owner intact.
+        if !intent.is_empty()
+            && (!known.is_empty() || !gaps.is_empty() || !item.fields.contains_key("known"))
+        {
+            item.fields.insert("intent".into(), json!(intent));
+        }
         // An additional observation cannot erase an outstanding question or its evidence.
         if current.is_none() || !known.is_empty() || !gaps.is_empty() {
             item.fields.insert("kind".into(), json!(kind));
