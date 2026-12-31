@@ -1129,12 +1129,20 @@ fn separate_intents(board: &mut MeetingTopics, from: &str, to: &str) -> Result<(
     let target = board.topics[topic(board, to)?].questions.clone();
     let at = topic(board, from)?;
     let mut renamed = Vec::new();
-    for q in &mut board.topics[at].questions {
+    let source = &mut board.topics[at];
+    for q in &mut source.questions {
         if target
             .iter()
             .any(|other| other.intent == q.intent && hint_key(&other.text) != hint_key(&q.text))
         {
             let intent = format!("{} · {}", q.intent, q.question_id);
+            if source
+                .fields
+                .get("intent")
+                .is_some_and(|id| *id == q.intent)
+            {
+                source.fields.insert("intent".into(), json!(intent));
+            }
             renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
         }
     }

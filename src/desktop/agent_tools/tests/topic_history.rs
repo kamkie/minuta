@@ -195,3 +195,75 @@ fn corrections_keep_same_turn_and_newer_summaries() {
         );
     }
 }
+
+fn check_export(live: &Live) {
+    use crate::store;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20261214120000999".into(),
+            title: "Excavation".into(),
+            language: "en".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::recover_transcript(dir, &live.transcript).unwrap();
+    store::save_topics(dir, &live.topics).unwrap();
+    store::export(dir).unwrap();
+    let text = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
+    assert!(
+        !text.contains("  - Valley") && !text.contains("  - 941"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  - Hill Fort") && text.contains("  - 943"),
+        "{text}"
+    );
+}
+
+fn check_returned_answers(same_intent: bool) {
+    let mut live = aligned(&["When?", "941", "Where?", "Valley", "Hill Fort", "943"]);
+    let [a, b] = topics(&mut live);
+    let date = ask(&mut live, &a, "When?", "year", 1);
+    let place = ask(
+        &mut live,
+        &b,
+        "Where?",
+        if same_intent { "year" } else { "site" },
+        3,
+    );
+    apply(&mut live, answer(&date, 2, "941"));
+    apply(&mut live, answer(&place, 4, "Valley"));
+    if same_intent {
+        apply(&mut live, answer(&place, 5, "Hill Fort"));
+    }
+    merge_topics(&mut live, &a, &b);
+    if !same_intent {
+        apply(&mut live, answer(&place, 5, "Hill Fort"));
+    }
+    apply(&mut live, answer(&date, 6, "943"));
+    merge::undo(&mut live.topics).unwrap();
+    for (topic, known, turn) in [(&a, "943", 6), (&b, "Hill Fort", 5)] {
+        let item = live.topic(topic);
+        assert_eq!(item.questions[0].known, known);
+        assert_eq!(item.fields["known"], known);
+        assert_eq!(item.detail, known);
+        assert_eq!(item.fields["intent"], item.questions[0].intent);
+        assert_eq!(item.fields["evidence"]["turn_id"], turn);
+        assert_eq!(item.quote, known);
+    }
+    check_export(&live);
+}
+
+#[test]
+fn undo_uses_the_destinations_latest_answer_in_live_notes() {
+    check_returned_answers(false);
+}
+
+#[test]
+fn undo_follows_the_renamed_intent_in_live_notes() {
+    check_returned_answers(true);
+}

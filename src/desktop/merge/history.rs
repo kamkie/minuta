@@ -205,6 +205,14 @@ pub(super) fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
         }
 }
 
+fn detail(q: &SpokenQuestion) -> String {
+    if q.gaps.is_empty() {
+        q.known.clone()
+    } else {
+        q.gaps.join(" · ")
+    }
+}
+
 pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuestion) {
     let old = std::mem::replace(&mut source.questions[i], current);
     let q = &source.questions[i];
@@ -220,11 +228,7 @@ pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuest
     {
         source.fields.insert("known".into(), json!(q.known));
         source.fields.insert("gaps".into(), json!(q.gaps));
-        source.detail = if q.gaps.is_empty() {
-            q.known.clone()
-        } else {
-            q.gaps.join(" · ")
-        };
+        source.detail = detail(q);
         if let Some(answer) = &q.answer {
             source.fields.insert("evidence".into(), answer.clone());
             source.quote = answer["quote"].as_str().unwrap_or_default().into();
@@ -245,6 +249,27 @@ fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) 
     }) else {
         return;
     };
+    // The journal tells us which question used to supply the card. Its
+    // answer may have changed before the departing question took its place.
+    let mut before = before.clone();
+    if let Some(kept) = topic
+        .questions
+        .iter()
+        .find(|q| before["intent"] == q.intent)
+    {
+        before["known"] = json!(kept.known);
+        before["gaps"] = json!(kept.gaps);
+        before["detail"] = json!(detail(kept));
+        if let Some(proof) = kept.answer.as_ref().or_else(|| kept.sources.last()) {
+            before["evidence"] = proof.clone();
+            before["quote"] = proof["quote"].clone();
+            before["kind"] = json!(match kept.state {
+                crate::store::AnswerState::Open => Kind::Question,
+                crate::store::AnswerState::Deferred => Kind::Deferred,
+                _ => Kind::Observation,
+            });
+        }
+    }
     let mut keys = vec!["intent"];
     if topic
         .fields
