@@ -309,9 +309,47 @@ impl Wording {
         edges
     }
 
-    fn corrected_cuts(&self, shown: &Self) -> Vec<Option<usize>> {
+    // Equal word counts alone can conceal an insertion and a deletion.
+    // Only carry positions across one-token substitutions. For a complete
+    // join we can check each archived reading against the preceding one.
+    fn substitutions(&self, shown: &Self, target: &TranscriptTurn) -> bool {
+        let single = |a: &Self, b: &Self| {
+            let left = a.token_edges();
+            let right = b.token_edges();
+            left.len() == right.len()
+                && left
+                    .windows(2)
+                    .zip(right.windows(2))
+                    .filter(|(l, r)| a.body[l[0]..l[1]] != b.body[r[0]..r[1]])
+                    .take(2)
+                    .count()
+                    <= 1
+        };
+        let mut previous = None;
+        if shown.cuts.len() == 1
+            && let Some(segment) = &target.resegment
+        {
+            for (&index, group) in &target.prior_groups {
+                if *group != segment.group {
+                    continue;
+                }
+                let Some(text) = target.prior_evidence.get(index) else {
+                    return false;
+                };
+                let step = Self::from_rows(std::iter::once(text.as_str()));
+                if !single(previous.as_ref().unwrap_or(self), &step) {
+                    return false;
+                }
+                previous = Some(step);
+            }
+        }
+        single(previous.as_ref().unwrap_or(self), shown)
+    }
+
+    fn corrected_cuts(&self, shown: &Self, target: &TranscriptTurn) -> Vec<Option<usize>> {
         let before = self.token_edges();
         let after = shown.token_edges();
+        let substitutions = std::cell::LazyCell::new(|| self.substitutions(shown, target));
         // A shared initial or final letter can belong to an inserted word.
         // Anchor a cut only when a whole token on the far side still agrees.
         let old = before.windows(2).map(|p| &self.body[p[0]..p[1]]);
@@ -338,7 +376,7 @@ impl Wording {
                 // Separate spelling fixes can straddle a cut, and a digit can
                 // be inserted at the cut itself. Use an unchanged neighboring
                 // token only if its position is unique in both readings.
-                if before.len() != after.len() || i == 0 {
+                if i == 0 || !*substitutions {
                     return None;
                 }
                 for j in [i - 1, i] {
@@ -397,7 +435,7 @@ pub(in crate::desktop) fn quote_sources(
     let cuts = if physical.body == shown.body {
         physical.cuts.into_iter().map(Some).collect()
     } else {
-        physical.corrected_cuts(&shown)
+        physical.corrected_cuts(&shown, target)
     };
     // An uncertain boundary elsewhere need not obscure the two edges
     // of this excerpt. Each endpoint must be inside a known pair of cuts.

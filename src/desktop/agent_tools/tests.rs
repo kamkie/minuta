@@ -3237,25 +3237,37 @@ fn timeline_citations_keep_independent_cuts_through_overlay_corrections() {
 
 #[test]
 fn timeline_citations_abstain_when_insertions_touch_a_join() {
-    for (heard, likely, inserted) in [
-        ("ten", "ten thousand", "thousand"),
-        ("ten", "ten more", "more"),
-        ("trays", "brown trays", "brown"),
-        ("trays", "red trays", "red"),
+    for (edits, inserted, phrase) in [
+        (vec![("ten", "ten thousand")], "thousand", "ten thousand"),
+        (vec![("ten", "ten more")], "more", "ten more"),
+        (vec![("trays", "brown trays")], "brown", "brown trays"),
+        (vec![("trays", "red trays")], "red", "red trays"),
+        (
+            vec![("ten", "ten thousand"), ("trays of", "trays")],
+            "thousand",
+            "ten thousand",
+        ),
+        (
+            vec![("We ordered", "Ordered"), ("trays", "brown trays")],
+            "brown",
+            "brown trays",
+        ),
     ] {
         let mut live = aligned(&["We ordered ten", "trays of salmon"]);
         let base = live.rev("transcript_rev");
         let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
-        let edit = json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,
-            "confidence":0.99,"reason":"Audio"});
-        let reply = live.call(
-            spec::TRANSCRIPT,
-            json!({"base_rev":base,"ops":[join, edit]}),
-        );
-        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        let mut ops = vec![join];
+        for (heard, likely) in edits {
+            ops.push(
+                json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,
+                "confidence":0.99,"reason":"Audio"}),
+            );
+        }
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":ops}));
+        assert_eq!(statuses(&reply), vec!["ok"; ops.len()], "{reply}");
         let sources = crate::desktop::citations::Citations::new(&live.rows);
         let lines = live.transcript.lines().collect::<Vec<_>>();
-        for quote in [inserted, likely] {
+        for quote in [inserted, phrase] {
             assert_eq!(
                 sources.interval(1, quote, &lines).unwrap().label(),
                 "≈00:00",
