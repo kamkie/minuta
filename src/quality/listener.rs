@@ -11,7 +11,7 @@ use super::astra_agent::{Agent, Config};
 use super::astra_codex::Fault;
 use super::astra_delta::{Bill, Delta, Shared, ToolRequest};
 use super::{Archive, Turn, astra, astra_api::MODEL, astra_codex::Server, store};
-use crate::{App, diagnostics, notes};
+use crate::{App, diagnostics, live::Feed, notes};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -92,26 +92,7 @@ fn listener_ranges(mut turns: Vec<Turn>, edges: &BTreeMap<u64, u64>) -> Vec<Turn
     turns
 }
 
-fn live_candidates(
-    c: &mut crate::live::Captions,
-    file: &str,
-    ids: &BTreeSet<u64>,
-) -> store::Result<Vec<Turn>> {
-    let turns = astra::rolling::snapshot(c, file, u64::MAX)?;
-    for t in &turns {
-        if t.source == 1 && t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)) {
-            c.listener_playback_end = c.listener_playback_end.max(t.end);
-        }
-    }
-    Ok(listener_ranges(turns, &c.listener_edges))
-}
-
-fn candidates(
-    app: &App,
-    dir: &Path,
-    id: &str,
-    ids: &BTreeSet<u64>,
-) -> store::Result<(Vec<Turn>, bool)> {
+fn candidates(app: &App, dir: &Path, id: &str) -> store::Result<(Vec<Turn>, Option<Feed>)> {
     let live = app
         .recording
         .lock()
@@ -120,13 +101,11 @@ fn candidates(
         .filter(|s| s.meeting.id == id)
         .map(|s| (s.feed.clone(), s.audio_file.clone()));
     if let Some((feed, file)) = live {
-        return Ok((
-            live_candidates(&mut feed.lock().unwrap(), &file, ids)?,
-            true,
-        ));
+        let turns = astra::rolling::snapshot(&feed.lock().unwrap(), &file, u64::MAX)?;
+        return Ok((turns, Some(feed)));
     }
     if *app.processing.lock().unwrap() {
-        return Ok((vec![], true));
+        return Ok((vec![], None));
     }
     let doc = store::document(dir)?;
     let meeting = store::read(dir)?;
@@ -141,7 +120,7 @@ fn candidates(
                 .collect(),
             &archive.listener_edges,
         ),
-        false,
+        None,
     ))
 }
 
@@ -150,6 +129,7 @@ fn audio(
     turns: Vec<Turn>,
     ids: &BTreeSet<u64>,
     limit: usize,
+    live: Option<&Feed>,
 ) -> store::Result<(Vec<u8>, Vec<Value>, bool)> {
     let mut wav = Cursor::new(Vec::new());
     let mut writer = hound::WavWriter::new(
@@ -163,26 +143,51 @@ fn audio(
     let mut map = Vec::new();
     let mut cursor = 0;
     let mut more = false;
-    for t in turns {
+    for mut t in turns {
         let Some(row) = &t.layer else { continue };
         if !ids.contains(&row.turn_id) || t.end <= t.start || t.end - t.start > 30_000 {
             continue;
+        }
+        let playback = live.filter(|_| t.source == 1);
+        let key = (t.start.saturating_sub(t.offset), t.source);
+        if let Some(feed) = playback {
+            let c = feed.lock().unwrap();
+            t.start = c.listener_edges.get(&t.start).copied().unwrap_or(t.start);
+            t.end = c.listener_edges.get(&t.end).copied().unwrap_or(t.end);
         }
         let Ok(mut clip) = t.read_clip(dir, true) else {
             continue;
         };
         let samples = ((t.end - t.start) * 24) as usize;
-        // The last capture packet may have been padded to the 50 ms grid.
-        if clip.pcm.is_empty() || clip.pcm.len() + 1200 < samples {
+        // A live WAV header can trail the writer. Only a finalized recording
+        // may need padding for a partial last packet on the 50 ms grid.
+        let padding = if live.is_some() { 0 } else { 1200 };
+        if clip.pcm.is_empty() || clip.pcm.len() + padding < samples {
             continue;
         }
         // Count only readable, eligible speech. A missing clip at the front
         // of a backlog must not prevent the rest of the queue from draining.
+        if let Some(feed) = playback {
+            // Reserve only real, selected PCM. While the file was being read
+            // another caption may have claimed the tail, or Stop taken the feed.
+            let mut c = feed.lock().unwrap();
+            let Some(&(end, _)) = c.spans.get(&key) else {
+                continue;
+            };
+            let end = t.offset + end;
+            t.end = c.listener_edges.get(&end).copied().unwrap_or(end);
+            if t.end <= t.start || t.end - t.start > samples as u64 / 24 {
+                continue;
+            }
+            if map.len() < limit {
+                c.listener_playback_end = c.listener_playback_end.max(t.end);
+            }
+        }
         if map.len() == limit {
             more = true;
             break;
         }
-        clip.pcm.resize(samples, 0);
+        clip.pcm.resize(((t.end - t.start) * 24) as usize, 0);
         for sample in clip.pcm {
             writer.write_sample(sample).map_err(|e| e.to_string())?;
         }
@@ -269,7 +274,22 @@ pub(super) async fn prepare_batch(
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let (mut turns, live) = candidates(app, dir, id, &ids)?;
+    let (turns, feed) = candidates(app, dir, id)?;
+    if turns.is_empty() && *app.processing.lock().unwrap() {
+        pending.store(true, std::sync::atomic::Ordering::Release);
+        return Ok(Default::default());
+    }
+    prepare_audio(dir, turns, feed, ids, pending, limit).await
+}
+
+async fn prepare_audio(
+    dir: &Path,
+    mut turns: Vec<Turn>,
+    feed: Option<Feed>,
+    ids: BTreeSet<u64>,
+    pending: &std::sync::atomic::AtomicBool,
+    limit: usize,
+) -> Result<(Vec<u8>, Vec<Value>, bool), notes::Failure> {
     turns.retain(|t| {
         !t.private_audio && !t.masked_speech() && t.layer.as_ref().is_some_and(|r| !r.private_audio)
     });
@@ -277,13 +297,14 @@ pub(super) async fn prepare_batch(
         .iter()
         .filter(|t| t.layer.as_ref().is_some_and(|r| ids.contains(&r.turn_id)))
         .count();
-    let switching = live && turns.is_empty() && !ids.is_empty() && *app.processing.lock().unwrap();
+    let live = feed.is_some();
     let folder = dir.to_owned();
-    let (wav, map, more) = tokio::task::spawn_blocking(move || audio(&folder, turns, &ids, limit))
-        .await
-        .map_err(|e| e.to_string())??;
+    let (wav, map, more) =
+        tokio::task::spawn_blocking(move || audio(&folder, turns, &ids, limit, feed.as_ref()))
+            .await
+            .map_err(|e| e.to_string())??;
     pending.store(
-        live && (switching || map.len() < expected),
+        live && map.len() < expected,
         std::sync::atomic::Ordering::Release,
     );
     Ok((wav, map, more))
@@ -645,68 +666,179 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn playback_snapshot_keeps_its_samples_across_a_late_handoff() {
-        use crate::live::{self, Feed};
+    fn archive(dir: &Path, c: &crate::live::Captions, end: u64) -> Archive {
+        let settings = serde_json::from_value(json!({
+            "account":"test","model":crate::cohere::ID,"languages":["en"],
+            "delay":"medium","keywords":[],"context":""
+        }))
+        .unwrap();
+        crate::quality::capture(dir, c, "audio.wav", &settings).unwrap();
+        Archive::load(dir, &c.transcript(), end, "en").unwrap()
+    }
+
+    fn samples(wav: Vec<u8>) -> Vec<i16> {
+        hound::WavReader::new(Cursor::new(wav))
+            .unwrap()
+            .into_samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn snapshot(feed: &Feed) -> Vec<Turn> {
+        astra::rolling::snapshot(&feed.lock().unwrap(), "audio.wav", u64::MAX).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stale_playback_checkpoint_keeps_the_unwritten_packet_pending() {
+        use crate::live;
         let dir = tempfile::tempdir().unwrap();
         let file = "audio.wav";
-        let mut writer =
-            hound::WavWriter::create(dir.path().join(file), crate::audio::SPEC).unwrap();
-        for i in 0..8200 * 24 {
+        let path = dir.path().join(file);
+        let mut writer = hound::WavWriter::create(&path, crate::audio::SPEC).unwrap();
+        for i in 0..8250 * 24 {
+            if i == 8000 * 24 {
+                writer.flush().unwrap();
+            }
             writer.write_sample(-1i16).unwrap();
             writer
-                .write_sample(if i < 7850 * 24 {
-                    100i16
-                } else if i < 8000 * 24 {
-                    3141
+                .write_sample(if (8000 * 24..8050 * 24).contains(&i) {
+                    3141i16
                 } else {
-                    2000
+                    100
                 })
                 .unwrap();
         }
+        assert_eq!(crate::recording::duration_ms(&path).unwrap(), 8000);
+        let feed = Feed::default();
+        live::local_final(&feed, dir.path(), 1, 50, 8050, "Done.", true);
+        feed.lock().unwrap().playback_tail = Some((50, 8050));
+        let first = feed.lock().unwrap().turns()[0].turn_id;
+        let pending = std::sync::atomic::AtomicBool::new(false);
+        for (limit, available) in [(0, false), (1, false), (0, true), (1, true)] {
+            if available {
+                writer.flush().unwrap();
+            }
+            let (wav, map, more) = prepare_audio(
+                dir.path(),
+                snapshot(&feed),
+                Some(feed.clone()),
+                BTreeSet::from([first]),
+                &pending,
+                limit,
+            )
+            .await
+            .unwrap();
+            let delivered = available && limit > 0;
+            assert_eq!(more, available && limit == 0);
+            assert_eq!(
+                pending.load(std::sync::atomic::Ordering::Acquire),
+                !delivered
+            );
+            assert_eq!(map.len(), usize::from(delivered));
+            assert_eq!(
+                feed.lock().unwrap().listener_playback_end,
+                if delivered { 8050 } else { 0 }
+            );
+            if delivered {
+                let pcm = samples(wav);
+                assert_eq!(pcm.len(), 8000 * 24);
+                assert!(pcm[7950 * 24..].iter().all(|&x| x == 3141));
+            } else {
+                assert!(wav.is_empty());
+            }
+        }
+        live::local_final(&feed, dir.path(), 1, 7650, 8250, "Wait wait.", true);
         writer.finalize().unwrap();
-        for selected in [false, true] {
+        let c = feed.lock().unwrap();
+        let a = archive(dir.path(), &c, 8250);
+        let ids = BTreeSet::from([c.turns()[1].turn_id]);
+        let (rest, _, _) = audio(
+            dir.path(),
+            listener_ranges(a.sheet.turns, &a.listener_edges),
+            &ids,
+            usize::MAX,
+            None,
+        )
+        .unwrap();
+        let rest = samples(rest);
+        assert_eq!(rest.len(), 200 * 24);
+        assert!(rest.iter().all(|&x| x == 100));
+    }
+
+    #[tokio::test]
+    async fn playback_snapshot_keeps_its_samples_across_a_late_handoff() {
+        use crate::live;
+        for (in_flight, stopped) in [(true, false), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = "audio.wav";
+            let mut writer =
+                hound::WavWriter::create(dir.path().join(file), crate::audio::SPEC).unwrap();
+            for i in 0..8200 * 24 {
+                writer.write_sample(-1i16).unwrap();
+                writer
+                    .write_sample(if i < 7850 * 24 {
+                        100i16
+                    } else if i < 8000 * 24 {
+                        3141
+                    } else {
+                        2000
+                    })
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+
             let feed = Feed::default();
             feed.lock().unwrap().offset_ms = 5000;
             live::local_final(&feed, dir.path(), 1, 0, 8000, "Done.", true);
-            let mut c = feed.lock().unwrap();
-            c.playback_tail = Some((0, 8000));
-            let first = BTreeSet::from([c.turns()[0].turn_id]);
-            let snapshot = selected.then(|| live_candidates(&mut c, file, &first).unwrap());
-            drop(c);
-            // The next caption arrives before the first request reads the file.
-            live::local_final(&feed, dir.path(), 1, 7600, 8200, "Wait wait.", true);
-            let mut c = feed.lock().unwrap();
-            let rows = c.turns();
-            assert_eq!(rows[1].span.unwrap().start, 12600);
-            let second = BTreeSet::from([rows[1].turn_id]);
-            let current = live_candidates(&mut c, file, &second).unwrap();
-            let read = |turns, ids: &BTreeSet<u64>| {
-                let (wav, map, _) = audio(dir.path(), turns, ids, usize::MAX).unwrap();
-                assert_eq!(map.len(), 1);
-                hound::WavReader::new(Cursor::new(wav))
-                    .unwrap()
-                    .into_samples::<i16>()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap()
+            feed.lock().unwrap().playback_tail = Some((0, 8000));
+            let first = BTreeSet::from([feed.lock().unwrap().turns()[0].turn_id]);
+            let selected = snapshot(&feed);
+            let pending = std::sync::atomic::AtomicBool::new(false);
+            let read = || {
+                prepare_audio(
+                    dir.path(),
+                    selected.clone(),
+                    Some(feed.clone()),
+                    first.clone(),
+                    &pending,
+                    1,
+                )
             };
-            let mut pcm = read(snapshot.unwrap_or_else(|| current.clone()), &first);
-            assert_eq!(pcm.len(), if selected { 8000 * 24 } else { 7600 * 24 });
-            let continuation = read(current, &second);
-            if selected {
-                // Stop before the second request. Its listener clip must
-                // still start at 8 s, even though its citation starts at 7.6 s.
-                let settings = serde_json::from_value(json!({
-                    "account":"test","model":crate::cohere::ID,"languages":["en"],
-                    "delay":"medium","keywords":[],"context":""
-                }))
+            // The first request may have prepared its WAV before the handoff,
+            // or only selected the turn, with the read still pending.
+            let prepared = if in_flight {
+                Some(read().await.unwrap())
+            } else {
+                None
+            };
+            live::local_final(&feed, dir.path(), 1, 7600, 8200, "Wait wait.", true);
+            let rows = feed.lock().unwrap().turns();
+            assert_eq!(rows[1].span.unwrap().start, 12600);
+            let mut ids = BTreeSet::from([rows[1].turn_id]);
+            let mut pcm = Vec::new();
+            let a = if stopped {
+                let taken = std::mem::take(&mut *feed.lock().unwrap());
+                let (wav, map, more) = read().await.unwrap();
+                assert!(wav.is_empty() && map.is_empty() && !more);
+                assert!(pending.load(std::sync::atomic::Ordering::Acquire));
+                ids.extend(first);
+                archive(dir.path(), &taken, 13200)
+            } else {
+                let (wav, map, _) = match prepared {
+                    Some(result) => result,
+                    None => read().await.unwrap(),
+                };
+                assert_eq!(map.len(), 1);
+                pcm = samples(wav);
+                assert_eq!(pcm.len(), if in_flight { 8000 * 24 } else { 7600 * 24 });
+                archive(dir.path(), &feed.lock().unwrap(), 13200)
+            };
+            let archived = listener_ranges(a.sheet.turns, &a.listener_edges);
+            let (rest, _, _) = prepare_audio(dir.path(), archived, None, ids, &pending, usize::MAX)
+                .await
                 .unwrap();
-                crate::quality::capture(dir.path(), &c, file, &settings).unwrap();
-                let a = Archive::load(dir.path(), &c.transcript(), 13200, "en").unwrap();
-                let archived = listener_ranges(a.sheet.turns, &a.listener_edges);
-                assert!(read(archived, &second) == continuation);
-            }
-            pcm.extend(continuation);
+            assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
+            pcm.extend(samples(rest));
             assert_eq!(pcm.len(), 8200 * 24);
             assert!(pcm[..7850 * 24].iter().all(|&s| s == 100));
             assert!(pcm[7850 * 24..8000 * 24].iter().all(|&s| s == 3141));
@@ -715,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn live_audio_keeps_short_final_packet_and_excludes_unselected_speech() {
+    fn archived_audio_keeps_short_final_packet_and_excludes_unselected_speech() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer =
             hound::WavWriter::create(dir.path().join("audio.wav"), crate::audio::SPEC).unwrap();
@@ -737,6 +869,7 @@ mod tests {
             vec![turn(1, 0), turn(2, 50)],
             &BTreeSet::from([2]),
             usize::MAX,
+            None,
         )
         .unwrap();
         assert!(!more);
