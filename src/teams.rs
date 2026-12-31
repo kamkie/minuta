@@ -1,5 +1,6 @@
 //! Read the visible transcript in a Teams call. UIA interfaces live only in the worker's MTA.
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -65,6 +66,8 @@ fn microphone_actions_are_distinct() {
     assert_eq!(mic_action("Wycisz (Ctrl+Shift+M)"), Some(false));
     assert_eq!(mic_action("Mute options"), None);
 }
+// Far more than collect between two looks. The recording must not miss a mute.
+const READINGS: usize = 32;
 struct Snapshot {
     muted: Option<bool>,
     completed: Instant,
@@ -73,15 +76,20 @@ struct Snapshot {
     windows: usize,
     status: Status,
     rows: Vec<Entry>,
+    // Oldest first, until the recording takes them.
+    readings: VecDeque<Reading>,
 }
 
 /// What is known about the Teams microphone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reading {
-    /// The first reading is on its way.
-    Waiting,
-    /// Teams was read at this time. Without a value, no mute button was found.
-    Taken(Instant, Option<bool>),
+    /// Teams was read between these times, which can be a second apart. Without a
+    /// value, no mute button was found.
+    Taken {
+        read: Instant,
+        done: Instant,
+        muted: Option<bool>,
+    },
     /// Teams has not answered for a while.
     Stale,
 }
@@ -97,6 +105,7 @@ impl Snapshot {
             windows: 0,
             status: Status::Starting,
             rows: vec![],
+            readings: VecDeque::new(),
         }
     }
 
@@ -108,6 +117,14 @@ impl Snapshot {
         self.windows = windows;
         self.read = read;
         self.status = status;
+        if self.readings.len() == READINGS {
+            self.readings.pop_front();
+        }
+        self.readings.push_back(Reading::Taken {
+            read,
+            done: self.completed.max(read),
+            muted: self.muted,
+        });
     }
 
     fn microphone(&self) -> Option<(Instant, bool)> {
@@ -115,16 +132,22 @@ impl Snapshot {
             && self.read.elapsed() <= Duration::from_secs(3))
         .then_some((self.read, self.muted?))
     }
-    fn reading(&self) -> Reading {
+    fn take_readings(&mut self) -> Vec<Reading> {
         let fresh = self.completed.elapsed() <= Duration::from_millis(1800)
             && self.read.elapsed() <= Duration::from_secs(3);
-        match self.status {
-            Status::Starting if fresh => Reading::Waiting,
-            _ if fresh => Reading::Taken(self.read, self.muted),
+        let mut readings: Vec<_> = self.readings.drain(..).collect();
+        if !fresh && self.status == Status::Error {
             // The reader has ended, so no value can follow.
-            Status::Error => Reading::Taken(Instant::now(), None),
-            _ => Reading::Stale,
+            let now = Instant::now();
+            readings.push(Reading::Taken {
+                read: now,
+                done: now,
+                muted: None,
+            });
+        } else if !fresh {
+            readings.push(Reading::Stale);
         }
+        readings
     }
     fn status(&self) -> Status {
         let stalled = self.read.elapsed() > Duration::from_secs(3);
@@ -147,9 +170,11 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn reading(&self) -> Reading {
+    /// Everything read since the last call, in order. Empty while a reading is on
+    /// its way.
+    pub fn readings(&self) -> Vec<Reading> {
         let data = self.data.lock();
-        data.map_or(Reading::Stale, |data| data.reading())
+        data.map_or_else(|_| vec![Reading::Stale], |mut data| data.take_readings())
     }
 
     pub fn snapshot(&self) -> Vec<Entry> {
@@ -178,7 +203,53 @@ impl Watcher {
     }
 }
 
+type Poll = (usize, Status, Vec<Entry>, Option<bool>);
+
+// Read Teams until the watcher is dropped.
+fn follow(shared: &Mutex<Snapshot>, stop: &mpsc::Receiver<()>, mut poll: impl FnMut() -> Poll) {
+    loop {
+        let read = Instant::now();
+        let (windows, status, rows, muted) = poll();
+        if let Ok(mut state) = shared.lock() {
+            state.muted = muted;
+            state.completed = Instant::now();
+            state.update(read, windows, status, rows);
+        }
+        if stop.recv_timeout(Duration::from_millis(700)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Replaces Teams in a recording. Each entry is how long a reading takes in ms
+    /// and its value. The last one repeats.
+    pub(crate) static SCRIPT: Vec<(u64, Option<bool>)>;
+}
+
+#[cfg(test)]
+fn watch_script(script: Vec<(u64, Option<bool>)>) -> Watcher {
+    let (tx, rx) = mpsc::channel();
+    let data = Arc::new(Mutex::new(Snapshot::new()));
+    let shared = data.clone();
+    thread::spawn(move || {
+        let mut next = 0;
+        follow(&shared, &rx, || {
+            let (ms, muted) = script[next.min(script.len() - 1)];
+            next += 1;
+            thread::sleep(Duration::from_millis(ms));
+            (1, Status::NoPanel, vec![], muted)
+        });
+    });
+    Watcher { data, _stop: tx }
+}
+
 pub fn watch() -> Watcher {
+    #[cfg(test)]
+    if let Ok(script) = SCRIPT.try_with(Clone::clone) {
+        return watch_script(script);
+    }
     let (tx, rx) = mpsc::channel();
     let data = Arc::new(Mutex::new(Snapshot::new()));
     let shared = data.clone();
@@ -186,20 +257,7 @@ pub fn watch() -> Watcher {
         .name("teams-uia".into())
         .spawn(move || {
             let result = with_reader(|reader| {
-                loop {
-                    let read = Instant::now();
-                    let (windows, status, rows, muted) = reader.poll();
-                    if let Ok(mut state) = shared.lock() {
-                        state.muted = muted;
-                        state.completed = Instant::now();
-                        state.update(read, windows, status, rows);
-                    }
-                    if rx.recv_timeout(Duration::from_millis(700))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
-                        break;
-                    }
-                }
+                follow(&shared, &rx, || reader.poll());
                 Ok(())
             });
             if result.is_err()
@@ -378,7 +436,7 @@ impl Reader {
         }
     }
 
-    fn poll(&self) -> (usize, Status, Vec<Entry>, Option<bool>) {
+    fn poll(&self) -> Poll {
         let mut windows: Vec<HWND> = vec![];
         unsafe {
             if EnumWindows(
@@ -824,21 +882,30 @@ mod tests {
     fn a_missing_mute_button_differs_from_a_missing_reading() {
         let ago = |ms| Instant::now() - Duration::from_millis(ms);
         let mut s = Snapshot::new();
-        assert_eq!(s.reading(), Reading::Waiting);
+        assert_eq!(s.take_readings(), []);
         // The first reading hangs.
         (s.completed, s.read) = (ago(1900), ago(1900));
-        assert_eq!(s.reading(), Reading::Stale);
+        assert_eq!(s.take_readings(), [Reading::Stale]);
+        // Every reading is kept in order and taken once.
+        let mut expected = vec![];
         for muted in [None, Some(true), Some(false)] {
-            let read = Instant::now();
-            (s.completed, s.muted) = (read, muted);
+            let (read, done) = (ago(500), Instant::now());
+            (s.completed, s.muted) = (done, muted);
             s.update(read, 1, Status::NoPanel, vec![]);
-            assert_eq!(s.reading(), Reading::Taken(read, muted));
+            expected.push(Reading::Taken { read, done, muted });
         }
+        assert_eq!(s.take_readings(), expected);
+        assert_eq!(s.take_readings(), []);
         s.completed = ago(1900);
-        assert_eq!(s.reading(), Reading::Stale);
+        assert_eq!(s.take_readings(), [Reading::Stale]);
         // Without a reader there is nothing to wait for.
         s.status = Status::Error;
-        assert!(matches!(s.reading(), Reading::Taken(_, None)));
+        let last = s.take_readings();
+        assert!(matches!(last[..], [Reading::Taken { muted: None, .. }]));
+        for _ in 0..100 {
+            s.update(Instant::now(), 1, Status::NoPanel, vec![]);
+        }
+        assert_eq!(s.readings.len(), READINGS);
     }
 
     #[test]
