@@ -228,21 +228,29 @@ impl Reading {
             // The decoder can finish a sentence and miss the next onset.
             // Keep just the normal pre-roll when it starts in a measured
             // pause after the last word. Leave continuous speech alone.
-            let edge = 8 * SECOND - PREROLL;
-            let pause = edge - PAUSE_MS as usize * 24;
             let pcm = playback?;
-            return (final_stop
-                && quiet_packets == 0
-                && last >= 3000
-                && last - last_start >= 50
-                && last as usize * 24 <= pause
-                && pcm.len() == 8 * SECOND
-                && pcm[pause..edge + SECOND / 20]
-                    .as_chunks::<{ SECOND / 20 }>()
-                    .0
-                    .iter()
-                    .all(|packet| live::rms(packet) <= 115.))
-            .then_some((self.text.len(), edge));
+            if !final_stop
+                || quiet_packets != 0
+                || last < 3000
+                || last - last_start < 50
+                || pcm.len() != 8 * SECOND
+            {
+                return None;
+            }
+            // The pause may extend into pre-roll. Count only whole packets
+            // after the word and require the first pre-roll packet in the run.
+            const PACKET: usize = SECOND / 20;
+            const QUIET: usize = PAUSE_MS as usize / 50;
+            let packets = pcm.as_chunks::<PACKET>().0;
+            let edge = packets.len() - PREROLL / PACKET;
+            let first = (last.div_ceil(50) as usize).max(edge + 1 - QUIET);
+            return (first..=edge)
+                .any(|start| {
+                    packets[start..start + QUIET]
+                        .iter()
+                        .all(|packet| live::rms(packet) <= 115.)
+                })
+                .then_some((self.text.len(), edge * PACKET));
         };
         let split = self.text.match_indices(' ').nth(i)?.0;
         // Keep the remainder aligned to the 50 ms packet clock, so
@@ -965,12 +973,42 @@ mod tests {
             assert!(r.sentence_cut(1, Some(&pcm)).is_none());
             assert!(r.sentence_cut(0, None).is_none());
         }
-        for (start, end) in [(0, 0), (0, 40), (7000, 7000), (6980, 7000), (6900, 7350)] {
+        for (start, end) in [(0, 0), (0, 40), (7000, 7000), (6980, 7000), (6900, 7601)] {
             r.words[0] = ("Done.".into(), start, end);
             assert!(r.sentence_cut(0, Some(&pcm)).is_none());
         }
         r.words[0].2 = 7100;
         pcm[7450 * 24..7500 * 24].fill(1000);
+        assert!(r.sentence_cut(0, Some(&pcm)).is_none());
+    }
+
+    #[test]
+    fn a_late_pause_must_cover_the_first_pre_roll_packet() {
+        let mut r = Reading {
+            text: "Done.".into(),
+            continuations: vec![],
+            ended: true,
+            words: vec![("Done.".into(), 6800, 7450)],
+        };
+        let cut = Some((r.text.len(), 7600 * 24));
+        for (end, from) in [(7450, 7450), (7460, 7500), (7600, 7600)] {
+            r.words[0].2 = end;
+            let mut pcm = vec![1000; 8 * SECOND];
+            pcm[from * 24..(from + 300) * 24].fill(115);
+            assert_eq!(r.sentence_cut(0, Some(&pcm)), cut);
+            assert!(r.sentence_cut(1, Some(&pcm)).is_none());
+            assert!(r.sentence_cut(0, None).is_none());
+            pcm[7600 * 24..7650 * 24].fill(116);
+            assert!(r.sentence_cut(0, Some(&pcm)).is_none());
+        }
+        let mut pcm = vec![1000; 8 * SECOND];
+        r.words[0].2 = 7460;
+        // The first packet still contains the end of the word.
+        pcm[7450 * 24..7750 * 24].fill(0);
+        assert!(r.sentence_cut(0, Some(&pcm)).is_none());
+        // Even a long pause after the onset cannot justify the cut.
+        pcm.fill(1000);
+        pcm[7650 * 24..7950 * 24].fill(0);
         assert!(r.sentence_cut(0, Some(&pcm)).is_none());
     }
 
