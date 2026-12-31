@@ -102,6 +102,12 @@ pub enum LiveInterruption {
     NoReply { pending: bool },
 }
 
+/// A review requested by the last audio batch, after desktop scheduling.
+pub enum DrainReview {
+    Complete,
+    Rejected,
+}
+
 /// One reconnect per run of unanswered live deadlines. A successful RPC
 /// handshake says nothing about whether the model can answer.
 #[derive(Default)]
@@ -168,7 +174,7 @@ struct Watched {
     // that the final audio drain finished.
     recovery_note: bool,
     recovery_audio: bool,
-    reviewed_drain: bool,
+    drain_review: Option<DrainReview>,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -1127,8 +1133,8 @@ impl Agent {
         watch.recovery_audio && watch.requested.audio == AgentAudio::Single
     }
 
-    pub fn take_drain_review(&self) -> bool {
-        std::mem::take(&mut self.watch.lock().reviewed_drain)
+    pub fn take_drain_review(&self) -> Option<DrainReview> {
+        self.watch.lock().drain_review.take()
     }
 
     /// Only passive live updates observe the cooldown. Ask, commands, Stop
@@ -2094,7 +2100,7 @@ impl Agent {
         self.shared.settle();
         let reconnect = {
             let mut watch = self.watch.lock();
-            watch.reviewed_drain = false;
+            watch.drain_review = None;
             watch.recovery.retry = false;
             std::mem::take(&mut watch.recovery.reconnect)
         };
@@ -2365,10 +2371,13 @@ impl Agent {
             if matches!(accepted, Ok(true)) {
                 // An unchanged note can be a valid last review. A rejected
                 // patch or a still-stale note must retain its own retry path.
-                watch.reviewed_drain = last_drain
-                    && !state.bounded
-                    && watch.note_status.is_none()
-                    && !watch.recovery_note;
+                if last_drain && !state.bounded {
+                    watch.drain_review = match watch.note_status.as_deref() {
+                        None if watch.recovery_note => None,
+                        None | Some("ok") => Some(DrainReview::Complete),
+                        Some(_) => Some(DrainReview::Rejected),
+                    };
+                }
                 watch.recovery_audio = state.bounded;
             } else if watch.recovery.timeouts >= 2 || needs_drain {
                 watch.recovery_audio = true;

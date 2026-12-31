@@ -3730,7 +3730,7 @@ fn stalled_audio_drains_older_clips_after_text_acceptance_in_silence(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     for stop_midway in [false, true] {
-        drain_stalled_audio(cx, stop_midway);
+        drain_stalled_audio(cx, stop_midway, false);
     }
 }
 
@@ -3910,7 +3910,12 @@ fn stalled_audio_skip_defers_large_review_to_stop_without_reconnecting(
     assert_eq!(f.rt.block_on(agent.reconnections()), 0);
 }
 
-fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
+#[gpui_kit::test]
+fn stalled_audio_retries_rejected_last_review_in_silence(cx: &mut gpui_kit::TestAppContext) {
+    drain_stalled_audio(cx, false, true);
+}
+
+fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool, reject_last: bool) {
     let (Recording { f, dir, context }, agent) =
         record_with_persistence(cx, AgentAudio::Single, false);
     let (lines, rows) = backlog(&dir);
@@ -3948,10 +3953,28 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
             if i == 0 {
                 assert!(message(&p).contains("Order 24"));
             }
+            let ops = match i {
+                0 => complete_note(),
+                2 if reject_last => {
+                    json!([{"op":"remove_section","layer":"note","section_id":"missing"}])
+                }
+                _ => json!([]),
+            };
             next.answer(
                 &turn,
-                &update(json!({"note_ops":if i == 0 { complete_note() } else { json!([]) }})),
+                &update(json!({"note_ops":ops})),
                 100 * (i as u64 + 1),
+            )
+            .await;
+        }
+        if reject_last {
+            let p = next.begin("retry").await;
+            assert_eq!(state(&p)["note_due"], true);
+            assert!(state(&p)["last_results"]["note_ops"].is_array());
+            next.answer(
+                "retry",
+                &update(json!({"note_ops":note("Reviewed after refusal.")})),
+                400,
             )
             .await;
         }
@@ -3999,7 +4022,11 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
         act(&f, cx, |v, _, _| {
             assert_eq!(
                 v.session.drafts.updated_ms,
-                Some(if last == 24 { 42_400 } else { 41_200 })
+                Some(if last == 24 && !reject_last {
+                    42_400
+                } else {
+                    41_200
+                })
             );
         });
         assert_eq!(
@@ -4014,6 +4041,24 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
             f.rt.block_on(script).unwrap();
             return;
         }
+    }
+    if reject_last {
+        silent_tick(&f, cx, 92_399, false);
+        silent_tick(&f, cx, 92_400, true);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert_eq!(v.session.drafts.updated_ms, Some(92_400));
+            assert!(
+                v.session
+                    .drafts
+                    .ready
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .contains("Reviewed after refusal.")
+            );
+        });
+        silent_tick(&f, cx, 600_000, false);
     }
     act(&f, cx, |v, w, cx| {
         v.automate(Duration::ZERO, w, cx);
