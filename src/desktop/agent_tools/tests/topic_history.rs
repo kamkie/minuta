@@ -314,3 +314,33 @@ fn reasked_question_moves_all_quotes_on_split() {
 fn reasked_question_moves_all_quotes_on_undo() {
     reasked(true);
 }
+
+#[test]
+fn repeated_citation_through_either_alias_preserves_an_independent_answer() {
+    for alias in [0usize, 1] {
+        let mut live = aligned(&["When?", "941", "942", "Confirmed 942"]);
+        let [a, b] = topics(&mut live);
+        let ids = [&a, &b].map(|topic| ask(&mut live, topic, "When?", "year", 1));
+        apply(&mut live, answer(&ids[0], 2, "941"));
+        apply(&mut live, answer(&ids[1], 3, "942"));
+        apply(&mut live, summary(&a, "Beam 941"));
+        merge_topics(&mut live, &a, &b);
+        apply(&mut live, answer(&ids[alias], 4, "942"));
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        merge::undo(&mut live.topics).unwrap();
+        for (topic, known, turn) in [(&a, "941", 2), (&b, "942", 4)] {
+            let item = live.topic(topic);
+            assert_eq!(item.questions[0].known, known);
+            assert_eq!(item.questions[0].answer.as_ref().unwrap()["turn_id"], turn);
+            assert_eq!(item.fields["evidence"]["turn_id"], turn);
+        }
+        assert_eq!(live.topic(&a).fields["summary"], "Beam 941");
+        assert!(
+            live.topic(&a).fields["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["turn_id"] != 4)
+        );
+    }
+}

@@ -435,9 +435,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let Ok(before) = serde_json::from_value::<store::SpokenQuestion>(pair[1].clone()) else {
             continue;
         };
-        // Different original answers survive an unchanged merge. An explicit
-        // later correction applies to either alias of this shared question.
-        if history::same_answer(&before, current) {
+        // A new citation for the same answer only confirms the destination's
+        // account. A changed answer applies through either alias.
+        if history::same_content(&before, current) {
             continue;
         }
         let mut original = source.questions[i].clone();

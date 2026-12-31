@@ -194,10 +194,12 @@ pub(super) fn answer_fields(topic: &Topic) -> Value {
         "quote":topic.quote,"kind":topic.fields.get("kind")})
 }
 
-pub(super) fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
-    old.state == q.state
-        && old.known == q.known
-        && old.gaps == q.gaps
+pub(super) fn same_content(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
+    old.state == q.state && old.known == q.known && old.gaps == q.gaps
+}
+
+fn same_answer(old: &SpokenQuestion, q: &SpokenQuestion) -> bool {
+    same_content(old, q)
         && match (&old.answer, &q.answer) {
             (Some(a), Some(b)) => same(a, b),
             (None, None) => true,
