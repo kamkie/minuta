@@ -940,7 +940,14 @@ impl Desktop {
                     );
                 shown.push(hint_key(&q.text));
                 if !q.known.is_empty() {
-                    block = block.child(div().whitespace_normal().child(q.known.clone()));
+                    block = block.child(
+                        div()
+                            .id(format!("spoken-answer-{n}-{i}"))
+                            .aria_label(q.known.clone())
+                            .test_support()
+                            .whitespace_normal()
+                            .child(q.known.clone()),
+                    );
                     shown.push(hint_key(&q.known));
                 }
                 if q.state == Partial {

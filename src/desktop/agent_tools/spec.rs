@@ -52,7 +52,7 @@ fn state() -> Value {
                 "items":{"type":"string","enum":["summary","topics","questions","note","turns","hints"]}},
             "from_turn_id":number("First turn to return with turns."),
             "limit":number("Most turns to return, 1-100. Default 20."),
-            "topic_id":text("Return this topic with its fact entry IDs and open questions.")
+            "topic_id":text("Return this topic with its fact entry IDs, open questions and answered_questions.")
         },
         "additionalProperties":false
     })
@@ -180,7 +180,7 @@ fn catalog() -> [Function; 5] {
     [
         function(
             GET_STATE,
-            "Read revisions, topics, open questions, note sections, active hints or a bounded slice of turns.",
+            "Read revisions, topics, open and answered questions, note sections, active hints or a bounded slice of turns.",
             state(),
         ),
         function(

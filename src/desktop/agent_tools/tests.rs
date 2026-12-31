@@ -1936,6 +1936,65 @@ fn boundary(ids: &[u64], words: &[&str]) -> Value {
     json!({"op":"resegment","turn_ids":ids,"rows":rows})
 }
 
+#[gpui_kit::test]
+fn topic_history_correction_updates_the_answer_by_id(cx: &mut gpui_kit::TestAppContext) {
+    use crate::desktop::{
+        A,
+        tests::{Fixture, ID},
+    };
+    use gpui_kit::test::TestWindowExt;
+    for guide in &crate::quality::LIVE_NOTE_GUIDES[1..] {
+        assert!(guide.contains("answered_questions"));
+        assert!(guide.contains("update_question with its question_id"));
+    }
+    let mut live = aligned(&["When was the beam cut?", "In 941.", "Correction, 943."]);
+    let made = live.board(json!([{"op":"create_topic","title":"Beam"}]));
+    let id = made["results"][0]["topic_id"].as_str().unwrap();
+    let entry = live.fact(id, 2, "941", "Beam 941");
+    let opened = live.board(json!([{"op":"open_question","topic_id":id,
+        "text":"When was the beam cut?","intent":"cut","turn_ids":[1]}]));
+    let q = &opened["results"][0]["question_id"];
+    let answer = |turn, year| {
+        json!({"op":"update_question","question_id":q,
+        "state":"answered","answer":year,"answer_turn_id":turn,"answer_quote":year})
+    };
+    assert_eq!(statuses(&live.board(json!([answer(2, "941")]))), ["ok"]);
+    let agent = live.lend(|engine, m| engine.briefing(m));
+    let delta = live.call(spec::GET_STATE, json!({"topic_id":id}));
+    for snapshot in [agent, delta] {
+        assert_eq!(snapshot["open_questions"], json!([]));
+        let prior = &snapshot["answered_questions"][0];
+        assert_eq!(prior["question_id"], *q);
+        assert_eq!(prior["known"], "941");
+        assert_eq!(prior["answer_turn_id"], 2);
+    }
+    let base = live.rev("board_rev");
+    let reply = live.board(json!([
+        {"op":"add_fact","topic_id":id,"kind":"observation","turn_id":3,"quote":"943",
+            "text":"Beam 943","replaces_entry_id":entry},
+        {"op":"update_topic","topic_id":id,"summary":"Beam 943"},answer(3,"943")]));
+    assert_eq!(statuses(&reply), ["ok", "ok", "ok"], "{reply}");
+    let stale = live.call(
+        spec::BOARD,
+        json!({"base_rev":base,"ops":[answer(2,"941")]}),
+    );
+    assert_eq!(statuses(&stale), ["stale"]);
+    let f = Fixture::new(cx, false);
+    let dir = cx.update(|cx| f.entity().read(cx).backend.root.join(ID));
+    crate::store::recover_transcript(&dir, &live.transcript).unwrap();
+    crate::store::save_turns(&dir, &live.rows).unwrap();
+    crate::store::save_topics(&dir, &live.topics).unwrap();
+    f.run(cx, |v, w, cx| {
+        v.update(cx, |v, cx| v.click(A::Open(ID.into()), w, cx))
+    });
+    f.until(cx, |v| v.pending == 0);
+    f.run(cx, |entity, w, cx| {
+        let item = &entity.read(cx).topics.topics[0];
+        assert_eq!(item.questions[0].answer.as_ref().unwrap()["turn_id"], 3);
+        assert_eq!(w.find("spoken-answer-0-0").label(), Some("943"));
+    });
+}
+
 #[test]
 fn topic_history_newer_topic_metadata_does_not_block_a_fresh_correction() {
     for rename in [false, true] {

@@ -281,6 +281,16 @@ fn failure(code: &str, message: impl Into<String>) -> Value {
     json!({"status":"error","code":code,"message":message.into()})
 }
 
+fn answered_questions<'a>(topics: impl Iterator<Item = &'a crate::store::Topic>) -> Value {
+    use crate::store::AnswerState::{Answered, Negative};
+    topics.flat_map(|topic| {
+        topic.questions.iter().filter(|q| matches!(q.state, Answered | Negative)).map(move |q| {
+            json!({"question_id":q.question_id,"topic_id":topic_key(topic),"text":q.text,
+                "state":q.state,"known":q.known,"answer_turn_id":q.answer.as_ref().map(|a| &a["turn_id"])})
+        })
+    }).collect()
+}
+
 impl Engine {
     fn observe(&mut self, m: &Meeting) {
         self.transcript.observe(
@@ -345,6 +355,7 @@ impl Engine {
                 .map(|q| json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text}))
         });
         state["open_questions"] = questions.collect();
+        state["answered_questions"] = answered_questions(m.topics.topics.iter());
         let revised = m
             .rows
             .iter()
@@ -819,6 +830,7 @@ impl Engine {
                 .collect();
         }
         if wants(View::Questions) {
+            state["answered_questions"] = answered_questions(selected.clone());
             state["open_questions"] = selected
                 .flat_map(|t| t.questions.iter().map(move |q| (t, q)))
                 .filter(|(_, q)| q.pending())
