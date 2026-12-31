@@ -3269,6 +3269,30 @@ fn live_interleaved_turns(cx: &mut TestAppContext) {
     });
 }
 
+fn start_live_note(v: &mut Desktop, w: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Desktop>) {
+    v.prefs.account = "personal".into();
+    v.prefs.analysis = true;
+    v.prefs.final_notes = true;
+    v.session.mode = Some(super::Mode::Device);
+    v.set("final_model", "gpt-6.3-astra", w, cx);
+    v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
+    v.click(A::AstraNotes("live".into()), w, cx);
+    v.recording = true;
+    v.sidebar = false;
+    v.begin_session();
+    v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+    v.captions("[00:05] Ada · I ordered the rice.".into(), cx);
+    v.session.drafts.ready = Some(crate::notes::Draft {
+        speech: String::new(),
+        text: format!(
+            "## TL;DR\n\nAda brings rice.\n\n{}\n\n### Food\n\nRice is ordered.\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
+            crate::store::NOTE_MARKER,
+            crate::store::DETAIL_MARKER
+        ),
+    });
+    cx.notify();
+}
+
 #[gpui_kit::test]
 fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
@@ -3276,28 +3300,9 @@ fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext)
     let (note, details) = ("ToggleNotes(Working)", "ToggleNotes(Details)");
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
-            v.prefs.account = "personal".into();
-            v.prefs.analysis = true;
-            v.prefs.final_notes = true;
-            v.session.mode = Some(super::Mode::Device);
-            v.set("final_model", "gpt-6.3-astra", w, cx);
-            v.accounts = serde_json::json!({"chatgpt":{"personal":{"plan":true}}});
-            v.click(A::AstraNotes("live".into()), w, cx);
-            v.recording = true;
-            v.sidebar = false;
-            v.begin_session();
+            start_live_note(v, w, cx);
             // Leave room for both layers in the panel.
-            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
             v.click(A::ToggleNotes(super::NotesSection::Topics), w, cx);
-            v.session.drafts.ready = Some(crate::notes::Draft {
-                speech: String::new(),
-                text: format!(
-                    "## TL;DR\n\nAda brings rice.\n\n{}\n\n### Food\n\nRice is ordered.\n\n{}\n\n### Order\n\n- [00:05] Ada orders rice.",
-                    crate::store::NOTE_MARKER,
-                    crate::store::DETAIL_MARKER
-                ),
-            });
-            cx.notify();
         });
         let shown = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
             w.render_frame(cx);
@@ -3348,6 +3353,99 @@ fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext)
         }
         w.click(details, cx);
         w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn live_note_uses_discussion_history_as_evidence_arrives(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 1080.);
+    let (note, details) = ("ToggleNotes(Working)", "ToggleNotes(Details)");
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            start_live_note(v, w, cx);
+            v.ui.no_hints = true;
+            v.topics = serde_json::from_value(json!({
+                "goal":"Plan lunch",
+                "topics":[{"title":"Food","id":"food","status":"open","manual":true}],
+                "memory":{"history":[{"id":"food","state":"dismissed","kind":"revisit",
+                    "text":"Who is ordering lunch?"}]}
+            }))
+            .unwrap();
+        });
+        w.render_frame(cx);
+        // A dismissed hint can create a history button without any speech.
+        assert_eq!(w.find_all("TopicHistory(0)").len(), 1);
+        w.click(details, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
+        entity.update(cx, |v, cx| {
+            v.session.drafts.writing = true;
+            v.topics.topics[0].related.push(serde_json::from_value(json!({
+                "kind":"decision","text":"Rice is ordered.","turn_id":1,"quote":"ordered the rice"
+            })).unwrap());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        for action in [
+            note,
+            "TopicHistory(0)",
+            "ToggleSubject(0)",
+            "ToggleNotes(Topics)",
+        ] {
+            assert_eq!(w.find_all(note).len(), 1);
+            assert!(w.find_all(details).is_empty());
+            assert!(w.find_all("working-details").is_empty());
+            w.click(action, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find_all("working-note").len(), 1);
+            if action == "TopicHistory(0)" {
+                assert_eq!(
+                    w.find("topic-0/fact-0/TurnEvidence(1)").label(),
+                    Some("Show in transcript 00:05")
+                );
+            }
+        }
+        assert!(w.find_all(details).is_empty());
+        // Keep the user's open state when the only evidence disappears.
+        entity.update(cx, |v, cx| {
+            v.session.drafts.writing = false;
+            v.topics.topics[0].related.clear();
+            v.topics.topics[0].fields.insert(
+                "timeline".into(),
+                json!([{"turn_id":1}, {"turn_id":999,"quote":" "}]),
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("working-details").len(), 1);
+        // A linked source can show the original turn. An unlinked legacy
+        // source needs its own text.
+        for source in [
+            json!({"turn_id":1,"quote":""}),
+            json!({"text":"Rice ordered."}),
+        ] {
+            entity.update(cx, |v, cx| {
+                v.topics.topics[0]
+                    .fields
+                    .insert("timeline".into(), json!([source]));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find_all(details).is_empty());
+        }
+        entity.update(cx, |v, cx| {
+            v.session.drafts.ready.as_mut().unwrap().text = format!(
+                "### Food\n\n{}\n\n- [00:05] Ada orders rice.",
+                crate::store::DETAIL_MARKER
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all(note).is_empty());
+        assert_eq!(w.find_all(details).len(), 1);
         assert_eq!(w.find_all("working-details").len(), 1);
     });
 }

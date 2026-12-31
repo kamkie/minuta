@@ -118,7 +118,10 @@ fn highlights<'a>(
 
 // The overview and details of a live draft. A layer without anything below its
 // headings counts as missing.
-fn working_layers(text: &str) -> (Option<String>, Option<String>) {
+fn working_layers(
+    text: &str,
+    has_topic_evidence: impl FnOnce() -> bool,
+) -> (Option<String>, Option<String>) {
     let (overview, details) = text
         .trim_start()
         .strip_prefix(store::DETAIL_MARKER)
@@ -128,10 +131,14 @@ fn working_layers(text: &str) -> (Option<String>, Option<String>) {
             .replace(store::NOTE_MARKER, "")
             .replace(store::DETAIL_MARKER, "");
         text.lines()
-            .any(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
             .then_some(text)
     };
-    (layer(overview), layer(details))
+    let overview = layer(overview);
+    if details.is_empty() || (overview.is_some() && has_topic_evidence()) {
+        return (overview, None);
+    }
+    (overview, layer(details))
 }
 
 // GPUI runs frame callbacks before drawing. Give a newly opened panel
@@ -502,7 +509,9 @@ impl Desktop {
                 .writing
                 .then(|| self.small(tr("Updating Astra draft…", "Aktualizuję szkic Astry…")));
             let (overview, details) =
-                working_layers(&self.session.drafts.working().unwrap_or_default());
+                working_layers(&self.session.drafts.working().unwrap_or_default(), || {
+                    self.has_topic_evidence()
+                });
             if let Some(text) = overview {
                 body = body.child(
                     self.note_section(
@@ -564,14 +573,15 @@ mod tests {
             format!("{more}\n\n{details}"),
             format!("{note}\n\n{more}\n\n{details}"),
             format!("# Party plan\n\n{note}\n\n{more}\n\n{details}"),
+            format!("## TL;DR\n\n{note}\n\n  ### Menu\n\n{more}\n\n{details}"),
         ] {
-            let (overview, evidence) = working_layers(&text);
+            let (overview, evidence) = working_layers(&text, || unreachable!());
             assert_eq!(overview, None, "{text}");
             assert_eq!(evidence.unwrap().trim(), details);
         }
-        assert_eq!(working_layers(""), (None, None));
+        assert_eq!(working_layers("", || unreachable!()), (None, None));
         assert_eq!(
-            working_layers("Rice is ordered."),
+            working_layers("Rice is ordered.", || unreachable!()),
             (Some("Rice is ordered.".into()), None)
         );
     }
