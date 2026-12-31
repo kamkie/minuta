@@ -149,14 +149,26 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
             .to_owned()
     };
     let earlier = row.correction.as_ref().map_or(1., |c| c.confidence);
-    next.correction = Some(Correction {
+    let combined = Correction {
         vocabulary: false,
         heard: span(&old),
         likely: span(&new),
         reason: edit.reason.clone(),
         confidence: edit.confidence.min(earlier),
         source: "memory".into(),
-    });
+    };
+    if let Some(parts) = crate::desktop::citations::compose_edits(row, edit, &display) {
+        // A single revision may have supplied extra surrounding words that
+        // the compact correction already trimmed. Prefer the tighter span.
+        if parts.len() > 1
+            || parts
+                .first()
+                .is_some_and(|p| p.heard.len() < combined.heard.len())
+        {
+            next.memory_edits = parts;
+        }
+    }
+    next.correction = Some(combined);
     next.display_text = display;
     next
 }

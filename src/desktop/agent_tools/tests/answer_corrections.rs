@@ -48,6 +48,77 @@ fn original_and_corrected_anchors_are_distinct() {
 }
 
 #[test]
+fn disjoint_replacements_keep_their_own_boundaries() {
+    for together in [true, false] {
+        for reverse in [true, false] {
+            let mut live = meeting("We lend fifteen chairs on Friday to Ben.");
+            let mut fixes = [("fifteen", "fifty"), ("Ben", "Beth")];
+            if reverse {
+                fixes.reverse();
+            }
+            if together {
+                let base = live.rev("transcript_rev");
+                let ops = fixes.map(|(heard, likely)| {
+                    json!({"op":"correct","turn_id":2,"heard":heard,
+                    "likely":likely,"confidence":1.0,"reason":"Audio"})
+                });
+                let result = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":ops}));
+                assert_eq!(statuses(&result), ["ok", "ok"]);
+            } else {
+                for (heard, likely) in fixes {
+                    assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+                }
+            }
+            for (quote, raw) in [
+                ("fifty chairs", "fifteen chairs"),
+                ("to Beth", "to Ben"),
+                (
+                    "fifty chairs on Friday to Beth",
+                    "fifteen chairs on Friday to Ben",
+                ),
+            ] {
+                let result = live.board(json!([answer(quote)]));
+                assert_eq!(statuses(&result), ["ok"], "{quote} {result}");
+                let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+                assert_eq!(proof["quote"], raw);
+                let citation = crate::desktop::citations::Citations::new(&live.rows);
+                assert_eq!(citation.resolution(proof), Some((quote.into(), Some(1))));
+            }
+            assert_eq!(edit(&mut live, "Beth", "Bernard")["status"], "ok");
+            let result = live.board(json!([
+                answer("fifty chairs"),
+                answer("to Bernard"),
+                answer("ifty chairs")
+            ]));
+            assert_eq!(statuses(&result), ["ok", "ok", "invalid"], "{result}");
+            assert_eq!(edit(&mut live, "fifty", "fifteen")["status"], "ok");
+            let result = live.board(json!([answer("to Bernard"), answer("fifty chairs")]));
+            assert_eq!(statuses(&result), ["ok", "invalid"], "{result}");
+        }
+    }
+}
+
+#[test]
+fn a_refinement_keeps_the_compact_original_span() {
+    let mut live = meeting("We lend fifteen blue chairs.");
+    assert_eq!(edit(&mut live, "fifteen", "fourteen")["status"], "ok");
+    assert_eq!(
+        edit(&mut live, "fourteen blue", "fifty blue")["status"],
+        "ok"
+    );
+    // compose removes matching whole words at the edges of a revision.
+    let combined = live.rows[1].correction.as_ref().unwrap();
+    assert_eq!(
+        (combined.heard.as_str(), combined.likely.as_str()),
+        ("fifteen", "fifty")
+    );
+    let result = live.board(json!([answer("blue chairs"), answer("fifty")]));
+    assert_eq!(statuses(&result), ["ok", "ok"], "{result}");
+    let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+    assert_eq!(proof["quote"], "fifteen");
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (

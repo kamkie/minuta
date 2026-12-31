@@ -962,11 +962,12 @@ fn chair_shared_anchor_does_not_establish_the_number() {
 #[test]
 fn chair_corrected_alias_survives_reload_and_merge_undo() {
     use crate::store;
-    let mut live = aligned(&["How many?", "We lend 115 chairs on Friday."]);
+    let mut live = aligned(&["How many?", "We lend 115 chairs on Friday to Ben."]);
     let [a, b] = topics(&mut live);
     let ids = [&a, &b].map(|topic| ask(&mut live, topic, "How many?", "quantity", 1));
     merge_topics(&mut live, &a, &b);
     correct_answer_line(&mut live, "115", "150");
+    correct_answer_line(&mut live, "Ben", "Beth");
     apply(&mut live, answer(&ids[0], 2, "150 chairs"));
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

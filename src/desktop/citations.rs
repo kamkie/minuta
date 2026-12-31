@@ -4,6 +4,9 @@ use super::{agent_tools, store::TranscriptTurn};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod corrections;
+use corrections::corrected_quote;
+pub(super) use corrections::{compose_edits, original_answer};
 mod timing;
 pub(super) use timing::Interval;
 
@@ -75,85 +78,6 @@ pub(super) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
                 && row.display_text[i..].starts_with(quote)
                 && row.raw_text.get(i..i + quote.len()) != Some(quote)
         })
-}
-
-/// Invert a saved wording correction for a question answer. Keep the physical
-/// quote as the evidence used by reconciliation, topic history and Undo.
-pub(super) fn original_answer<'a>(row: &'a TranscriptTurn, quote: &str) -> Option<&'a str> {
-    let edit = row.correction.as_ref()?;
-    let raw = &row.raw_text;
-    let shown = &row.display_text;
-    if row.manual_edit.is_some()
-        || row.resegment.is_some()
-        || row.mixed_voices
-        || !row.dialogue.is_empty()
-        || edit.source != "memory"
-        || !(0.95..=1.0).contains(&edit.confidence)
-        || edit.heard.trim().is_empty()
-        || edit.likely.trim().is_empty()
-        || quote.is_empty()
-        || quote.chars().count() > 600
-        || !unique(shown, quote)
-    {
-        return None;
-    }
-    // Both endpoints must lie outside the replacement. Its interior has no
-    // reliable byte-to-byte correspondence with the original wording.
-    let start = shown.find(quote)?;
-    let end = start + quote.len();
-    let at = raw.find(&edit.heard)?;
-    if start > at || end < at + edit.likely.len() {
-        return None;
-    }
-    let original = raw.get(start..end - edit.likely.len() + edit.heard.len())?;
-    // The existing forward projection verifies uniqueness, the full display
-    // and each recorded component of a multi-part correction.
-    (original.trim() == original && corrected_quote(row, original).as_deref() == Some(quote))
-        .then_some(original)
-}
-
-// The reversible correction can span several edits, only some of which
-// fall inside the quote. All offsets refer to the original physical turn.
-fn corrected_quote(source: &TranscriptTurn, quote: &str) -> Option<String> {
-    let edit = source.correction.as_ref()?;
-    let raw = &source.raw_text;
-    if edit.likely.trim().is_empty()
-        || !unique(raw, quote)
-        || !unique(raw, &edit.heard)
-        || raw.replacen(&edit.heard, &edit.likely, 1) != source.display_text
-    {
-        return None;
-    }
-    if source.memory_edits.is_empty() {
-        return quote
-            .contains(&edit.heard)
-            .then(|| quote.replacen(&edit.heard, &edit.likely, 1));
-    }
-
-    let start = raw.find(quote)?;
-    let end = start + quote.len();
-    let mut projected = quote.to_owned();
-    let mut replay = raw.clone();
-    let mut right = raw.len();
-    // Replay the entire batch right to left, including the edits outside
-    // the excerpt. A partial overlap can't identify the new quote boundary.
-    for part in source.memory_edits.iter().rev() {
-        let at = raw.find(&part.heard)?;
-        let until = at + part.heard.len();
-        if until > right || raw.rfind(&part.heard)? != at || part.likely.trim().is_empty() {
-            return None;
-        }
-        replay.replace_range(at..until, &part.likely);
-        right = at;
-        if at >= end || until <= start {
-            continue;
-        }
-        if at < start || until > end {
-            return None;
-        }
-        projected.replace_range(at - start..until - start, &part.likely);
-    }
-    (replay == source.display_text && projected != quote).then_some(projected)
 }
 
 fn moved_correction(
