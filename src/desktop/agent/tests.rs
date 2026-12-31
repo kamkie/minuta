@@ -3104,6 +3104,57 @@ fn live_update(collect: bool, notes: Value) -> String {
 }
 
 #[gpui_kit::test]
+fn replay_recovers_retained_clips_only_after_a_valid_update(cx: &mut gpui_kit::TestAppContext) {
+    for invalid in [false, true] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":"a"}}))
+                .await;
+            assert_eq!(clips(&p), [1, 2]);
+            if invalid {
+                server.answer("a", "{}", 100).await;
+            } else {
+                server.finish("a", "interrupted").await;
+            }
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":"b"}}))
+                .await;
+            assert_eq!(clips(&p), [3]);
+            server.answer("b", &update(json!({})), 200).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, _, cx| reveal(v, 2, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+        let events = agent.replay_events();
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| e["event"] == if invalid { "invalid" } else { "unanswered" }),
+            "{events:?}"
+        );
+        assert!(!events.iter().any(|(_, e)| e["event"] == "accepted"));
+        act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+        let events = agent.replay_events();
+        assert!(
+            events.iter().any(|(_, e)| e["event"] == "accepted"
+                && e["recovered"] == json!([1, 2])
+                && e["audio"] == json!([1, 2, 3])),
+            "{events:?}"
+        );
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
     cx: &mut gpui_kit::TestAppContext,
 ) {

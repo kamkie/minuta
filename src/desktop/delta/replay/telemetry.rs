@@ -82,6 +82,7 @@ pub(super) struct Trace {
     next: u64,
     eligible: BTreeSet<u64>,
     sent: BTreeMap<u64, usize>,
+    recovered: BTreeSet<u64>,
     board: Queue,
     audio: Queue,
     note: Queue,
@@ -127,6 +128,7 @@ impl Trace {
             next: 0,
             eligible,
             sent: Default::default(),
+            recovered: Default::default(),
             board: Default::default(),
             audio: Default::default(),
             note: Default::default(),
@@ -184,6 +186,7 @@ impl Trace {
                 }
             }
             Some("accepted") => {
+                self.recovered.extend(ids(&event["recovered"]));
                 for id in ids(&event["audio"]) {
                     self.audio.accepted(id);
                 }
@@ -281,6 +284,8 @@ impl Trace {
         result["board"] = self.board.summary(duration);
         result["audio"] = self.audio.summary(duration);
         result["note"] = self.note.summary(duration);
+        result["recovered_clips"] = json!(self.recovered);
+        result["recovered_count"] = json!(self.recovered.len());
         result["missing_clips"] = json!(
             self.eligible
                 .iter()

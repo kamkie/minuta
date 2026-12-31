@@ -743,6 +743,28 @@ fn guidance(all: &Value) -> Value {
 }
 
 impl State {
+    /// Only this thread can review input retained after a timeout, invalid
+    /// reply or Skip. Replacing it clears heard, resuming it preserves heard.
+    #[cfg(test)]
+    fn replay_audio(&self, watched: &Watched, asked: &Versions) -> (BTreeSet<u64>, Vec<u64>) {
+        let mut current = watched
+            .audio_map
+            .iter()
+            .filter_map(|t| t["turn_id"].as_u64())
+            .collect::<BTreeSet<_>>();
+        let mut recovered = Vec::new();
+        for id in asked.keys() {
+            if self.heard.contains(id)
+                && current.insert(*id)
+                && !watched.staged.contains(id)
+                && !watched.covered.contains_key(id)
+            {
+                recovered.push(*id);
+            }
+        }
+        (current, recovered)
+    }
+
     async fn close(&mut self) {
         if let Some(mut session) = self.session.take()
             && let Some(connection) = session.connection.take()
@@ -2118,7 +2140,11 @@ impl Agent {
         };
         let (turn, reply) = match ended {
             Ended::Reply(turn, reply) if !cancelled => (turn, reply),
-            _ => return Ok(false),
+            _ => {
+                #[cfg(test)]
+                self.shared.record(json!({"event":"unanswered","task":mode,"cancelled":cancelled,"ids":asked.keys().collect::<Vec<_>>()}));
+                return Ok(false);
+            }
         };
         let adaptive = self.config.adaptive_limit.is_some()
             && state.effective.audio == AgentAudio::Single
@@ -2134,6 +2160,10 @@ impl Agent {
         let applied = match parsed {
             Some(update) => self.apply(state, &turn, &update, base, false).await,
             None => {
+                #[cfg(test)]
+                self.shared.record(
+                    json!({"event":"invalid","task":mode,"ids":asked.keys().collect::<Vec<_>>()}),
+                );
                 state.invalid = true;
                 Err(notes::Failure::Transient(
                     crate::i18n::tr(
@@ -2158,10 +2188,13 @@ impl Agent {
         let mut watched = self.watch.lock();
         watched.collect = collect && !state.injection_refused;
         #[cfg(test)]
-        self.shared.record(json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
-            "audio":watched.audio_map.iter().filter_map(|t|t["turn_id"].as_u64())
-                .chain(watched.staged.iter().filter(|id|asked.contains_key(*id)).copied()).collect::<Vec<_>>(),
-            "note_due":watched.note_due,"collect":watched.collect}));
+        let (audio, recovered) = state.replay_audio(&watched, &asked);
+        #[cfg(test)]
+        self.shared.record(
+            json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
+            "audio":audio,"recovered":recovered,
+            "note_due":watched.note_due,"collect":watched.collect}),
+        );
         watched.staged.retain(|id| !asked.contains_key(id));
         if state.effective.audio == AgentAudio::Single {
             watched.listened.extend(asked.keys());
