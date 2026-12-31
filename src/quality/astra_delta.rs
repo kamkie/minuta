@@ -609,6 +609,33 @@ pub(super) struct Connection {
     _cwd: Option<tempfile::TempDir>,
 }
 
+#[cfg(test)]
+fn operation_layer<'a>(field: &str, op: &'a Value) -> Option<&'a str> {
+    if field != "note_ops" {
+        return None;
+    }
+    match op["op"].as_str() {
+        Some("set_tldr") => Some("tldr"),
+        Some("set_title") => Some("title"),
+        _ if op["section_id"].is_string() => Some(op["layer"].as_str().unwrap_or("note")),
+        _ => None,
+    }
+}
+
+#[test]
+fn replay_operation_layers_follow_the_note_schema() {
+    let layer = |op: Value| operation_layer("note_ops", &op).map(str::to_owned);
+    assert_eq!(layer(json!({"op":"set_title"})).as_deref(), Some("title"));
+    assert_eq!(layer(json!({"op":"set_tldr"})).as_deref(), Some("tldr"));
+    assert_eq!(
+        layer(json!({"op":"upsert_section","section_id":"a"})).as_deref(),
+        Some("note")
+    );
+    let removal = json!({"op":"remove_section","section_id":"a","layer":"details"});
+    assert_eq!(operation_layer("note_ops", &removal), Some("details"));
+    assert_eq!(operation_layer("board_ops", &removal), None);
+}
+
 impl Connection {
     #[cfg(test)]
     pub fn record_operations(&self, turn: &str, field: &str, ops: &Value, receipt: &Value) {
@@ -617,14 +644,7 @@ impl Connection {
             let result = results
                 .and_then(|rows| rows.iter().find(|r| r["index"] == index))
                 .unwrap_or(receipt);
-            let layer = match op["op"].as_str() {
-                Some("set_tldr") => Some("tldr"),
-                Some("set_title") => Some("title"),
-                Some("upsert_section" | "remove_section") => {
-                    Some(op["layer"].as_str().unwrap_or("note"))
-                }
-                _ => None,
-            };
+            let layer = operation_layer(field, op);
             self.shared.record(json!({"event":"operation","task":self.mode,"thread":self.thread,
                 "turn":turn,"field":field,"index":index,"op":op["op"],"layer":layer,
                 "section_id":op["section_id"],"topic_id":op["topic_id"],
