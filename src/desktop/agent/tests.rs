@@ -3520,6 +3520,10 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
         Answered,
         Refused,
         Skipped,
+        /// The reply does not follow the schema.
+        Invalid,
+        /// The reply is usable, but the meeting refuses its operation.
+        Rejected,
     }
     for (start, steer, next, heard) in [
         // The clips that the next listener receives once caption 3 arrives.
@@ -3528,6 +3532,13 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
         (AgentAudio::Off, Steer::Refused, "ephemeral", vec![2, 3]),
         (AgentAudio::Single, Steer::Refused, "ephemeral", vec![2, 3]),
         (AgentAudio::Off, Steer::Skipped, "ephemeral", vec![1, 2, 3]),
+        (AgentAudio::Off, Steer::Invalid, "ephemeral", vec![1, 2, 3]),
+        (AgentAudio::Off, Steer::Rejected, "ephemeral", vec![3]),
+        (AgentAudio::Off, Steer::Skipped, "single", vec![1, 2, 3]),
+        (AgentAudio::Off, Steer::Invalid, "single", vec![1, 2, 3]),
+        (AgentAudio::Off, Steer::Rejected, "single", vec![3]),
+        // One thread never gets the same clip twice.
+        (AgentAudio::Single, Steer::Skipped, "single", vec![2, 3]),
         (AgentAudio::Off, Steer::Answered, "single", vec![3]),
         (AgentAudio::Off, Steer::Refused, "single", vec![2, 3]),
         // The same thread still gets the clip of a caption it read as text.
@@ -3573,12 +3584,21 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
                 server.usage("first", [100, 0, 10], [100, 0, 10]).await;
                 server.finish("first", "interrupted").await;
             } else {
-                server.answer("first", &update(json!({})), 100).await;
+                let reply = match steer {
+                    Steer::Invalid => "{}".into(),
+                    Steer::Rejected => update(json!({"transcript_ops":[{"op":"correct",
+                        "turn_id":99,"heard":"salmn","likely":"salmon","reason":"clip",
+                        "confidence":0.99,"vocabulary":null}]})),
+                    _ => update(json!({})),
+                };
+                server.answer("first", &reply, 100).await;
             }
             if single {
                 let p = server
                     .respond("turn/start", json!({"turn":{"id":"next"}}))
                     .await;
+                let late = matches!(steer, Steer::Skipped | Steer::Invalid);
+                assert_eq!(message(&p).contains("### Still to cover"), late, "{name}");
                 assert_eq!(clips(&p), expected, "{name}");
                 server.answer("next", &update(json!({})), 200).await;
             }
@@ -3607,9 +3627,9 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
         act(&f, cx, |v, w, cx| {
             assert!(v.message.is_empty(), "{case}: {}", v.message);
             let covered = match steer {
-                Steer::Answered => vec![1, 2],
+                Steer::Answered | Steer::Rejected => vec![1, 2],
                 Steer::Refused => vec![1],
-                Steer::Skipped => vec![],
+                Steer::Skipped | Steer::Invalid => vec![],
             };
             let known = v.session.drafts.covered.iter().copied();
             assert_eq!(known.collect::<Vec<_>>(), covered, "{case}");
@@ -3649,6 +3669,65 @@ fn captions_steered_into_a_turn_count_as_processed_only_with_its_update(
             }
         });
     }
+}
+
+/// The next batch brings only a few earlier captions along. Older skipped ones
+/// still get their clips with their text.
+#[gpui_kit::test]
+fn skipped_captions_get_their_clips_however_old_they_are(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    capture(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        for turn in ["one", "two"] {
+            server.begin(turn).await;
+            server
+                .item("started", turn, json!({"type":"commandExecution"}))
+                .await;
+            server.respond("turn/interrupt", json!({})).await;
+            server.usage(turn, [100, 0, 10], [100, 0, 10]).await;
+            server.finish(turn, "interrupted").await;
+        }
+        for (turn, heard) in [("three", vec![1, 2, 3]), ("four", vec![])] {
+            let p = server
+                .respond("turn/start", json!({"turn":{"id":turn}}))
+                .await;
+            assert_eq!(clips(&p), heard);
+            if turn == "three" {
+                assert!(message(&p).contains("### Still to cover"));
+                let map = state(&p)["audio_map"].clone();
+                assert_eq!(map[0]["text"], "We ordered 40 trays of salmn");
+            }
+            server.answer(turn, &update(json!({})), 200).await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    for round in 0..4 {
+        act(&f, cx, |v, w, cx| {
+            let count = [0, 16, 17, 18][round];
+            let more = (0..count).map(|n| format!("\n[01:{n:02}] Ada · Item {n}"));
+            let text = format!("{}{}", TALK.trim_end(), more.collect::<String>());
+            let mut rows = TranscriptTurn::legacy(&text);
+            rows[..3].clone_from_slice(&TranscriptTurn::legacy(TALK)[..3]);
+            v.update_captions(text, rows, cx);
+            if round == 2 {
+                v.click(A::AgentAudio("single".into()), w, cx);
+            }
+        });
+        update_now(&f, cx);
+        if round < 2 {
+            f.until(cx, |v| {
+                let activity = v.agent().unwrap().activity();
+                activity.is_some_and(|(kind, _)| kind == crate::quality::Activity::Reading)
+            });
+            assert!(agent.skip(false));
+        }
+        f.until(cx, idle);
+    }
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
 }
 
 /// The switch can come while a batch runs. What it covers is no new speech.
@@ -5083,6 +5162,68 @@ fn private_command_undo_restores_all_topic_statuses(cx: &mut gpui_kit::TestAppCo
         assert_eq!(json!(v.topics.topics[1].status), "deferred");
         assert_eq!(v.topics.topics[1].fields["manual"], true);
         assert!(v.session.undo_topic.is_none());
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn skipped_preview_does_not_schedule_a_review_before_the_next_audio_batch(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    capture(&dir);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("first").await;
+        server
+            .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        let p = server.begin("skip").await;
+        assert_eq!(state(&p)["note_due"], false);
+        server.stream_cards("skip", &everything()).await;
+        server.respond("turn/interrupt", json!({})).await;
+        server.finish("skip", "interrupted").await;
+        let p = server
+            .respond("turn/start", json!({"turn":{"id":"recover"}}))
+            .await;
+        assert_eq!(clips(&p), [2, 3]);
+        assert!(message(&p).contains("### Still to cover"));
+        assert_eq!(state(&p)["note_due"], true);
+        server.answer("recover", &update(everything()), 300).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, _, cx| reveal(v, 1, cx));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| reveal(v, 2, cx));
+    update_hint(&f, cx);
+    f.until(cx, |v| v.hints.iter().any(|h| !h.hidden));
+    act(&f, cx, |v, w, cx| v.click(A::SkipTurn, w, cx));
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert!(v.hints.iter().all(|h| h.hidden && h.record.is_none()));
+        assert!(v.topics.topics.is_empty());
+        v.meter["ms"] = json!(71_000);
+        v.session.hint_due = None;
+        v.session.urgent = false;
+        v.automate(Duration::ZERO, w, cx);
+        assert!(
+            !v.streams.contains_key("memory"),
+            "Skip must wait for new work"
+        );
+        v.click(A::AgentAudio("single".into()), w, cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+    update_hint(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        let visible = v.hints.iter().filter(|h| !h.hidden).collect::<Vec<_>>();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].record.is_some());
     });
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();

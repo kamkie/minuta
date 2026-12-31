@@ -401,6 +401,9 @@ impl Desktop {
         delta.engine.deliver(&lines.join("\n"), delivered);
         let ids = delivered.iter().map(|r| r.turn_id);
         if skipped {
+            // A timed review would immediately bring skipped speech back
+            // during silence. Wait for the next update or Stop instead.
+            delta.review_at = None;
             delta.skipped.extend(ids);
             return;
         }
