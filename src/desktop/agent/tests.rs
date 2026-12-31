@@ -5195,7 +5195,10 @@ fn skipped_preview_does_not_schedule_a_review_before_the_next_audio_batch(
         assert!(server.receive().await.is_none());
     });
     spin(&f);
-    act(&f, cx, |v, _, cx| reveal(v, 1, cx));
+    act(&f, cx, |v, _, cx| {
+        v.meter["ms"] = json!(20_000);
+        reveal(v, 1, cx);
+    });
     update_now(&f, cx);
     f.until(cx, idle);
     act(&f, cx, |v, _, cx| reveal(v, 2, cx));
