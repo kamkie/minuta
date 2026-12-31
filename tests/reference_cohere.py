@@ -103,7 +103,7 @@ def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
         caption = measure(row, lambda: run(clip, s, lang))
     except (RuntimeError, ValueError, OSError) as exc:
         return dict(row, status="failed", failure=type(exc).__name__)
-    if not caption["text"].strip():
+    if not bilingual.tokens(caption["text"]):
         return dict(row, status="empty")
     return dict(row, **caption, status="retried")
 

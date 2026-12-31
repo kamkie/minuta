@@ -93,7 +93,7 @@ class Cohere(unittest.TestCase):
         def failed(*args):
             raise RuntimeError()
 
-        for run in (failed, lambda *args: dict(text="")):
+        for run in (failed, lambda *args: dict(text=""), lambda *args: dict(text="...")):
             self.assertEqual(retry(span(), span(strong=True), run)["text"], "original")
         prediction = dict(language="en", strong=True)
         self.assertEqual(retry(span(), prediction, lambda s, t, lang: dict(text=lang))["text"], "en")
