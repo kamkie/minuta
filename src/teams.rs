@@ -75,6 +75,17 @@ struct Snapshot {
     rows: Vec<Entry>,
 }
 
+/// What is known about the Teams microphone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reading {
+    /// The first reading is on its way.
+    Waiting,
+    /// Teams was read at this time. Without a value, no mute button was found.
+    Taken(Instant, Option<bool>),
+    /// Teams has not answered for a while.
+    Stale,
+}
+
 impl Snapshot {
     fn new() -> Self {
         let now = Instant::now();
@@ -104,6 +115,17 @@ impl Snapshot {
             && self.read.elapsed() <= Duration::from_secs(3))
         .then_some((self.read, self.muted?))
     }
+    fn reading(&self) -> Reading {
+        let fresh = self.completed.elapsed() <= Duration::from_millis(1800)
+            && self.read.elapsed() <= Duration::from_secs(3);
+        match self.status {
+            Status::Starting if fresh => Reading::Waiting,
+            _ if fresh => Reading::Taken(self.read, self.muted),
+            // The reader has ended, so no value can follow.
+            Status::Error => Reading::Taken(Instant::now(), None),
+            _ => Reading::Stale,
+        }
+    }
     fn status(&self) -> Status {
         let stalled = self.read.elapsed() > Duration::from_secs(3);
         if self.status == Status::Active
@@ -125,8 +147,9 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn microphone(&self) -> Option<(Instant, bool)> {
-        self.data.lock().ok()?.microphone()
+    pub fn reading(&self) -> Reading {
+        let data = self.data.lock();
+        data.map_or(Reading::Stale, |data| data.reading())
     }
 
     pub fn snapshot(&self) -> Vec<Entry> {
@@ -795,6 +818,27 @@ mod tests {
         assert_eq!(rows[1].text, "Już gotowe.");
         assert!(parse(&lines(&["Transkrypcja", "Chat", "Jan", "Treść"])).is_empty());
         assert!(parse(&lines(&["Jan", "12:64", "Treść"])).is_empty());
+    }
+
+    #[test]
+    fn a_missing_mute_button_differs_from_a_missing_reading() {
+        let ago = |ms| Instant::now() - Duration::from_millis(ms);
+        let mut s = Snapshot::new();
+        assert_eq!(s.reading(), Reading::Waiting);
+        // The first reading hangs.
+        (s.completed, s.read) = (ago(1900), ago(1900));
+        assert_eq!(s.reading(), Reading::Stale);
+        for muted in [None, Some(true), Some(false)] {
+            let read = Instant::now();
+            (s.completed, s.muted) = (read, muted);
+            s.update(read, 1, Status::NoPanel, vec![]);
+            assert_eq!(s.reading(), Reading::Taken(read, muted));
+        }
+        s.completed = ago(1900);
+        assert_eq!(s.reading(), Reading::Stale);
+        // Without a reader there is nothing to wait for.
+        s.status = Status::Error;
+        assert!(matches!(s.reading(), Reading::Taken(_, None)));
     }
 
     #[test]
