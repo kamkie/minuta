@@ -663,13 +663,268 @@ fn incomplete_local_question_defers_only_its_own_hint(cx: &mut TestAppContext) {
     });
 }
 
+#[test]
+fn dock_slots_are_independent_and_ordered() {
+    let mut ui = super::Workspace::default();
+    ui.show(Page::Audio);
+    ui.show(Page::Ask);
+    for bottom in [
+        Page::Models,
+        Page::Costs,
+        Page::Language,
+        Page::Prompts,
+        Page::Keys,
+    ] {
+        ui.show(bottom);
+        assert_eq!((ui.meeting, ui.settings), (Some(Page::Ask), Some(bottom)));
+    }
+    ui.show(Page::Topics);
+    ui.remove(Page::Ask);
+    assert!(ui.visible(Page::Topics) && ui.visible(Page::Keys));
+    ui.start_notes();
+    assert!(ui.visible(Page::Keys) && ui.meeting.is_none());
+}
+
+#[gpui_kit::test]
+fn live_evidence_stays_in_view_until_follow_is_restored(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 960., 720.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.begin_session();
+            let text = (0..80)
+                .map(|i| format!("[{:02}:{:02}] Ada · Turn {i}", i / 60, i % 60))
+                .collect::<Vec<_>>()
+                .join("\n");
+            v.captions(text, cx);
+            let proof = serde_json::json!({
+                "turn_id": 2, "time": "00:01", "speaker": "Ada", "quote": "Turn 1"
+            });
+            v.topics.topics.push(
+                serde_json::from_value(serde_json::json!({
+                    "title": "Review", "status": "open", "evidence": proof
+                }))
+                .unwrap(),
+            );
+            v.click(A::Follow, w, cx);
+        });
+        w.render_frame(cx);
+        for hidden in [false, true] {
+            for topic in [false, true] {
+                assert!(entity.read(cx).list.is_following_tail());
+                if hidden {
+                    w.click("rail/HideTranscript", cx);
+                    w.render_frame(cx);
+                    assert!(w.find_all("live-transcript").is_empty());
+                }
+                let index = if topic { 1 } else { 12 };
+                entity.update(cx, |v, cx| {
+                    let action = if topic {
+                        assert_eq!(
+                            v.topics.topics[0].fields["evidence"]["turn_id"],
+                            v.turns[index].turn_id
+                        );
+                        A::Evidence(0)
+                    } else {
+                        A::TurnEvidence(v.turns[index].turn_id)
+                    };
+                    v.click(action, w, cx);
+                });
+                w.render_frame(cx);
+                entity.update(cx, |v, cx| {
+                    v.captions(format!("{}\n[01:25] Ada · Another turn", v.transcript), cx);
+                    cx.notify();
+                });
+                for _ in 0..3 {
+                    w.render_frame(cx);
+                }
+                let panel = w.find("live-transcript").bounds();
+                let row = w.find(("caption-body", index)).bounds();
+                assert!(
+                    row.top() >= panel.top() && row.bottom() <= panel.bottom(),
+                    "{row:?} in {panel:?}"
+                );
+                assert!(!entity.read(cx).list.is_following_tail());
+                w.click("Follow", cx);
+                w.render_frame(cx);
+                assert!(entity.read(cx).list.is_following_tail());
+                assert!(w.find_all(("caption-body", index)).is_empty());
+            }
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn rail_remembers_activation_across_dialogs_and_discards_hidden_slots(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| cost_review(v, w, cx));
+        w.render_frame(cx);
+        w.click("rail/Panel(Audio)", cx);
+        w.click("rail/Panel(Ask)", cx);
+        entity.update(cx, |v, cx| v.click(A::Modal(Page::History), w, cx));
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).ui.modal, Some(Page::History));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).ui.modal.is_none());
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        w.press("escape", cx);
+        assert!(entity.read(cx).ui.visible(Page::Audio));
+        assert!(entity.read(cx).ui.meeting.is_none());
+        w.click("rail/Panel(Models)", cx);
+        w.click("rail/Panel(Ask)", cx);
+        w.click("Sidebar", cx);
+        assert!(entity.read(cx).ui.hidden);
+        w.click("rail/Panel(Audio)", cx);
+        w.render_frame(cx);
+        assert!(entity.read(cx).ui.visible(Page::Audio));
+        assert!(entity.read(cx).ui.meeting.is_none());
+        assert!(w.find_all("divider-Tools").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn home_setup_opens_models_and_keeps_topics(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        w.click("rail/Panel(Topics)", cx);
+        w.click("rail/Panel(Audio)", cx);
+        for _ in 0..2 {
+            entity.update(cx, |v, cx| v.click(A::Settings, w, cx));
+            assert!(entity.read(cx).ui.visible(Page::Models));
+            assert!(entity.read(cx).ui.visible(Page::Topics));
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn rail_switches_only_the_selected_slot(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1280., 800.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| cost_review(v, w, cx));
+        w.render_frame(cx);
+        w.click("rail/Panel(Ask)", cx);
+        for (page, id) in [
+            (Page::Audio, "rail/Panel(Audio)"),
+            (Page::Models, "rail/Panel(Models)"),
+            (Page::Costs, "rail/Panel(Costs)"),
+        ] {
+            w.click(id, cx);
+            w.render_frame(cx);
+            w.render_frame(cx);
+            let ui = &entity.read(cx).ui;
+            assert_eq!((ui.meeting, ui.settings), (Some(Page::Ask), Some(page)));
+            let divider = w.find("divider-Tools").bounds();
+            assert!(w.find("ClosePanel(Ask)").bounds().bottom() < divider.top());
+            assert!(w.find(format!("ClosePanel({page:?})")).bounds().top() > divider.bottom());
+        }
+        w.click("rail/Panel(Costs)", cx);
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        assert!(entity.read(cx).ui.settings.is_none());
+        w.click("rail/Panel(Ask)", cx);
+        assert!(!entity.read(cx).ui.docked());
+
+        entity.update(cx, |v, cx| v.click(A::Settings, w, cx));
+        w.render_frame(cx);
+        assert!(entity.read(cx).ui.visible(Page::Models));
+        w.click("rail/Panel(Ask)", cx);
+        w.click("Zoom", cx);
+        assert!(!entity.read(cx).ui.visible(Page::Models));
+        w.click("rail/Panel(Audio)", cx);
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        w.click("ClosePanel(Ask)", cx);
+        assert!(entity.read(cx).ui.visible(Page::Audio));
+        w.click("rail/Panel(Ask)", cx);
+        w.press("escape", cx);
+        assert!(entity.read(cx).ui.visible(Page::Audio));
+        assert!(entity.read(cx).ui.meeting.is_none());
+        w.click("rail/Panel(Ask)", cx);
+        w.click("ClosePanel(Audio)", cx);
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        w.click("rail/Panel(Models)", cx);
+        w.press("escape", cx);
+        assert!(entity.read(cx).ui.visible(Page::Ask));
+        assert!(entity.read(cx).ui.settings.is_none());
+        w.press("escape", cx);
+        assert!(!entity.read(cx).ui.docked());
+    });
+}
+
+#[gpui_kit::test]
+fn rail_never_hides_the_last_live_pane(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| cost_review(v, w, cx));
+        w.render_frame(cx);
+        for (first, second, last, pane) in [
+            (
+                "rail/HideNotes",
+                "rail/HideHints",
+                "rail/HideTranscript",
+                "live-transcript",
+            ),
+            (
+                "rail/HideTranscript",
+                "rail/HideNotes",
+                "rail/HideHints",
+                "live-hints",
+            ),
+            (
+                "rail/HideHints",
+                "rail/HideTranscript",
+                "rail/HideNotes",
+                "live-notes",
+            ),
+        ] {
+            w.click(first, cx);
+            w.click(second, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(last).disabled(), Some(true));
+            w.click(last, cx);
+            if pane == "live-notes" {
+                assert_eq!(w.find("Fold").disabled(), Some(true));
+                entity.update(cx, |v, cx| v.click(A::Fold, w, cx));
+            }
+            w.render_frame(cx);
+            assert_eq!(w.find(last).checked(), Some(true));
+            assert!(w.find(pane).bounds().size.width > px(650.));
+            w.click(second, cx);
+            w.click(first, cx);
+        }
+        w.click("rail/HideTranscript", cx);
+        entity.update(cx, |v, cx| {
+            v.click(A::TurnEvidence(v.turns[0].turn_id), w, cx)
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("live-transcript").len(), 1);
+        w.click("rail/HideNotes", cx);
+        w.click("rail/HideTranscript", cx);
+        entity.update(cx, |v, cx| {
+            v.prefs.analysis = false;
+            v.begin_session();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("rail/HideHints").is_empty());
+        assert!(w.find_all("rail/Panel(Ask)").is_empty());
+        assert_eq!(w.find("rail/HideTranscript").checked(), Some(true));
+        w.click("rail/HideTranscript", cx);
+        assert_eq!(w.find_all("live-transcript").len(), 1);
+    });
+}
+
 #[gpui_kit::test]
 fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {
-        w.within("toolbar").click("toolbar/Panel(Audio)", cx);
+        w.within("rail").click("rail/Panel(Audio)", cx);
         assert!(entity.read(cx).ui.visible(Page::Audio));
-        w.within("toolbar").click("toolbar/Panel(Audio)", cx);
+        w.within("rail").click("rail/Panel(Audio)", cx);
         assert!(!entity.read(cx).ui.docked());
         w.within("rail").click("rail/Panel(Language)", cx);
         entity.update(cx, |v, cx| v.click(A::LanguageAdd("en"), w, cx));
@@ -682,10 +937,10 @@ fn audio_and_two_panel_navigation(cx: &mut TestAppContext) {
                 .any(|k| k == "en")
         );
         w.within("rail").click("rail/Panel(Prompts)", cx);
-        assert_eq!(entity.read(cx).ui.panels.len(), 2);
+        assert_eq!(entity.read(cx).ui.settings, Some(Page::Prompts));
         w.within("rail").click("rail/Panel(Models)", cx);
-        assert_eq!(entity.read(cx).ui.panels, [Page::Prompts, Page::Models]);
-        w.within("toolbar").click("toolbar/Settings", cx);
+        assert_eq!(entity.read(cx).ui.settings, Some(Page::Models));
+        w.within("rail").click("rail/Panel(Models)", cx);
         assert!(!entity.read(cx).ui.docked());
         assert_eq!(entity.read(cx).history.len(), 1);
         w.click("library/Open(\"20250102030405006\")", cx);
@@ -974,15 +1229,17 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
-fn live_copy_path_in_both_languages(cx: &mut TestAppContext) {
+fn clean_live_toolbar_in_both_languages(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
-    for width in [760., 1250.] {
+    for width in [600., 760., 960., 1250.] {
         cx.simulate_window_resize(f.handle, size(px(width), px(720.)));
         f.run(cx, |entity, w, cx| {
             entity.update(cx, |v, cx| {
                 v.recording = true;
                 v.sidebar = false;
                 v.begin_session();
+                v.set("title", "Cloud review", w, cx);
+                v.set("goal", "", w, cx);
                 cx.notify();
             });
             for _ in 0..2 {
@@ -993,6 +1250,20 @@ fn live_copy_path_in_both_languages(cx: &mut TestAppContext) {
                 assert!(copy.bounds().bottom() <= w.find("energy-graph").bounds().top());
                 assert!(copy.bounds().left() >= w.find("Sidebar").bounds().right());
                 assert!(copy.bounds().right() < px(width / 3.));
+                let title = w.find("toolbar-title");
+                assert_eq!(title.label(), Some("Cloud review"));
+                assert!(title.bounds().left() >= copy.bounds().right());
+                assert!(title.bounds().size.width >= px(150.));
+                assert!(title.bounds().right() <= w.find("Theme(true)").bounds().left());
+                for id in [
+                    "toolbar/Panel(Ask)",
+                    "toolbar/Toggle(Metrics)",
+                    "toolbar/Panel(Audio)",
+                    "toolbar/Panel(Prompts)",
+                    "toolbar/Settings",
+                ] {
+                    assert!(w.find_all(id).is_empty());
+                }
                 w.click("CopyMeetingPath", cx);
                 assert_eq!(
                     cx.read_from_clipboard().and_then(|v| v.text()),
@@ -2878,6 +3149,63 @@ fn joined_caption_renders_once_live_and_saved(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn speaker_and_caption_columns_stay_aligned_across_corrections(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for width in [760., 1250.] {
+        f.resize(cx, width, 850.);
+        for live in [true, false] {
+            f.run(cx, |entity, w, cx| {
+                let text = concat!(
+                    "[00:01] Ja · One\n",
+                    "[00:02] Ada · Two\n",
+                    "[00:03] Speaker 2 (?) · Three\n",
+                    "[00:04] A very long speaker name for truncation · Four"
+                );
+                entity.update(cx, |v, cx| {
+                    v.sidebar = false;
+                    v.recording = live;
+                    v.captions(text.into(), cx);
+                    if live {
+                        v.meter["preview"] = serde_json::json!("Ja · Draft");
+                        v.click(A::Follow, w, cx);
+                    } else {
+                        v.saved_transcript();
+                        v.click(A::Tab(super::Tab::Full), w, cx);
+                    }
+                });
+                w.render_frame(cx);
+                let name = w.find(("speaker-label", 0usize)).bounds().left();
+                let words = w.find(("caption-body", 0usize)).bounds().left();
+                entity.update(cx, |v, cx| {
+                    let mut turns = (*v.turns).clone();
+                    turns[1].correction = Some(crate::store::Correction {
+                        vocabulary: false,
+                        heard: "Too".into(),
+                        likely: "Two".into(),
+                        reason: "Number".into(),
+                        confidence: 0.99,
+                        source: "memory".into(),
+                    });
+                    v.update_captions(text.into(), turns, cx);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                for i in 0usize..4 {
+                    assert_eq!(w.find(("speaker-label", i)).bounds().left(), name);
+                    assert_eq!(w.find(("caption-body", i)).bounds().left(), words);
+                }
+                let badge = w.find(("original", 2usize)).bounds();
+                assert!(badge.left() >= w.find(("speaker", 1usize)).bounds().right());
+                assert!(badge.right() <= words);
+                if live {
+                    assert_eq!(w.find(("draft-text", 0usize)).bounds().left(), words);
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn correction_icon_explains_the_edit_on_hover_and_click(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -3258,9 +3586,19 @@ fn docked_bill_falls_back_to_global_spending(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert_eq!(w.find_all("Prices").len(), 1);
-        entity.update(cx, |v, cx| v.click(A::New, w, cx));
+        w.click("rail/Panel(Costs)", cx);
+        assert!(!entity.read(cx).ui.visible(Page::Costs));
+        entity.update(cx, |v, cx| {
+            v.meter["costs"] = serde_json::json!({"audio_usd":0.0});
+            v.click(A::Bill, w, cx);
+            assert!(v.ui.bill);
+            v.click(A::New, w, cx);
+        });
         w.render_frame(cx);
         assert_eq!(w.find_all("Prices").len(), 1);
+        assert!(!entity.read(cx).ui.bill);
+        w.click("rail/Panel(Costs)", cx);
+        assert!(!entity.read(cx).ui.visible(Page::Costs));
     });
 }
 

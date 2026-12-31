@@ -4,9 +4,9 @@ use super::view::{clock, column, heading, icon, left_row, row};
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 
-pub(super) const BARS: usize = 92;
+pub(super) const SAMPLES: usize = 92;
 /// Newest level last. Channel 0 is the microphone, 1 is computer audio.
-pub(super) type Peaks = [[f32; BARS]; 2];
+pub(super) type Peaks = [[f32; SAMPLES]; 2];
 
 const PAD: f32 = 12.;
 const GAP: f32 = 6.;
@@ -63,17 +63,30 @@ impl Queue {
     }
 }
 
-/// Offset, width and height of each bar. A tight graph drops the oldest levels.
-fn bars(peaks: &[f32; BARS], width: f32, height: f32) -> Vec<(f32, f32, f32)> {
-    let count = ((width / 3.) as usize).min(BARS);
-    let pitch = width / count.max(1) as f32;
-    peaks[BARS - count..]
+/// Keep the newest samples on a narrow deck, with the latest at the right edge.
+fn wave_points(peaks: &[f32; SAMPLES], area: Bounds<Pixels>, up: bool) -> Vec<Point<Pixels>> {
+    if area.size.width <= px(0.) || area.size.height <= px(0.) {
+        return Vec::new();
+    }
+    let count = ((f32::from(area.size.width) / 3.) as usize).clamp(2, SAMPLES);
+    let samples = &peaks[SAMPLES - count..];
+    if samples.iter().all(|p| *p < 0.005) {
+        return Vec::new();
+    }
+    samples
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let thick = (pitch * 0.62).max(1.5);
-            let tall = height * p.clamp(0., 1.) * 0.94;
-            (i as f32 * pitch, thick, tall)
+            let x = area.left() + area.size.width * (i as f32 / (count - 1) as f32);
+            let amplitude = area.size.height * p.clamp(0., 1.);
+            point(
+                x,
+                if up {
+                    area.bottom() - amplitude
+                } else {
+                    area.top() + amplitude
+                },
+            )
         })
         .collect()
 }
@@ -92,29 +105,52 @@ fn decoration() -> Peaks {
         let phase = channel as f32 * 1.9;
         std::array::from_fn(|i| {
             let x = i as f32;
-            let env = (x * std::f32::consts::PI / BARS as f32).sin();
+            let env = (x * std::f32::consts::PI / SAMPLES as f32).sin();
             env * (0.12 + 0.88 * (x * 0.133 + 0.7 + phase).sin().powi(4))
                 * (0.34 + 0.64 * (x * 1.7 + phase).cos().abs())
         })
     })
 }
 
-fn wave(peaks: [f32; BARS], up: bool, color: Hsla) -> impl IntoElement {
+fn wave_paths(
+    peaks: &[f32; SAMPLES],
+    area: Bounds<Pixels>,
+    up: bool,
+    color: Hsla,
+) -> Option<[(gpui_kit::Path, Hsla); 2]> {
+    let points = wave_points(peaks, area, up);
+    let first = *points.first()?;
+    let last = *points.last()?;
+    let axis = if up { area.bottom() } else { area.top() };
+    let mut fill = PathBuilder::fill();
+    let mut stroke = PathBuilder::stroke(px(1.5));
+    // Adjacent quadratics meet with the same tangent. Their control points
+    // are the bounded samples, so even a sudden peak stays in its own half.
+    for path in [&mut fill, &mut stroke] {
+        path.move_to(first);
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            path.curve_to(point((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), a);
+        }
+        path.curve_to(last, last);
+    }
+    fill.line_to(point(last.x, axis));
+    fill.line_to(point(first.x, axis));
+    fill.close();
+    Some([
+        (fill.build().ok()?, color.opacity(0.3)),
+        (stroke.build().ok()?, color),
+    ])
+}
+
+fn wave(peaks: [f32; SAMPLES], up: bool, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |area, _, w, _| {
-            let (width, height) = (f32::from(area.size.width), f32::from(area.size.height));
-            // Silence leaves only the axis.
-            for (x, thick, tall) in bars(&peaks, width, height) {
-                if tall < 0.5 {
-                    continue;
+            if let Some(paths) = wave_paths(&peaks, area, up, color) {
+                for (path, ink) in paths {
+                    w.paint_path(path, ink);
                 }
-                let top = if up { height - tall } else { 0. };
-                let bar = Bounds::new(
-                    point(area.left() + px(x), area.top() + px(top)),
-                    size(px(thick), px(tall)),
-                );
-                w.paint_quad(fill(bar, color).corner_radii(px(thick / 2.)));
             }
         },
     )
@@ -130,11 +166,15 @@ impl Desktop {
                 self.last_signal[i] = self.ms();
             }
             self.peaks[i].rotate_left(1);
-            self.peaks[i][BARS - 1] = level.sqrt();
+            self.peaks[i][SAMPLES - 1] = if level <= 0.001 {
+                0.
+            } else {
+                super::meeting::meter_width(level, 0.)
+            };
         }
     }
     pub(super) fn reset_levels(&mut self) {
-        self.peaks = [[0.; BARS]; 2];
+        self.peaks = [[0.; SAMPLES]; 2];
         self.meter_width = [0.; 2];
     }
 
@@ -144,7 +184,7 @@ impl Desktop {
         for (i, key) in active.iter().enumerate() {
             if *key != self.devices.active[i] {
                 changed = true;
-                self.peaks[i] = [0.; BARS];
+                self.peaks[i] = [0.; SAMPLES];
                 self.meter_width[i] = 0.;
                 self.last_signal[i] = self.ms();
             }
@@ -189,6 +229,7 @@ impl Desktop {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .when(off, |d| d.opacity(0.35))
                     .child(wave(peaks[i], i == 0, color))
                     .when(self.silent(i), |d| {

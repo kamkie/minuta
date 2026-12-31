@@ -233,15 +233,12 @@ impl Desktop {
     pub(super) fn dock(&self, height: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
         let mut dock = column().w_full().h_full().flex_shrink_0().bg(c.popover);
-        let panels = self
-            .ui
-            .panels
-            .iter()
-            .copied()
-            .filter(|p| self.ui.visible(*p))
-            .collect::<Vec<_>>();
         let mut sections = vec![];
-        for p in panels.iter().copied() {
+        for p in [self.ui.meeting, self.ui.settings]
+            .into_iter()
+            .flatten()
+            .filter(|p| self.ui.visible(*p))
+        {
             let mut header = row()
                 .flex_shrink_0()
                 .h(px(44.))
@@ -256,7 +253,7 @@ impl Desktop {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name(p)),
                 );
-            if p == Page::Ask && self.ui.panels.len() == 2 {
+            if p == Page::Ask && self.ui.settings.is_some() {
                 header = header.child(self.button(
                     A::Zoom,
                     if self.ui.zoom {

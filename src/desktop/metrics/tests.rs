@@ -34,19 +34,29 @@ fn meeting(v: &mut Desktop, cx: &mut Context<Desktop>) {
 
 #[test]
 fn a_tight_graph_keeps_the_newest_levels() {
-    let mut peaks = [0.; BARS];
-    peaks[BARS - 1] = 1.;
-    let wide = bars(&peaks, 460., 20.);
-    assert_eq!(wide.len(), BARS);
-    let tight = bars(&peaks, 60., 20.);
-    assert_eq!(tight.len(), 20);
-    for bars in [&wide, &tight] {
-        let (x, thick, tall) = *bars.last().unwrap();
-        assert!((tall - 18.8).abs() < 0.01);
-        assert!(x + thick <= bars.len() as f32 * if bars.len() == BARS { 5. } else { 3. });
-        assert_eq!(bars[0].2, 0.);
+    let mut peaks = [0.; SAMPLES];
+    peaks[SAMPLES - 1] = 1.;
+    for (width, count) in [(460., SAMPLES), (60., 20)] {
+        let area = Bounds::new(point(px(3.), px(7.)), size(px(width), px(20.)));
+        for up in [false, true] {
+            let points = wave_points(&peaks, area, up);
+            assert_eq!(points.len(), count);
+            let (axis, edge) = if up {
+                (area.bottom(), area.top())
+            } else {
+                (area.top(), area.bottom())
+            };
+            assert_eq!(points[0], point(area.left(), axis));
+            assert_eq!(points[count - 1], point(area.right(), edge));
+            assert!(
+                points
+                    .iter()
+                    .all(|p| p.y >= area.top() && p.y <= area.bottom())
+            );
+            assert!(wave_points(&[0.004; SAMPLES], area, up).is_empty());
+        }
     }
-    assert!(bars(&peaks, 0., 20.).is_empty());
+    assert!(wave_points(&peaks, Bounds::default(), true).is_empty());
 }
 
 #[gpui_kit::test]
@@ -58,18 +68,20 @@ fn each_channel_keeps_its_own_peaks(cx: &mut TestAppContext) {
             v.reset_levels();
             v.last_signal = [0; 2];
             v.sample_levels();
-            assert_eq!([v.peaks[0][91], v.peaks[1][91]], [0.5, 0.2]);
+            let [mic, remote] = v.meter_width;
+            assert_eq!([v.peaks[0][91], v.peaks[1][91]], [mic, remote]);
+            assert!((remote - 0.534).abs() < 0.001);
             assert_eq!(v.last_signal, [60_000; 2]);
             v.meter["ms"] = json!(61_000);
-            v.meter["levels"] = json!([0., 0.81]);
+            v.meter["levels"] = json!([0.001, 0.81]);
             v.sample_levels();
-            assert_eq!(v.peaks[0][90..], [0.5, 0.]);
-            assert_eq!(v.peaks[1][90..], [0.2, 0.9]);
+            assert_eq!(v.peaks[0][90..], [mic, 0.]);
+            assert_eq!(v.peaks[1][90..], [remote, v.meter_width[1]]);
             assert_eq!(v.last_signal, [60_000, 61_000]);
             assert!(v.meter_width.iter().all(|w| *w > 0.));
             v.recording = false;
             v.click(A::New, w, cx);
-            assert_eq!(v.peaks, [[0.; BARS]; 2]);
+            assert_eq!(v.peaks, [[0.; SAMPLES]; 2]);
             assert_eq!(v.meter_width, [0.; 2]);
         });
     });
@@ -110,18 +122,9 @@ fn a_silent_mic_warns_once_and_keeps_the_remote_wave(cx: &mut TestAppContext) {
             assert!(up.size.height > px(10.) && down.size.height > px(10.));
             assert!(down.size.width > px(40.), "{width} {down:?}");
             assert!(graph.right() <= at(w, "Pause").left());
-            // Bars taller than the one-pixel baseline.
-            let scale = w.scale_factor();
-            let painted = |half: Bounds<Pixels>| {
-                w.painted_quads()
-                    .iter()
-                    .map(|q| q.bounds.map(|v| px(f64::from(v) as f32 / scale)))
-                    .filter(|b| inside(b, &half) && b.size.height > px(2.5))
-                    .filter(|b| b.size.width < px(8.))
-                    .count()
-            };
-            assert_eq!(painted(up), 0, "{width}");
-            assert!(painted(down) > 0, "{width}");
+            let peaks = &entity.read(cx).peaks;
+            assert!(wave_paths(&peaks[0], up, true, cx.theme().primary).is_none());
+            assert!(wave_paths(&peaks[1], down, false, cx.theme().success).is_some());
             entity.update(cx, |v, cx| {
                 assert!(v.peaks[1][91] > 0.);
                 v.meter["mic_signal"] = json!(true);
@@ -196,19 +199,19 @@ fn a_new_device_starts_an_empty_wave(cx: &mut TestAppContext) {
     f.run(cx, |entity, _, cx| {
         entity.update(cx, |v, cx| {
             meeting(v, cx);
-            v.peaks = [[0.5; BARS]; 2];
+            v.peaks = [[0.5; SAMPLES]; 2];
             v.meter_width = [0.7; 2];
             v.last_signal = [1000; 2];
             let same = v.devices.active.clone();
             assert!(!v.routes_changed(same));
-            assert_eq!(v.peaks, [[0.5; BARS]; 2]);
+            assert_eq!(v.peaks, [[0.5; SAMPLES]; 2]);
             assert_eq!(v.last_signal, [1000; 2]);
             assert!(v.routes_changed([Some("Headset".into()), Some("Speakers".into())]));
-            assert_eq!(v.peaks, [[0.; BARS], [0.5; BARS]]);
+            assert_eq!(v.peaks, [[0.; SAMPLES], [0.5; SAMPLES]]);
             assert_eq!(v.meter_width, [0., 0.7]);
             assert_eq!(v.last_signal, [60_000, 1000]);
             assert!(v.routes_changed([Some("Headset".into()), None]));
-            assert_eq!(v.peaks, [[0.; BARS]; 2]);
+            assert_eq!(v.peaks, [[0.; SAMPLES]; 2]);
             assert_eq!(v.devices.active, [Some("Headset".into()), None]);
         });
     });
@@ -236,7 +239,7 @@ fn channel_colors_match_the_transcript_and_stay_readable(cx: &mut TestAppContext
                 v.prefs.light = Some(light);
                 v.apply_theme(w, cx);
                 meeting(v, cx);
-                v.peaks = [[0.8; BARS]; 2];
+                v.peaks = [[0.8; SAMPLES]; 2];
                 cx.notify();
             });
             w.render_frame(cx);
@@ -248,20 +251,12 @@ fn channel_colors_match_the_transcript_and_stay_readable(cx: &mut TestAppContext
                 let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
                 assert!(contrast >= 4.5, "{light} {contrast}");
             }
-            let scale = w.scale_factor();
             for (i, color) in colors.into_iter().enumerate() {
                 let half = w.find(("energy", i)).bounds();
-                let bars = w
-                    .painted_quads()
-                    .iter()
-                    .filter(|q| {
-                        let b = q.bounds.map(|v| px(f64::from(v) as f32 / scale));
-                        inside(&b, &half) && b.size.height > px(5.)
-                    })
-                    .map(|q| q.background)
-                    .collect::<Vec<_>>();
-                assert!(bars.len() >= BARS);
-                assert!(bars.iter().all(|b| *b == color.into()), "{light} {i}");
+                let [(_, fill), (_, stroke)] =
+                    wave_paths(&entity.read(cx).peaks[i], half, i == 0, color).unwrap();
+                assert_eq!(stroke, color);
+                assert_eq!(fill, color.opacity(0.3));
             }
         });
     }
@@ -317,8 +312,7 @@ fn docked_minimum_window_keeps_both_panes_and_their_divider(cx: &mut TestAppCont
             entity.update(cx, |v, cx| {
                 meeting(v, cx);
                 crate::i18n::set_ui_language(language);
-                v.ui.hidden = false;
-                v.ui.panels = vec![Page::Audio];
+                v.ui.show(Page::Audio);
                 v.ui.metrics_collapsed = false;
                 v.prefs.hint_share = 0.55;
                 v.ui.layout_revision += 1;
@@ -480,6 +474,162 @@ fn metrics_sit_above_the_panes_in_every_layout(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn rail_labels_fit_both_languages_and_collapse_on_short_windows(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let order = [
+        "rail/Panel(Ask)",
+        "rail/HideTranscript",
+        "rail/HideHints",
+        "rail/HideNotes",
+        "rail/Toggle(Metrics)",
+        "rail/Panel(Audio)",
+        "rail/Panel(Models)",
+        "rail/Bill",
+        "rail/Panel(Language)",
+        "rail/Panel(Prompts)",
+        "rail/Panel(Keys)",
+    ];
+    let mut assets = std::collections::BTreeSet::new();
+    for (language, names) in [
+        (
+            "en",
+            [
+                "Audio",
+                "Models",
+                "Costs",
+                "Languages",
+                "Prompts",
+                "Accounts",
+            ],
+        ),
+        (
+            "pl",
+            ["Audio", "Modele", "Koszty", "Języki", "Prompty", "Konta"],
+        ),
+    ] {
+        for height in [900., 600., 580., 579., 440., 360.] {
+            f.resize(cx, 960., height);
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    meeting(v, cx);
+                    crate::i18n::set_ui_language(language);
+                });
+                w.render_frame(cx);
+                let mut bottom = px(0.);
+                for id in order {
+                    let b = at(w, id);
+                    assert!(
+                        b.top() >= bottom && b.bottom() <= px(height),
+                        "{language} {height} {id}: {b:?} vs {bottom:?}"
+                    );
+                    assert!(b.left() >= px(920.) && b.right() <= px(960.));
+                    assert!(w.find(id).label().is_some_and(|s| !s.is_empty()));
+                    bottom = b.bottom();
+                }
+                assert_eq!(w.find("audio-count").label(), Some("2"));
+                assert!(inside(&at(w, "audio-count"), &at(w, "rail/Panel(Audio)")));
+                for (i, page) in [
+                    Page::Audio,
+                    Page::Models,
+                    Page::Costs,
+                    Page::Language,
+                    Page::Prompts,
+                    Page::Keys,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let id = format!("rail-label-{page:?}");
+                    if height < 580. {
+                        assert!(w.find_all(id).is_empty());
+                        continue;
+                    }
+                    let node = w.find(id);
+                    assert_eq!(node.label(), Some(names[i]));
+                    assert!(inside(&node.bounds(), &at(w, order[i + 5])));
+                    let (_, bytes, length) = resources::rail_label(page);
+                    assets.insert(bytes);
+                    let doc =
+                        roxmltree::Document::parse(std::str::from_utf8(bytes).unwrap()).unwrap();
+                    let root = doc.root_element();
+                    assert!(root.has_tag_name("svg"));
+                    assert_eq!(
+                        root.attribute("height").unwrap().parse::<f32>().unwrap(),
+                        length
+                    );
+                    assert_eq!(node.bounds().size.height, px(length));
+                    let path = root.first_element_child().unwrap();
+                    assert!(
+                        path.has_tag_name("path") && path.attribute("d").unwrap().starts_with('M')
+                    );
+                    assert!(path.attribute("transform").unwrap().ends_with("rotate(90)"));
+                }
+                crate::i18n::set_ui_language("en");
+            });
+        }
+    }
+    assert_eq!(assets.len(), 11);
+}
+
+#[gpui_kit::test]
+fn hidden_transcript_releases_all_space_with_or_without_metrics(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    for (width, height) in [(1440., 900.), (960., 740.), (600., 600.)] {
+        f.resize(cx, width, height);
+        for metrics in [false, true] {
+            f.run(cx, |entity, w, cx| {
+                entity.update(cx, |v, cx| {
+                    meeting(v, cx);
+                    v.prefs.metrics = metrics;
+                    v.ui.no_transcript = false;
+                    v.ui.no_notes = false;
+                    v.ui.no_hints = false;
+                });
+                w.render_frame(cx);
+                w.click("rail/HideTranscript", cx);
+                for (hints, notes) in [(true, true), (false, true), (true, false)] {
+                    entity.update(cx, |v, cx| {
+                        v.ui.no_hints = !hints;
+                        v.ui.no_notes = !notes;
+                        cx.notify();
+                    });
+                    for _ in 0..3 {
+                        w.render_frame(cx);
+                    }
+                    assert!(w.find_all("live-transcript").is_empty());
+                    assert_eq!(!w.find_all("live-hints").is_empty(), hints);
+                    assert_eq!(!w.find_all("live-notes").is_empty(), notes);
+                    let first = at(w, if hints { "live-hints" } else { "live-notes" });
+                    let last = at(w, if notes { "live-notes" } else { "live-hints" });
+                    assert!(
+                        first.left() < px(20.) && last.right() > px(width - 60.),
+                        "{width} {first:?} {last:?}"
+                    );
+                    if hints && notes {
+                        if width > 720. {
+                            assert!(first.right() <= last.left());
+                            assert!(
+                                first.size.width > px(width * 0.4)
+                                    && last.size.width > px(width * 0.4)
+                            );
+                        } else {
+                            assert!(first.bottom() < at(w, "divider-Live").top());
+                            assert!(at(w, "divider-Live").bottom() <= last.top());
+                        }
+                    }
+                    assert_eq!(!w.find_all("metrics-panel").is_empty(), metrics);
+                    if metrics {
+                        let panel = at(w, "metrics-panel");
+                        assert!(panel.bottom() <= first.top());
+                        assert!(panel.left() <= first.left() && panel.right() >= first.right());
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 900.);
@@ -529,7 +679,7 @@ fn metrics_collapse_to_one_line_and_hide_completely(cx: &mut TestAppContext) {
             w.render_frame(cx);
         }
 
-        w.click("toolbar/Toggle(Metrics)", cx);
+        w.click("rail/Toggle(Metrics)", cx);
         w.render_frame(cx);
         assert!(!entity.read(cx).prefs.metrics);
         assert!(w.find_all("metrics-panel").is_empty());

@@ -21,7 +21,7 @@ pub(super) fn prompt(key: &str) -> &'static str {
 gpui_kit::assets::icon_assets!(pub(super) Icons, [
     GripVertical, ChevronUp, ChevronDown, Headphones, AudioLines, Activity, KeyRound, ChartColumn, Folder,
     Copy, Download, PanelLeft, MessageSquareText, SquareTerminal, Mic, MicOff, VolumeX,
-    SlidersHorizontal, Sun, Moon, Globe, RotateCcwClock,
+    FileText, Sun, Moon, Globe, RotateCcwClock,
     Sparkles, Pencil, SpellCheck, Play, NotebookPen, Lightbulb,
     ListChecks, ClipboardCheck, Layers, BookOpen, Pin, X,
 ]);
@@ -32,6 +32,60 @@ pub(super) fn icon_svg(path: &str) -> std::borrow::Cow<'static, [u8]> {
         .load(path)
         .expect("embedded icons")
         .expect("registered Lucide icon")
+}
+
+/// Inter SemiBold, 11.25 px (SIL Open Font License 1.1).
+/// Each path is rotated clockwise within a 16 px stripe.
+/// Keep the intrinsic length with the asset so GPUI can lay it out before painting.
+pub(super) fn rail_label(page: super::Page) -> (&'static str, &'static [u8], f32) {
+    use super::Page;
+    let polish = crate::i18n::current() == crate::i18n::Language::Polish;
+    match (page, polish) {
+        (Page::Audio, _) => ("Audio", include_bytes!("../../icons/rail/audio.svg"), 33.),
+        (Page::Models, false) => ("Models", include_bytes!("../../icons/rail/models.svg"), 41.),
+        (Page::Costs, false) => ("Costs", include_bytes!("../../icons/rail/costs.svg"), 33.),
+        (Page::Language, false) => (
+            "Languages",
+            include_bytes!("../../icons/rail/languages.svg"),
+            61.,
+        ),
+        (Page::Prompts, false) => (
+            "Prompts",
+            include_bytes!("../../icons/rail/prompts.svg"),
+            48.,
+        ),
+        (Page::Keys, false) => (
+            "Accounts",
+            include_bytes!("../../icons/rail/accounts.svg"),
+            54.,
+        ),
+        (Page::Models, true) => (
+            "Modele",
+            include_bytes!("../../icons/rail/models-pl.svg"),
+            42.,
+        ),
+        (Page::Costs, true) => (
+            "Koszty",
+            include_bytes!("../../icons/rail/costs-pl.svg"),
+            39.,
+        ),
+        (Page::Language, true) => (
+            "Języki",
+            include_bytes!("../../icons/rail/languages-pl.svg"),
+            37.,
+        ),
+        (Page::Prompts, true) => (
+            "Prompty",
+            include_bytes!("../../icons/rail/prompts-pl.svg"),
+            48.,
+        ),
+        (Page::Keys, true) => (
+            "Konta",
+            include_bytes!("../../icons/rail/accounts-pl.svg"),
+            34.,
+        ),
+        _ => unreachable!("not a settings tab: {page:?}"),
+    }
 }
 
 pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
@@ -284,9 +338,7 @@ pub(super) fn t(key: &str) -> &str {
         "Meetings folder" => "Folder spotkań",
         "Updates" => "Aktualizacje",
         "Meeting list" => "Lista spotkań",
-        "Ask a question" => "Napisz pytanie",
         "Metrics" => "Metryki",
-        "Settings" => "Ustawienia",
         "Light theme" => "Jasny motyw",
         "Dark theme" => "Ciemny motyw",
         "Meeting title" => "Tytuł spotkania",
@@ -694,7 +746,6 @@ pub(super) fn t(key: &str) -> &str {
         }
         "Show second panel" => "Pokaż z powrotem drugi panel",
         "Preparing an answer…" => "Przygotowuję odpowiedź…",
-        "Hide questions" => "Schowaj pytania",
         "no key" => "brak klucza",
         "Key for " => "Klucz ",
         "Saved in Windows." => "Zapisano w Windows.",

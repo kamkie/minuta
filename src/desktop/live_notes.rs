@@ -47,9 +47,7 @@ impl Workspace {
     }
     pub fn start_notes(&mut self) {
         let goal_visible = self.visible(Page::Topics);
-        if self.panels.contains(&Page::Topics) {
-            self.remove(Page::Topics);
-        }
+        self.remove(Page::Topics);
         self.notes = NotesView::default();
         self.folded = false;
         self.notes.goal_open = goal_visible || self.goal;
@@ -365,7 +363,7 @@ impl Desktop {
                     A::Fold,
                     t(if self.ui.folded { "Expand" } else { "Collapse" }),
                     false,
-                    true,
+                    self.ui.can_toggle_pane(&A::Fold, ai),
                     cx,
                 )
                 .p_0()

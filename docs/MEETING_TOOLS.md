@@ -6,11 +6,13 @@
 
 ## Arrange the workspace
 
-Start with **New meeting**, optionally enter a title, then select **Start recording**. The meeting list collapses to make room for the transcript. The right toolbar opens up to two panels. A third replaces the older panel. Use **Settings** to hide or restore the panels, or **Esc** to close the most recent one.
+Start with **New meeting**, optionally enter a title, then select **Start recording**. The meeting list collapses to make room for the transcript. The upper icons on the right open **Questions** during live analysis or **Meeting goal and topics** before and after recording.
+
+The lower tabs open **Audio**, **Models**, **Costs**, **Languages**, **Prompts** and **Accounts**. Switching tabs keeps the meeting panel open above them. Click the active tab again or select **×** to close just that panel. **Esc** closes the most recently opened panel.
 
 Drag the dividers to resize panels. Double-click to reset the sidebar width, equalize stacked panels, or restore hints to 55% of its column. The dividers also support the arrow keys.
 
-The notebook icon shows or hides one panel during recording. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
+During recording, use the upper icons to show or hide **Live transcript**, **Hints**, **Live notes** and **Metrics**. Minuta keeps at least one of the first three panes visible. Jumping to transcript evidence reopens the transcript. Select a section heading to fold or expand it. On smaller screens, drag the divider between hints and notes to give either more room.
 
 ## Hints and notes
 
@@ -83,7 +85,7 @@ A completed topic merge retires suggestions targeting the merged topics. Without
 
 ## Ask a question
 
-Select **Ask a question**. Press **Enter** to send or **Shift+Enter** for a new line. **Prompt** edits the shared instructions for live and post-meeting questions. **Questions only** expands the question panel when two panels are open. **Both panels** restores the previous layout.
+Select **Questions**. Press **Enter** to send or **Shift+Enter** for a new line. **Prompt** edits the shared instructions for live and post-meeting questions. **Questions only** expands the question panel when two panels are open. **Show second panel** restores the previous layout.
 
 Paste, drop, or select a JPEG, PNG, or WebP image. Minuta converts it to JPEG locally with a maximum long edge of 2,048 pixels. Only the current question includes the image. Choose a model that supports images. **Retry** uses the current model and instructions. After reopening a meeting, reattach the image before choosing **Retry with image**.
 

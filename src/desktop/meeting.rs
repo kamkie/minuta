@@ -147,7 +147,8 @@ fn correction_marker(
     let trigger = Button::new(("original", id as usize))
         .ghost()
         .small()
-        .size(px(22.))
+        .w(px(16.))
+        .h(px(22.))
         .p_0()
         .child(icon(glyph, 16., cx).text_color(cx.theme().primary))
         .accessibility_label(tip.clone())
@@ -720,6 +721,10 @@ impl Desktop {
         let generation = self.generation;
         let selected = self.session.correction;
         let open_turn = self.session.turn_menu;
+        // Drafts and final rows share the same columns, even as corrections arrive.
+        let speaker_width = px(if width < 420. { 68. } else { 96. });
+        let speaker_cell = move || div().w(speaker_width).max_w(relative(0.35)).flex_shrink_0();
+        let marker_cell = || div().w(px(16.)).flex_shrink_0();
         let transcript = list(self.list.clone(), move |i, _, cx| {
             let mut slot = column().w_full().flex_shrink_0();
             if let Some(entries) = private.get(&i) {
@@ -820,7 +825,7 @@ impl Desktop {
                             .min_h(px(25.))
                             .child(
                                 div()
-                                    .w(px(42.))
+                                    .w(px(46.))
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(draft_color)
@@ -828,10 +833,9 @@ impl Desktop {
                                     .child(t("Now")),
                             )
                             .child(
-                                div()
+                                speaker_cell()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(draft_color)
-                                    .max_w(relative(0.35))
                                     .truncate()
                                     .child(if speaker == "Ja" {
                                         local_name.clone()
@@ -839,6 +843,7 @@ impl Desktop {
                                         lang.speaker(speaker).to_owned()
                                     }),
                             )
+                            .child(marker_cell())
                             .child(
                                 div()
                                     .id(("draft-text", index))
@@ -877,7 +882,10 @@ impl Desktop {
                 .line_height(px(22.))
                 .w_full()
                 .when(Some(i) == evidence, |d| {
-                    d.bg(c.secondary).border_l_2().border_color(c.primary)
+                    d.bg(c.secondary)
+                        .border_l_2()
+                        .pl(px(4.))
+                        .border_color(c.primary)
                 });
             if let Some(turn) = turns.get(i)
                 && let Some(span) = turn.span
@@ -887,27 +895,13 @@ impl Desktop {
             } else if !stamp.is_empty() {
                 r = r.child(
                     div()
-                        .w(px(44.))
+                        .w(px(48.))
                         .flex_shrink_0()
                         .font_family("Consolas")
                         .text_color(c.muted_foreground)
                         .text_xs()
                         .child(stamp.to_owned()),
                 );
-            }
-            if let Some(turn) = turns.get(i)
-                && (turn.resegment.is_some()
-                    || turn.correction.is_some()
-                    || turn.manual_edit.is_some())
-            {
-                r = r.child(correction_marker(
-                    turn,
-                    &turns,
-                    generation,
-                    selected,
-                    weak.clone(),
-                    cx,
-                ));
             }
             let dialogue = turns.get(i).and_then(|row| row.dialogue_text(line, "\n"));
             // A split turn names its speakers in the text, so its menu goes below.
@@ -937,6 +931,9 @@ impl Desktop {
                         .text_color(voice_color(mic, cx))
                         .font_weight(FontWeight::BOLD)
                 }
+                .id(("speaker-label", i))
+                .test_support()
+                .when(!split, |d| d.w(speaker_width))
                 .truncate()
                 .child(name.clone());
                 if let Some(turn) = turns.get(i).filter(|_| editable) {
@@ -948,7 +945,11 @@ impl Desktop {
                         .small()
                         .h(px(22.))
                         .px_0()
-                        .max_w(px(width * 0.35))
+                        .max_w(if split {
+                            px(width * 0.35)
+                        } else {
+                            speaker_width
+                        })
                         .accessibility_label(name)
                         .child(if split { person } else { person.underline() });
                     let menu = gpui_kit::component::popover::Popover::new(format!(
@@ -994,11 +995,19 @@ impl Desktop {
                     if split {
                         edit_whole = Some(row().child(menu));
                     } else {
-                        r = r.child(menu);
+                        r = r.child(speaker_cell().child(menu));
                     }
                 } else {
-                    r = r.child(person.max_w(relative(0.35)));
+                    r = r.child(speaker_cell().child(person));
                 }
+            }
+            let marker = turns.get(i).filter(|turn| {
+                turn.resegment.is_some() || turn.correction.is_some() || turn.manual_edit.is_some()
+            });
+            if marker.is_some() || !split && !speaker.is_empty() {
+                r = r.child(marker_cell().children(marker.map(|turn| {
+                    correction_marker(turn, &turns, generation, selected, weak.clone(), cx)
+                })));
             }
             let body = dialogue
                 .map(|s| lang.transcript(&s))
@@ -1006,6 +1015,8 @@ impl Desktop {
             slot.child(
                 r.child(
                     div()
+                        .id(("caption-body", i))
+                        .test_support()
                         .min_w_0()
                         .flex_1()
                         .child(
@@ -1379,38 +1390,43 @@ impl Desktop {
     }
     pub(super) fn live_view(&self, width: f32, h: f32, cx: &Context<Self>) -> Div {
         let c = cx.theme().colors;
+        let transcript_visible = self.ui.transcript_visible(self.analysis_enabled());
         let a = self.analysis_enabled() && !self.ui.no_hints;
         let n = !self.ui.no_notes;
         let narrow = width <= 680.;
-        let wide = width >= 1200. && a && n && !self.ui.folded;
+        let stacked = narrow && transcript_visible && (a || n);
+        let columns =
+            a && n && !self.ui.folded && (width >= 1200. || !transcript_visible && !narrow);
         let mut head = column().flex_shrink_0().child(self.deck(width, h, cx));
         let mut header_height = if h <= 700. { 89. } else { 107. };
         if let Some(warning) = self.audio_warning(cx) {
             head = head.child(warning);
             header_height += 22.;
         }
-        // METRICS sits on top of the pane next to the transcript.
-        let side_width = if wide {
-            width * 0.263
-        } else if narrow || !(a || n) {
-            width
+        // Metrics belongs to the first visible pane after the transcript,
+        // or to the transcript itself when it is the only pane.
+        let side_share = if columns && transcript_visible {
+            0.263
+        } else if columns || transcript_visible && !narrow && (a || n) {
+            0.5
         } else {
-            width / 2.
+            1.
         };
+        let side_width = width * side_share;
         let body = (h - header_height).max(1.);
         // The panes keep their minimum height and some travel for the divider.
-        let panes = if a && n && !self.ui.folded && !wide {
+        let panes = if a && n && !self.ui.folded && !columns {
             222. + 16.
         } else {
             112.
         };
-        let most = if narrow && (a || n) { 0.75 } else { 1. };
+        let most = if stacked { 0.75 } else { 1. };
         let room = body * most - panes - 2.;
         let (metrics, metrics_height) = match self.metrics_panel(side_width, room, cx) {
             Some((panel, height)) => (Some(panel), height + 2.),
             None => (None, 0.),
         };
-        let share = if !narrow {
+        let share = if !stacked {
             1.
         } else if metrics.is_some() {
             ((metrics_height + panes) / body).clamp(0.65, most.max(0.65))
@@ -1427,37 +1443,38 @@ impl Desktop {
             .bg(edge)
             .gap(px(2.))
             .when(narrow, |d| d.flex_col());
-        let transcript = self
-            .turns(
+        let transcript = || {
+            self.turns(
                 true,
-                if wide {
-                    width * 0.424
-                } else if narrow || !(a || n) {
-                    width
-                } else {
-                    width * 0.5
-                },
-                // Without hints and live notes nothing else can hold the control.
+                if columns { width * 0.424 } else { side_width },
                 (!a && !n).then(|| self.header_stop(cx)).flatten(),
                 cx,
             )
             .id("live-transcript")
-            .test_support();
+            .test_support()
+        };
         let stack = || column().gap(px(2.)).bg(edge);
-        if wide {
+        if transcript_visible && (a || n) {
+            panes = panes.child(transcript());
+        }
+        if columns {
             panes = panes
-                .child(transcript)
                 .child(
                     stack()
-                        .w(relative(0.263))
+                        .w(relative(side_share))
                         .children(metrics)
                         .child(self.advice(side_width, cx).flex_1()),
                 )
-                .child(self.live_notes(cx).w(relative(0.313)));
+                .child(
+                    self.live_notes(cx)
+                        .when(transcript_visible, |d| d.w(relative(0.313)))
+                        .when(!transcript_visible, |d| d.flex_1()),
+                );
         } else if a || n {
             let mut side = stack()
-                .when(narrow, |d| d.h(relative(share)))
-                .when(!narrow, |d| d.w(relative(0.5)))
+                .when(stacked, |d| d.h(relative(share)))
+                .when(!narrow, |d| d.w(relative(side_share)))
+                .when(!transcript_visible, |d| d.flex_1())
                 .children(metrics);
             let total = (body * share - metrics_height).max(1.);
             let hints = || self.advice(side_width, cx);
@@ -1483,14 +1500,9 @@ impl Desktop {
                 }
                 side = side.child(rest);
             }
-            panes = panes.child(transcript).child(side);
+            panes = panes.child(side);
         } else {
-            panes = panes.child(
-                stack()
-                    .flex_1()
-                    .children(metrics)
-                    .child(transcript.flex_1()),
-            );
+            panes = panes.child(stack().flex_1().children(metrics).child(transcript()));
         }
         column()
             .flex_1()
