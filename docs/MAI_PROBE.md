@@ -72,6 +72,8 @@ charges by generation ID and provider activity before retrying a failed interval
 - `scores` compares the selected spans with first-pass fallback on failures and
   empty readings. `raw_scores` compares all arms on valid MAI readings, including
   omissions and correct silence. `raw_predictions` contains those readings.
+  Blank text counts as an empty reading with an empty, absent or null word
+  array. Malformed arrays and nonempty text without word timings stay invalid.
   `accepted_scores` restricts every arm to spans with accepted nonempty readings.
   The complete `predictions` array works with the #114 scorer and keeps unselected rows.
 - With `word_support: common`, the #114 helper compares `full`, `first_3s` and
@@ -89,8 +91,11 @@ charges by generation ID and provider activity before retrying a failed interval
   Missing labels and unvalidated cross-request identities leave speaker accuracy unknown.
 - Inspect local `attempts[].response` for reported duration, original word times,
   speaker values and provider error code and message. Invalid readings include
-  a rejection reason. The probe selects contract fields and redacts the selected
-  key from returned strings. These files can contain synthetic transcript text.
+  a rejection reason. `dropped_fields` lists unexpected field names, and nested
+  values in scalar fields retain a type marker. Non-JSON `response_excerpt` and
+  the `raw`, `provider_name` and `provider_code` strings in `error.metadata` keep
+  up to 1024 characters after key redaction. These local files can contain
+  synthetic transcript text.
 - `attempts` records HTTP outcome, elapsed time, generation ID when present and
   reported `usage.seconds` and `usage.cost`. `totals` separates accepted readings,
   changed text, known paid calls and remaining spans. Partial accounting gives
