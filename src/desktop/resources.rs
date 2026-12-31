@@ -88,16 +88,30 @@ pub(super) fn rail_label(page: super::Page) -> (&'static str, &'static [u8], f32
     }
 }
 
+fn minutes(seconds: u64) -> String {
+    if seconds < 60 {
+        localized_format!(crate::i18n::current(), "{seconds}s", "{seconds} s")
+    } else {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    }
+}
+
+/// The length of a meeting: "45s", "6m 59s" or "1h 12m".
+pub(super) fn duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    if seconds < 3600 {
+        minutes(seconds)
+    } else {
+        format!("{}h {}m", seconds / 3600, seconds / 60 % 60)
+    }
+}
+
 pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
     let lang = crate::i18n::current();
     if pending == Some(0) {
         return t("Caught up").into();
     }
-    let duration = if seconds < 60 {
-        localized_format!(lang, "{seconds}s", "{seconds} s")
-    } else {
-        localized_format!(lang, "{}m {}s", "{}m {}s", seconds / 60, seconds % 60)
-    };
+    let duration = minutes(seconds);
     match pending {
         None => localized_format!(lang, "{duration} behind", "{duration} w tyle"),
         Some(1) => localized_format!(
@@ -119,11 +133,7 @@ pub(super) fn lane_label(name: &str, seconds: u64, turns: Option<usize>) -> Stri
     if seconds == 0 && turns.unwrap_or_default() == 0 {
         return format!("{name}: {}", t("Caught up"));
     }
-    let time = if seconds < 60 {
-        localized_format!(lang, "{seconds}s", "{seconds} s")
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    };
+    let time = minutes(seconds);
     match turns {
         None => format!("{name}: {time}"),
         Some(n) => localized_format!(lang, "{name}: {time} · {n}t", "{name}: {time} · {n} wyp."),
@@ -361,7 +371,7 @@ pub(super) fn t(key: &str) -> &str {
         "Save" => "Zapisz",
         "Meeting files" => "Pliki spotkania",
         "Copy meeting path" => "Kopiuj ścieżkę do folderu spotkania",
-        "Copy path" => "Kopiuj ścieżkę",
+        "Meeting saved" => "Spotkanie zapisane",
         "Meeting path copied" => "Skopiowano ścieżkę do folderu spotkania",
         "Resume" => "Wznów",
         "Final note" => "Notatka końcowa",
@@ -618,7 +628,6 @@ pub(super) fn t(key: &str) -> &str {
         "Your recordings and notes will appear here." => {
             "Tutaj znajdziesz swoje nagrania i notatki."
         }
-        "Meeting saved" => "Spotkanie zapisane",
         "Meeting" => "Spotkanie",
         "Finishing the save…" => "Kończę zapis spotkania…",
         "No transcript." => "Brak transkrypcji.",

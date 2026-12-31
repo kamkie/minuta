@@ -7,7 +7,6 @@ use super::{
 };
 use crate::quality::{Activity, Agent, AgentConfig, AgentKind, Listener, WebSearch};
 use std::collections::BTreeSet;
-use store::CodexThread;
 
 #[cfg(test)]
 mod replay;
@@ -803,37 +802,5 @@ impl Desktop {
                     .test_support()
                     .aria_label(subtitle),
             )
-    }
-
-    /// Continue the saved meeting in Codex Desktop.
-    pub(super) fn thread_controls(&self, cx: &Context<Self>) -> Option<Div> {
-        let CodexThread { id, .. } = self.session.codex_thread.as_ref()?;
-        if self.private_meeting() {
-            return None;
-        }
-        let ready = !self.session.handing_off;
-        let text = format!("{} · {id}", t("Codex thread"));
-        Some(
-            row()
-                .gap_1p5()
-                .mt_1p5()
-                .child(
-                    self.small(text.clone())
-                        .id("codex-thread")
-                        .test_support()
-                        .aria_label(text)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-                .child(
-                    self.control(A::CopyThread, t("Copy thread ID"), false, true, cx)
-                        .child(t("Copy thread ID")),
-                )
-                .child(
-                    self.control(A::OpenThread, t("Open in Codex"), false, ready, cx)
-                        .child(t("Open in Codex")),
-                ),
-        )
     }
 }

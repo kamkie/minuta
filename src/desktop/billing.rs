@@ -52,6 +52,13 @@ pub(super) fn cache_share(cost: &Value) -> Option<f32> {
 
 /// Total cost and cache hits on one short line.
 pub(super) fn summary(cost: &Value) -> String {
+    match totals(cost) {
+        (total, Some(hit)) => format!("{total} · {hit}"),
+        (total, None) => total,
+    }
+}
+
+pub(super) fn totals(cost: &Value) -> (String, Option<String>) {
     let spent = Spent::new(cost);
     let usd = spent.audio + spent.thinking;
     let partial = spent.partial_audio || spent.partial_thinking;
@@ -63,10 +70,7 @@ pub(super) fn summary(cost: &Value) -> String {
         let digits = if usd > 0. && usd < 0.01 { 4 } else { 2 };
         format!("{prefix}${usd:.digits$}")
     };
-    match cache_hit(tasks(cost).iter()) {
-        Some(hit) => format!("{total} · {hit}"),
-        None => total,
-    }
+    (total, cache_hit(tasks(cost).iter()))
 }
 
 struct Spent {
