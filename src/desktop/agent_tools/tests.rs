@@ -3339,7 +3339,7 @@ fn timeline_citations_redact_private_markers_before_recovery_and_receipts() {
         .replace("[00:01] Ada", &format!("[00:01] {}", crate::live::MUTED));
     for (id, excerpt) in [(1, "Private excerpt"), (2, "Muted excerpt")] {
         let body = format!(
-            "Public [[t{id}:{excerpt}]]\nSafe [[t{id}:{excerpt}\nNext [[t{id}:{excerpt} [[t3:Shared]]\nAnother [[t {id}:{excerpt}]]"
+            "Public [[t{id}:{excerpt}]]\nSafe [[t{id}:{excerpt}\n[[t3:Shared]] again.\nNext [[t{id}:{excerpt} [[t3:Shared]] today.\nAnother [[t {id}:{excerpt}]]"
         );
         let rev = live.rev("note_rev");
         let reply = note(
@@ -3366,7 +3366,7 @@ fn timeline_citations_redact_private_markers_before_recovery_and_receipts() {
                 !rendered.contains(excerpt) && !rendered.contains("[[t"),
                 "{rendered}"
             );
-            assert!(rendered.contains("Next Shared (00:02–00:03)"), "{rendered}");
+            assert!(rendered.contains("Public \nSafe \nShared (00:02–00:03) again.\nNext Shared (00:02–00:03) today.\nAnother"), "{rendered}");
             assert!(!rendered.contains("00:00") && !rendered.contains("00:01"));
         }
     }
