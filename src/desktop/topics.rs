@@ -921,7 +921,13 @@ impl Desktop {
                         );
                     }
                 }
-                if let Some((id, _, speaker)) = q.sources.first().and_then(location) {
+                let mut locations = q.sources.iter().filter_map(location);
+                let first = locations.next();
+                let target = match first {
+                    Some((_, None, _)) => locations.find(|(_, time, _)| time.is_some()).or(first),
+                    _ => first,
+                };
+                if let Some((id, _, speaker)) = target {
                     let span = sources.question_interval(&q.sources, &self.lines);
                     meta = meta.child(
                         self.control_in(

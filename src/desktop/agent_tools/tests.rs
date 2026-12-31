@@ -3290,6 +3290,26 @@ fn timeline_citations_cover_out_of_order_question_sources() {
         sources.question_interval(&proofs, &lines).unwrap().label(),
         "00:00–00:04"
     );
+    for pos in 0..=proofs.len() {
+        let mut partial = proofs.to_vec();
+        partial.insert(pos, json!({"turn_id":99,"quote":"lost"}));
+        assert_eq!(
+            sources.question_interval(&partial, &lines).unwrap().label(),
+            "≈00:00–00:04"
+        );
+        assert!(
+            sources
+                .question_interval(&partial[pos..=pos], &lines)
+                .is_none()
+        );
+    }
+    let mut rows = live.rows.clone();
+    rows[0].private_audio = true;
+    let sources = crate::desktop::citations::Citations::new(&rows);
+    assert_eq!(
+        sources.question_interval(&proofs, &lines).unwrap().label(),
+        "≈00:01–00:04"
+    );
 }
 
 #[test]

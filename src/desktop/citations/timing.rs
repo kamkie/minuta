@@ -133,11 +133,17 @@ impl Citations<'_> {
         proofs: &[Value],
         lines: &[impl AsRef<str>],
     ) -> Option<Interval> {
-        let (first, rest) = proofs.split_first()?;
-        rest.iter()
-            .try_fold(self.proof_interval(first, lines)?, |range, proof| {
-                Some(range.through(self.proof_interval(proof, lines)?))
+        let mut incomplete = false;
+        let mut range = proofs
+            .iter()
+            .filter_map(|proof| {
+                let time = self.proof_interval(proof, lines);
+                incomplete |= time.is_none();
+                time
             })
+            .reduce(Interval::through)?;
+        range.approximate |= incomplete;
+        Some(range)
     }
 
     pub fn meeting_spans(&self, row: &TranscriptTurn) -> Option<Value> {
