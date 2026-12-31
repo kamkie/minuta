@@ -52,32 +52,78 @@ def number(value):
     return type(value) in (float, int) and 0 <= value < math.inf
 
 
+def decode_reply(raw, key, event):
+    """Keep the contract fields, without copying headers or arbitrary provider metadata."""
+    try:
+        reply = json.loads(raw)
+    except (ValueError, RecursionError):
+        event["reason"] = "invalid JSON response"
+        event["response_bytes"] = len(raw)
+        return None
+    if not isinstance(reply, dict):
+        event["reason"] = "expected a JSON object"
+        return None
+
+    def fields(row, names):
+        if not isinstance(row, dict):
+            return {}
+        result = {}
+        for name in names:
+            if name in row:
+                value = row[name]
+                if isinstance(value, str):
+                    value = value.replace(key, "[redacted]")
+                elif isinstance(value, float) and not math.isfinite(value):
+                    value = str(value)
+                elif isinstance(value, (list, dict)):
+                    value = None
+                result[name] = value
+        return result
+
+    data = fields(reply, ("duration", "text", "language"))
+    for name in ("words", "segments"):
+        if isinstance(reply.get(name), list):
+            data[name] = [fields(row, ("word", "text", "start", "end", "speaker", "speaker_label"))
+                          for row in reply[name]]
+    if "error" in reply or event["http"] != 200:
+        error = reply.get("error", reply)
+        data["error"] = fields({"message": error} if isinstance(error, str) else error, ("code", "message"))
+    data["usage"] = fields(reply.get("usage"), ("seconds", "cost"))
+    event["response"] = data
+    return data
+
+
 def reading(reply, span, attempt):
     """Use one clock per request. Never promote a provider index to a meeting identity."""
-    text = reply["text"]
-    if not isinstance(text, str) or not isinstance(reply["words"], list):
-        raise ValueError
+    text = reply.get("text")
+    if not isinstance(text, str) or not isinstance(reply.get("words"), list):
+        raise ValueError("expected text and word array")
     start = span["start_ms"]
     if "duration" in reply:
         duration = reply["duration"]
         if not number(duration) or round(duration * 1000) != span["end_ms"] - start:
-            raise ValueError
-    words, speakers = [], []
-    for row in reply["words"]:
-        word, a, b = row["word"], row["start"], row["end"]
+            raise ValueError("duration differs from uploaded span")
+    words, speakers, unrecognized = [], [], []
+    for i, row in enumerate(reply["words"]):
+        word, a, b = row.get("word"), row.get("start"), row.get("end")
         if not isinstance(word, str) or not word.strip() or not number(a) or not number(b):
-            raise ValueError
+            raise ValueError(f"word {i} has invalid text or timestamps")
         left, right = start + round(a * 1000), start + round(b * 1000)
-        if not start <= left < right <= span["end_ms"] or (words and left < words[-1][2]):
-            raise ValueError
+        if not start <= left < right <= span["end_ms"]:
+            raise ValueError(f"word {i} has empty or out-of-cut range")
+        if words and left < words[-1][2]:
+            raise ValueError(f"word {i} overlaps or precedes previous word")
         speaker = row.get("speaker")
         if type(speaker) is not int or speaker < 0:
+            if speaker is not None or row.get("speaker_label") is not None:
+                unrecognized.append(i)
             speaker = None
         words.append([word, left, right])
         speakers.append([attempt, speaker] if speaker is not None else None)
     if text.split() != " ".join(w[0] for w in words).split():
-        raise ValueError
-    return dict(id=span["id"], text=text, words=words, local_speakers=speakers)
+        raise ValueError("word text differs from transcript")
+    return dict(id=span["id"], text=text, words=words, local_speakers=speakers,
+                unrecognized_speakers=unrecognized)
 
 
 def interval(span):
@@ -161,19 +207,23 @@ class Review:
         started = time.monotonic()
         try:
             status, generation, raw = send(key, body)
+            if generation:
+                generation = generation.replace(key, "[redacted]")
             event.update(http=status, generation=generation)
+            reply = decode_reply(raw, key, event)
             if status != 200:
                 event["status"] = f"http-{status}"
+                return
+            if reply is None:
+                event["status"] = "invalid"
                 return
             if generation and any(e.get("generation") == generation for e in self.attempts[:-1]):
                 event["status"] = "duplicate"
                 return
-            reply = json.loads(raw)
-            usage = reply.get("usage")
-            if isinstance(usage, dict):
-                for name, field in (("cost", "usd"), ("seconds", "seconds")):
-                    if number(usage.get(name)):
-                        event[field] = usage[name]
+            usage = reply["usage"]
+            for name, field in (("cost", "usd"), ("seconds", "seconds")):
+                if number(usage.get(name)):
+                    event[field] = usage[name]
             if not session.allowed() or (profile, revision) != (session.profile, session.revision):
                 event["status"] = "stale"
                 return
@@ -181,8 +231,13 @@ class Review:
                 event["status"] = "late"
                 return
             if "error" in reply:
-                raise ValueError
-            result = reading(reply, span, event["attempt"])
+                event.update(status="invalid", reason="provider error")
+                return
+            try:
+                result = reading(reply, span, event["attempt"])
+            except ValueError as error:
+                event.update(status="invalid", reason=str(error))
+                return
             self.readings[span["id"]] = result
             if not result["words"]:
                 # Count a dropped reply or correctly recognized silence, but
@@ -200,8 +255,8 @@ class Review:
             event["status"] = "timeout"
         except (OSError, http.client.HTTPException):
             event["status"] = "transport"
-        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-            event["status"] = "invalid"
+        except (ValueError, OverflowError):
+            event.update(status="invalid", reason="invalid request or numeric range")
         finally:
             event["elapsed_ms"] = round((time.monotonic() - started) * 1000)
 

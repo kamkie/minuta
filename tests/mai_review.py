@@ -146,6 +146,29 @@ class Probe(unittest.TestCase):
         self.assertEqual(totals["accounting"], "partial")
         self.assertIsNone(self.review.attempts[0]["usd"])
 
+    def test_diagnostics_preserve_contract_evidence_without_echoed_credentials(self):
+        secret = "synthetic-credential"
+        words = [dict(word="Tak", start=0, end=.25, speaker="A"),
+                 dict(word="sure", start=.25, end=.5)]
+        error = dict(code=400, message="unknown option " + secret, metadata={"Authorization": "hidden"})
+        send = Mock(side_effect=[response(duration=.51), response("b", words=[dict(words[0], end=.501)]),
+                                 response("c", words=words), (200, "d", b"{"),
+                                 (400, secret, json.dumps({"error": error}).encode())])
+        probe.evaluate(self.review, self.batch, send, {"MINUTA_OPENROUTER_PERSONAL": secret})
+        duration, cut, labels, malformed, rejected = self.review.attempts
+        self.assertIn("duration", duration["reason"])
+        self.assertEqual(duration["response"]["duration"], .51)
+        self.assertIn("out-of-cut", cut["reason"])
+        self.assertEqual(cut["response"]["words"][0]["end"], .501)
+        self.assertEqual(labels["response"]["words"][0]["speaker"], "A")
+        self.assertEqual(self.review.changes["s2"]["local_speakers"], [None, None])
+        self.assertEqual(self.review.changes["s2"]["unrecognized_speakers"], [0])
+        self.assertIn("JSON", malformed["reason"])
+        self.assertEqual(rejected["response"]["error"], dict(code=400, message="unknown option [redacted]"))
+        evidence = json.dumps(self.review.attempts, allow_nan=False)
+        self.assertNotIn(secret, evidence)
+        self.assertNotIn("Authorization", evidence)
+
     def test_partial_timeout_and_rate_limit(self):
         send = Mock(side_effect=[response(), TimeoutError(), response("b", words=[]), (429, None, b"")])
         self.run_batch(send)
