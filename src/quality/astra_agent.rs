@@ -129,6 +129,7 @@ struct Watched {
     // Captions that an accepted update answered.
     covered: Versions,
     audio_map: Vec<Value>,
+    review_clips: Vec<u64>,
     note_due: bool,
     #[cfg(test)]
     note_status: Option<String>,
@@ -189,6 +190,7 @@ impl Watch {
         let state = self.lock();
         json!({"ids":state.asked.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),
             "audio":state.audio_map.iter().map(|t|&t["turn_id"]).collect::<Vec<_>>(),
+            "review_clips":state.review_clips,
             "capabilities":state.settings.get("capabilities"),"note_due":state.note_due})
     }
 
@@ -460,6 +462,9 @@ struct State {
     session: Option<Session>,
     // Clips the current thread holds. A replacement needs them again.
     heard: BTreeSet<u64>,
+    // Delivery survives an interrupted turn. Caption coverage alone (for
+    // example by a text steer) says nothing about review of a later clip.
+    unreviewed: BTreeSet<u64>,
     // Speech of earlier recordings, reviewed by the audio lane or answered
     // without attached audio. Its clips stay out of every thread of this
     // recording, whatever mode the user picks later.
@@ -748,26 +753,27 @@ fn guidance(all: &Value) -> Value {
 }
 
 impl State {
-    /// Only this thread can review input retained after a timeout, invalid
-    /// reply or Skip. Replacing it clears heard, resuming it preserves heard.
-    #[cfg(test)]
-    fn replay_audio(&self, watched: &Watched, asked: &Versions) -> (BTreeSet<u64>, Vec<u64>) {
-        let mut current = watched
-            .audio_map
-            .iter()
-            .filter_map(|t| t["turn_id"].as_u64())
-            .collect::<BTreeSet<_>>();
-        let mut recovered = Vec::new();
-        for id in asked.keys() {
-            if self.heard.contains(id)
-                && current.insert(*id)
-                && !watched.staged.contains(id)
-                && !watched.covered.contains_key(id)
-            {
-                recovered.push(*id);
-            }
+    /// Ask about retained input on the same thread, even if its caption was
+    /// covered earlier. Hidden and muted captions are absent from spoken().
+    fn review_clips(&self, all: &[&Value], last: Option<u64>, message: &mut String) -> Vec<u64> {
+        if self.effective.audio != AgentAudio::Single || self.unreviewed.is_empty() {
+            return vec![];
         }
-        (current, recovered)
+        let ids = all
+            .iter()
+            .filter(|t| last.is_none() || t["index"].as_u64() <= last)
+            .filter(|t| t["display_text"].is_null() || t["memory_edit"] == true)
+            .filter_map(|t| t["turn_id"].as_u64())
+            .filter(|id| self.unreviewed.contains(id) && !self.excluded.contains(id))
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            section(
+                message,
+                "Speech review",
+                "Check the captions in review_clips against their previously supplied audio by turn_id and correct any errors.",
+            );
+        }
+        ids
     }
 
     async fn close(&mut self) {
@@ -1105,6 +1111,7 @@ impl Agent {
             return false;
         }
         state.heard.insert(clip);
+        state.unreviewed.insert(clip);
         let mut watch = self.watch.lock();
         watch.staged.insert(clip);
         watch.listened.insert(clip);
@@ -1213,6 +1220,9 @@ impl Agent {
             let mut signals = json!({"guidance":guidance(&request),"note_due":state.note_due});
             if !state.audio_map.is_empty() {
                 signals["audio_map"] = json!(state.audio_map);
+            }
+            if !state.review_clips.is_empty() {
+                signals["review_clips"] = json!(state.review_clips);
             }
             let context = state_context(
                 &delta,
@@ -1391,6 +1401,7 @@ impl Agent {
             state.oriented = false;
             state.seeded = false;
             state.heard.clear();
+            state.unreviewed.clear();
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
@@ -1956,6 +1967,7 @@ impl Agent {
                 ),
             );
         }
+        let review = state.review_clips(&all, last, &mut message);
         if message.is_empty() && !map.is_empty() {
             section(
                 &mut message,
@@ -1991,6 +2003,9 @@ impl Agent {
         }
         let mut input = text(message);
         let mut signals = json!({"guidance":guidance(&extra.guidance)});
+        if !review.is_empty() {
+            signals["review_clips"] = json!(review);
+        }
         if !map.is_empty() {
             // A clip may arrive in a later batch than its caption.
             for clip in &mut map {
@@ -2034,6 +2049,7 @@ impl Agent {
             &cited,
             &state.settings,
             map,
+            review,
             preview,
             delta["state"]["note_due"] != false,
         );
@@ -2049,7 +2065,9 @@ impl Agent {
                 },
             )
             .await;
-        if !state.started {
+        if state.started {
+            state.unreviewed.extend(&clips);
+        } else {
             // The clips never reached the thread. The retry sends them again.
             for id in &clips {
                 state.heard.remove(id);
@@ -2107,6 +2125,7 @@ impl Agent {
         cited: &[&Value],
         settings: &Map<String, Value>,
         audio_map: Vec<Value>,
+        review_clips: Vec<u64>,
         preview: Option<LivePrefix>,
         note_due: bool,
     ) {
@@ -2125,6 +2144,7 @@ impl Agent {
         watched.asked = cited.iter().map(|t| (*t).clone()).collect();
         watched.settings.clone_from(settings);
         watched.audio_map = audio_map;
+        watched.review_clips = review_clips;
     }
 
     fn bill(&self, mode: &'static str, charge: Option<&Charge>) {
@@ -2202,8 +2222,20 @@ impl Agent {
         }
         let mut watched = self.watch.lock();
         watched.collect = collect && !state.injection_refused;
+        let audio = watched
+            .audio_map
+            .iter()
+            .filter_map(|t| t["turn_id"].as_u64())
+            .chain(watched.review_clips.iter().copied())
+            .collect::<BTreeSet<_>>();
+        state.unreviewed.retain(|id| !audio.contains(id));
+        state.answered.extend(&audio);
         #[cfg(test)]
-        let (audio, recovered) = state.replay_audio(&watched, &asked);
+        let recovered = watched
+            .review_clips
+            .iter()
+            .filter(|id| !watched.staged.contains(id))
+            .collect::<Vec<_>>();
         #[cfg(test)]
         self.shared.record(
             json!({"event":"accepted","task":mode,"ids":asked.keys().collect::<Vec<_>>(),
@@ -2321,11 +2353,15 @@ impl Agent {
         cited.extend(&edited);
         cited.extend(&fresh);
         let mut signals = json!({"guidance":{"live_hints":false},"note_due":true});
+        let review = state.review_clips(&all, None, &mut message);
+        if !review.is_empty() {
+            signals["review_clips"] = json!(review);
+        }
         if !blank(&state.results) {
             signals["last_results"] = state.results.clone();
         }
         let context = state_context(delta, &cited, signals, &state.settings, json!({}));
-        self.begin(&cited, &state.settings, vec![], None, true);
+        self.begin(&cited, &state.settings, vec![], review, None, true);
         let (ended, charge) = self
             .run(
                 state,

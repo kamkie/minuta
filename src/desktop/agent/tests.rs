@@ -3160,7 +3160,7 @@ fn replay_recovers_retained_clips_only_after_a_valid_update(cx: &mut gpui_kit::T
 fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for accepted in [true, false] {
+    for (accepted, unanswered) in [(true, false), (false, false), (true, true)] {
         let (Recording { f, dir, context }, agent) =
             record_with_options(cx, AgentAudio::Single, true, true);
         capture(&dir);
@@ -3181,10 +3181,18 @@ fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
             server.answer("a",&live_update(false,json!([])),100).await;
             let p=server.respond("turn/start",json!({"turn":{"id":"b"}})).await;
             assert_eq!(clips(&p),[3]);
-            server.answer("b",&live_update(false,complete_note()),200).await;
+            if unanswered {
+                server.finish("b","completed").await;
+            }else{
+                server.answer("b",&live_update(false,complete_note()),200).await;
+            }
             while let Some(req)=server.receive().await {
                 if req["method"]=="turn/start" {
                     assert_eq!(req["params"]["outputSchema"],agent_tools::update());
+                    if unanswered {
+                        assert_eq!(clips(&req["params"]),Vec::<u64>::new());
+                        assert_eq!(state(&req["params"])["review_clips"],json!([3]));
+                    }
                     server.send(json!({"id":req["id"],"result":{"turn":{"id":"stop"}}})).await;
                     server.answer("stop",&update(json!({"note_ops":complete_note()})),300).await;
                 }else{server.send(json!({"id":req["id"],"result":{}})).await;}
@@ -3201,6 +3209,14 @@ fn adaptive_text_steer_leaves_the_clip_for_stop_even_when_refused(
         });
         stop(&f, cx);
         assert_eq!(agent.covered().len(), 3);
+        if unanswered {
+            assert!(
+                agent
+                    .replay_events()
+                    .iter()
+                    .any(|(_, e)| e["event"] == "accepted" && e["recovered"] == json!([3]))
+            );
+        }
         drop(agent);
         f.rt.block_on(script).unwrap();
     }
