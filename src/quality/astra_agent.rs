@@ -102,6 +102,12 @@ pub enum LiveInterruption {
     NoReply { pending: bool },
 }
 
+/// A review requested by the last audio batch, after desktop scheduling.
+pub enum DrainReview {
+    Complete,
+    Rejected,
+}
+
 /// One reconnect per run of unanswered live deadlines. A successful RPC
 /// handshake says nothing about whether the model can answer.
 #[derive(Default)]
@@ -168,7 +174,7 @@ struct Watched {
     // that the final audio drain finished.
     recovery_note: bool,
     recovery_audio: bool,
-    reviewed_drain: bool,
+    drain_review: Option<DrainReview>,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -1127,8 +1133,8 @@ impl Agent {
         watch.recovery_audio && watch.requested.audio == AgentAudio::Single
     }
 
-    pub fn take_drain_review(&self) -> bool {
-        std::mem::take(&mut self.watch.lock().reviewed_drain)
+    pub fn take_drain_review(&self) -> Option<DrainReview> {
+        self.watch.lock().drain_review.take()
     }
 
     /// Only passive live updates observe the cooldown. Ask, commands, Stop
@@ -1299,14 +1305,11 @@ impl Agent {
             // for the next batch, which marks them as corrections.
             let all = spoken(delta.get("document"));
             let asked = |t: &Value| state.asked.iter().any(|a| a["turn_id"] == t["turn_id"]);
-            let shown = |t: &Value| {
-                t["turn_id"]
-                    .as_u64()
-                    .is_some_and(|id| state.shown.contains_key(&id))
-            };
-            let turns = all
+            let turns = state
+                .outstanding(&all, None)
+                .fresh
                 .into_iter()
-                .filter(|t| !asked(t) && !shown(t))
+                .filter(|t| !asked(t))
                 .collect::<Vec<_>>();
             let mut message = String::new();
             let words = request["voice_request"].as_str().unwrap_or_default();
@@ -1530,6 +1533,9 @@ impl Agent {
         if replacing && (new || requested.audio == AgentAudio::Single) {
             state.forget_pending();
         }
+        // A resumed saved thread still has its transcript. Only a new
+        // thread needs Minuta to rebuild the meeting background.
+        state.rebuilding = new && replacing;
         if new {
             // A name is a convenience. The thread works without one.
             if self.config.kind == AgentKind::Persisted {
@@ -1542,9 +1548,6 @@ impl Agent {
                 state.heard.clear();
                 state.unreviewed.clear();
             }
-            // Thread history and work already committed to Minuta have
-            // different lifetimes. Restore context even after a settings change.
-            state.rebuilding |= replacing;
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
@@ -1805,7 +1808,7 @@ impl Agent {
             .map_err(|_| closed())?;
         let delta = timeout(APPLY_LIMIT, recv)
             .await
-            .map_err(|_| closed())?
+            .map_err(|_| transport(astra_codex::deadline()))?
             .map_err(|_| closed())?;
         if !delta["state"].is_object() {
             return Err(closed());
@@ -2097,7 +2100,7 @@ impl Agent {
         self.shared.settle();
         let reconnect = {
             let mut watch = self.watch.lock();
-            watch.reviewed_drain = false;
+            watch.drain_review = None;
             watch.recovery.retry = false;
             std::mem::take(&mut watch.recovery.reconnect)
         };
@@ -2368,10 +2371,13 @@ impl Agent {
             if matches!(accepted, Ok(true)) {
                 // An unchanged note can be a valid last review. A rejected
                 // patch or a still-stale note must retain its own retry path.
-                watch.reviewed_drain = last_drain
-                    && !state.bounded
-                    && watch.note_status.is_none()
-                    && !watch.recovery_note;
+                if last_drain && !state.bounded {
+                    watch.drain_review = match watch.note_status.as_deref() {
+                        None if watch.recovery_note => None,
+                        None | Some("ok") => Some(DrainReview::Complete),
+                        Some(_) => Some(DrainReview::Rejected),
+                    };
+                }
                 watch.recovery_audio = state.bounded;
             } else if watch.recovery.timeouts >= 2 || needs_drain {
                 watch.recovery_audio = true;
@@ -2700,6 +2706,11 @@ impl Agent {
             });
         }
         self.bill("final", charge.as_ref());
+        Ok(())
+    }
+
+    pub async fn check_final_audio(&self, app: &App, dir: &Path, id: &str, delta: &Value) {
+        let state = self.state.lock().await;
         if state.effective.audio == AgentAudio::Single {
             // Look for one still-readable clip using the same recording,
             // privacy and edit checks as the live drain. A transport loss or
@@ -2713,7 +2724,6 @@ impl Agent {
                 self.watch.lock().recovery_audio = more;
             }
         }
-        Ok(())
     }
 
     /// End the live role and leave the thread ready for Codex Desktop. The

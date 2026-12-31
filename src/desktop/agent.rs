@@ -941,9 +941,20 @@ impl Desktop {
                 self.refresh_agent_options(None, w, cx);
             }
             A::AgentAudio(arg) if self.agent_settings_enabled() => {
+                let previous = self.prefs.agent_audio;
                 self.prefs.agent_audio =
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
+                if previous != self.prefs.agent_audio
+                    && let Some(agent) = &mut self.session.drafts.agent
+                {
+                    self.session.analysis_misses = 0;
+                    agent.retry_after_turn = None;
+                    // Retry pending work immediately in the new mode.
+                    if let Some(at) = &mut self.session.retry_analysis_at {
+                        *at = Instant::now();
+                    }
+                }
                 self.refresh_agent_options(None, w, cx);
             }
             A::SkipTurn | A::StopAnswer => {

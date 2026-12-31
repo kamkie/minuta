@@ -4,7 +4,7 @@ use super::{
     agent_tools::{self, Engine, Meeting},
     *,
 };
-use crate::quality::{Listener, LiveInterruption, ToolCall, ToolSource};
+use crate::quality::{DrainReview, Listener, LiveInterruption, ToolCall, ToolSource};
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -470,9 +470,9 @@ impl Desktop {
             .agent()
             .and_then(crate::quality::Agent::take_interruption);
         let answered = self.agent().map(crate::quality::Agent::covered);
-        let reviewed_drain = self
+        let drain_review = self
             .agent()
-            .is_some_and(crate::quality::Agent::take_drain_review);
+            .and_then(crate::quality::Agent::take_drain_review);
         let now = self.ms();
         let end = rows.len();
         let Some(delta) = &mut self.session.drafts.delta else {
@@ -509,9 +509,21 @@ impl Desktop {
             return;
         }
         // A successful review can also return an empty note_ops array.
-        if reviewed_drain {
-            delta.defer_note = false;
-            delta.review_at = None;
+        match drain_review {
+            Some(DrainReview::Complete) => {
+                delta.defer_note = false;
+                delta.review_at = None;
+            }
+            Some(DrainReview::Rejected)
+                if self.recording && !self.session.stopping && !self.session.finishing =>
+            {
+                // The last clips can change a note after their text was
+                // covered. Give that review one retry even during silence.
+                delta.defer_note = true;
+                delta.retry_available = true;
+                delta.retry_review(now);
+            }
+            _ => {}
         }
         if !delta.defer_note {
             delta.retry_available = false;

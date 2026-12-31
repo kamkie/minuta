@@ -1774,6 +1774,78 @@ fn hear_salmon(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>) {
 }
 
 #[gpui_kit::test]
+fn replacement_steer_only_adds_new_speech_and_leaves_edits_for_the_next_batch(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, context, .. }, agent) = record_with_persistence(cx, AgentAudio::Off, false);
+    let mut old = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
+    let script = f.rt.spawn(async move {
+        old.temporary_or_resume(false).await;
+        old.begin("first").await;
+        old.answer("first", &update(json!({})), 100).await;
+        assert!(old.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        let p = next.begin("seed").await;
+        assert!(message(&p).contains("40 trays of salmn"));
+        next.answer("seed", &update(json!({})), 100).await;
+        next.begin("live").await;
+        let request = next.receive().await.unwrap();
+        assert_eq!(request["method"], "turn/steer");
+        let p = &request["params"];
+        assert!(message(p).contains("The van arrives at noon"));
+        assert_eq!(
+            state(p)["captions"],
+            json!([[5, "00:13"], [6, "00:14"]]),
+            "{}",
+            message(p)
+        );
+        next.send(json!({"id":request["id"],"result":{"turnId":"live"}}))
+            .await;
+        next.answer("live", &update(json!({})), 200).await;
+        let p = next.begin("corrected").await;
+        assert!(message(&p).contains("### Corrected captions"));
+        assert!(message(&p).contains("40 trays of salmon"));
+        assert!(!message(&p).contains("van arrives"));
+        next.answer("corrected", &update(json!({})), 300).await;
+        assert!(next.receive().await.is_none());
+    });
+    spin(&f);
+    f.rt.block_on(agent.replace_on_reconnect(client));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        v.click(A::AgentSearch("live".into()), w, cx)
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:12] Ada · Order confirmed", 40_000, cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:13] Ben · Who drives?", 40_000, cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, |_| agent.running());
+    act(&f, cx, |v, w, cx| {
+        hear_salmon(v, cx);
+        say(v, LATER, 40_000, cx);
+        v.click(A::Hint, w, cx);
+        v.preempt_agent(w, cx);
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        say(v, "[00:20] Ada · Thanks", 60_000, cx)
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn agent_steering_never_hides_a_correction_made_meanwhile(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
@@ -3242,7 +3314,8 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             let p = next.speech("recovery", &[2, 3]).await;
             assert!(state(&p)["review_clips"].is_null());
             assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
-            assert!(message(&p).contains("Meeting background"));
+            assert_eq!(message(&p).contains("Meeting background"), !saved);
+            assert_eq!(message(&p).contains("40 trays of salmn"), !saved);
             assert!(message(&p).contains("Who brings the rice?"));
             if outage {
                 next.miss_deadline("recovery", 400).await;
@@ -3657,7 +3730,7 @@ fn stalled_audio_drains_older_clips_after_text_acceptance_in_silence(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     for stop_midway in [false, true] {
-        drain_stalled_audio(cx, stop_midway);
+        drain_stalled_audio(cx, stop_midway, false);
     }
 }
 
@@ -3685,6 +3758,40 @@ fn backlog(dir: &Path) -> (Vec<String>, Vec<TranscriptTurn>) {
         "languages":[],"latest":"audio.wav","model":"whisper"});
     std::fs::write(dir.join("quality.json"), archive.to_string()).unwrap();
     (lines, rows)
+}
+
+#[gpui_kit::test]
+fn snapshot_timeout_while_the_view_is_busy_is_transient(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    f.rt.block_on(server.persist());
+    spin(&f);
+    // Let Tokio reach the deadline without polling the view.
+    act(&f, cx, |v, _, _| {
+        let err = f.rt.block_on(async {
+            tokio::time::pause();
+            let result = agent
+                .command(
+                    &v.backend,
+                    &dir,
+                    ID,
+                    crate::quality::Command {
+                        words: "Review lunch.".into(),
+                        clip: None,
+                    },
+                )
+                .await;
+            tokio::time::resume();
+            result.err().unwrap()
+        });
+        assert!(
+            matches!(err, crate::notes::Failure::Transient(_)),
+            "{}",
+            err.message()
+        );
+    });
+    end(&f, cx, agent);
+    assert!(f.rt.block_on(server.receive()).is_none());
 }
 
 #[gpui_kit::test]
@@ -3837,7 +3944,12 @@ fn stalled_audio_skip_defers_large_review_to_stop_without_reconnecting(
     assert_eq!(f.rt.block_on(agent.reconnections()), 0);
 }
 
-fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
+#[gpui_kit::test]
+fn stalled_audio_retries_rejected_last_review_in_silence(cx: &mut gpui_kit::TestAppContext) {
+    drain_stalled_audio(cx, false, true);
+}
+
+fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool, reject_last: bool) {
     let (Recording { f, dir, context }, agent) =
         record_with_persistence(cx, AgentAudio::Single, false);
     let (lines, rows) = backlog(&dir);
@@ -3875,10 +3987,28 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
             if i == 0 {
                 assert!(message(&p).contains("Order 24"));
             }
+            let ops = match i {
+                0 => complete_note(),
+                2 if reject_last => {
+                    json!([{"op":"remove_section","layer":"note","section_id":"missing"}])
+                }
+                _ => json!([]),
+            };
             next.answer(
                 &turn,
-                &update(json!({"note_ops":if i == 0 { complete_note() } else { json!([]) }})),
+                &update(json!({"note_ops":ops})),
                 100 * (i as u64 + 1),
+            )
+            .await;
+        }
+        if reject_last {
+            let p = next.begin("retry").await;
+            assert_eq!(state(&p)["note_due"], true);
+            assert!(state(&p)["last_results"]["note_ops"].is_array());
+            next.answer(
+                "retry",
+                &update(json!({"note_ops":note("Reviewed after refusal.")})),
+                400,
             )
             .await;
         }
@@ -3926,7 +4056,11 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
         act(&f, cx, |v, _, _| {
             assert_eq!(
                 v.session.drafts.updated_ms,
-                Some(if last == 24 { 42_400 } else { 41_200 })
+                Some(if last == 24 && !reject_last {
+                    42_400
+                } else {
+                    41_200
+                })
             );
         });
         assert_eq!(
@@ -3941,6 +4075,24 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
             f.rt.block_on(script).unwrap();
             return;
         }
+    }
+    if reject_last {
+        silent_tick(&f, cx, 92_399, false);
+        silent_tick(&f, cx, 92_400, true);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert_eq!(v.session.drafts.updated_ms, Some(92_400));
+            assert!(
+                v.session
+                    .drafts
+                    .ready
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .contains("Reviewed after refusal.")
+            );
+        });
+        silent_tick(&f, cx, 600_000, false);
     }
     act(&f, cx, |v, w, cx| {
         v.automate(Duration::ZERO, w, cx);
@@ -4311,6 +4463,95 @@ fn adaptive_previews_the_hint_before_board_and_coalesces_busy_arrivals(
     assert_eq!(agent.covered().len(), 3);
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn changing_audio_mode_retries_pending_work_with_a_fresh_budget(cx: &mut gpui_kit::TestAppContext) {
+    for (mode, misses) in [("off", 4), ("ephemeral", 5)] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            for _ in 0..misses {
+                let p = server.refuse_update("serverOverloaded").await;
+                assert_eq!(clips(&p), [1, 2, 3]);
+            }
+            for _ in 0..2 {
+                let p = server.refuse_update("serverOverloaded").await;
+                assert!(clips(&p).is_empty());
+                assert!(message(&p).contains("40 trays"));
+            }
+            let p = server.speech("accepted", &[]).await;
+            assert!(message(&p).contains("Ben brings the rice"));
+            server.answer("accepted", &update(json!({})), 100).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        update_now(&f, cx);
+        f.until(cx, idle);
+        for _ in 1..misses {
+            act(&f, cx, |v, _, _| {
+                v.session.retry_analysis_at = Some(std::time::Instant::now())
+            });
+            silent_tick(&f, cx, 40_000, true);
+            f.until(cx, idle);
+        }
+        act(&f, cx, |v, w, cx| {
+            let at = v.session.retry_analysis_at.unwrap();
+            v.click(A::AgentAudio("single".into()), w, cx);
+            assert_eq!(v.session.retry_analysis_at, Some(at));
+            assert_eq!(v.session.analysis_misses, misses);
+            let live = v.session.drafts.agent.as_ref().unwrap();
+            assert_eq!(live.retry_after_turn, (misses == 5).then_some(3));
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, w, cx| {
+            v.click(A::AgentAudio(mode.into()), w, cx)
+        });
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert_eq!(v.session.analysis_misses, 0);
+            assert!(v.session.retry_analysis_at.unwrap() <= std::time::Instant::now());
+            let live = v.session.drafts.agent.as_ref().unwrap();
+            assert!(live.retry_after_turn.is_none());
+        });
+        let lane = (mode == "ephemeral").then(|| {
+            let mut lane = attach_lane(&f, &agent);
+            let script = f.rt.spawn(async move {
+                lane.isolate().await;
+                let p = lane
+                    .respond("turn/start", json!({"turn":{"id":"edit"}}))
+                    .await;
+                assert_eq!(lane_clips(&p), [1, 2, 3]);
+                lane.finish("edit", "completed").await;
+                assert!(lane.receive().await.is_none());
+            });
+            act(&f, cx, |v, w, cx| assert!(v.drive_editor(w, cx)));
+            f.until(cx, idle);
+            script
+        });
+        for delay in [5, 10] {
+            let before = std::time::Instant::now();
+            silent_tick(&f, cx, 40_000, true);
+            f.until(cx, idle);
+            act(&f, cx, |v, _, cx| {
+                assert_eq!(v.hint_status(cx), "Retrying");
+                assert!(
+                    v.session.retry_analysis_at.unwrap() >= before + Duration::from_secs(delay)
+                );
+                v.session.retry_analysis_at = Some(before);
+            });
+        }
+        silent_tick(&f, cx, 40_000, true);
+        f.until(cx, idle);
+        assert_eq!(agent.covered(), [1, 2, 3].into());
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+        if let Some(lane) = lane {
+            f.rt.block_on(lane).unwrap();
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -5295,6 +5536,69 @@ fn clips_of_earlier_recordings_are_never_sent(cx: &mut gpui_kit::TestAppContext)
             script.await.unwrap();
             replaced.await.unwrap();
         });
+    }
+}
+
+#[gpui_kit::test]
+fn complete_draft_still_checks_unheard_clips_without_a_final_turn(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for drop_both in [true, false] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let script = f.rt.spawn(async move {
+            server.temporary_or_resume(false).await;
+            server.speech("text", &[]).await;
+            server
+                .answer("text", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            if drop_both {
+                let lost = server.receive().await.unwrap();
+                assert_eq!(clips(&lost["params"]), [1, 2, 3]);
+                server = peer(stream);
+                server.temporary_or_resume(false).await;
+                let retry = server.receive().await.unwrap();
+                assert_eq!(clips(&retry["params"]), [1, 2, 3]);
+            } else {
+                server.speech("drain", &[1, 2, 3]).await;
+                server.answer("drain", &update(json!({})), 200).await;
+                assert!(server.receive().await.is_none());
+            }
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        // The live feed is switching to the archive. Text is ready, clips are not.
+        act(&f, cx, |v, _, _| {
+            *v.backend.processing.lock().unwrap() = true
+        });
+        update_now(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            *v.backend.processing.lock().unwrap() = false;
+            assert!(v.session.drafts.ready.is_some(), "{}", v.message);
+        });
+        assert_eq!(agent.covered(), [1, 2, 3].into());
+        assert!(agent.listened().is_empty());
+        stop(&f, cx);
+        f.rt.block_on(script).unwrap();
+        assert_eq!(f.rt.block_on(agent.reconnections()), usize::from(drop_both));
+        assert_eq!(agent.listened().len(), if drop_both { 0 } else { 3 });
+        assert_eq!(agent.recovery_pending(), drop_both);
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert_eq!(summary.contains("analysis is incomplete"), drop_both);
+        let (overview, details) = store::note_parts(&summary);
+        let (tldr, note) = store::note_layers(overview);
+        assert!(tldr.contains("40 trays.") && note.contains("Salmon ordered."));
+        assert!(details.contains("00:01 · Ada"));
+        assert!(
+            !agent
+                .replay_events()
+                .iter()
+                .any(|(_, e)| e["task"] == "final")
+        );
     }
 }
 
@@ -6622,6 +6926,95 @@ fn silent_tick(f: &Fixture, cx: &mut gpui_kit::TestAppContext, ms: u64, expected
         v.automate(Duration::ZERO, w, cx);
         assert_eq!(v.streams.contains_key("memory"), expected, "at {ms}");
     });
+}
+
+impl Peer {
+    async fn refuse_update(&mut self, code: &str) -> Value {
+        let mut request = self.receive().await.unwrap();
+        assert_eq!(request["method"], "turn/start");
+        self.send(
+            json!({"id":request["id"],"error":{"code":-32001,"message":"offline",
+            "data":{"codexErrorInfo":code}}}),
+        )
+        .await;
+        request["params"].take()
+    }
+}
+
+#[gpui_kit::test]
+fn quiet_review_outage_waits_for_new_speech_unless_permanent(cx: &mut gpui_kit::TestAppContext) {
+    for permanent in [false, true] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.speech("first", &[1]).await;
+            server
+                .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            let p = server.speech("board", &[2]).await;
+            assert_eq!(state(&p)["note_due"], false);
+            server.answer("board", &update(json!({})), 200).await;
+            for attempt in 1..=3 {
+                let p = server
+                    .refuse_update(if permanent && attempt == 3 {
+                        "usageLimitExceeded"
+                    } else {
+                        "serverOverloaded"
+                    })
+                    .await;
+                assert_eq!(state(&p)["note_due"], true);
+                assert_eq!(state(&p)["captions"], json!([]));
+                assert!(clips(&p).is_empty());
+            }
+            if !permanent {
+                let p = server.speech("new", &[3]).await;
+                assert_eq!(state(&p)["note_due"], true);
+                assert!(message(&p).contains("Ben brings the rice"));
+                server
+                    .answer("new", &update(json!({"note_ops":complete_note()})), 300)
+                    .await;
+            }
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        for count in 1..=2 {
+            act(&f, cx, |v, _, cx| {
+                reveal(v, count, cx);
+                v.meter["ms"] = json!(10_000 + count * 10_000);
+            });
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                act(&f, cx, |v, _, _| {
+                    v.session.retry_analysis_at = Some(std::time::Instant::now())
+                });
+            }
+            silent_tick(&f, cx, 70_000, true);
+            f.until(cx, idle);
+        }
+        act(&f, cx, |v, _, cx| {
+            assert_eq!(
+                v.hint_status(cx),
+                if permanent { "Failed" } else { "Retrying" }
+            );
+            assert_eq!(v.session.failed.contains(&"memory"), permanent);
+            assert_eq!(v.session.retry_analysis_at.is_none(), permanent);
+            if !permanent {
+                v.session.retry_analysis_at = Some(std::time::Instant::now());
+            }
+        });
+        silent_tick(&f, cx, 600_000, false);
+        act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+        silent_tick(&f, cx, 610_000, !permanent);
+        f.until(cx, idle);
+        assert_eq!(agent.listened().contains(&3), !permanent);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
 }
 
 #[gpui_kit::test]

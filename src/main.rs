@@ -1241,6 +1241,11 @@ async fn assist(
                     }
                 }
             }
+            // A complete text draft can bypass reconciliation even when the
+            // last attempts to deliver its clips failed.
+            if let (Some(agent), Some(delta)) = (listener.as_agent(), &request.extra.delta) {
+                agent.check_final_audio(app, &dir, &id, delta).await;
+            }
             if listener
                 .as_agent()
                 .is_some_and(quality::Agent::recovery_pending)
