@@ -658,17 +658,20 @@ impl Engine {
                     engine.notes.fresh(&key, base)?;
                 }
                 let mut unresolved = Vec::new();
-                let mut render = |text: &mut String| {
-                    *text = sources.render_generated(text, m.transcript, &mut unresolved);
+                let mut render = |text: &mut String, details| {
+                    *text = sources.render_generated(text, m.transcript, details, &mut unresolved);
                 };
                 match &mut op {
-                    note::NoteOp::SetTitle { title } => render(title),
-                    note::NoteOp::SetTldr { markdown } => render(markdown),
+                    note::NoteOp::SetTitle { title } => render(title, false),
+                    note::NoteOp::SetTldr { markdown } => render(markdown, false),
                     note::NoteOp::UpsertSection {
-                        heading, markdown, ..
+                        heading,
+                        markdown,
+                        layer,
+                        ..
                     } => {
-                        render(heading);
-                        render(markdown);
+                        render(heading, false);
+                        render(markdown, matches!(layer, note::Layer::Details));
                     }
                     note::NoteOp::RemoveSection { .. } => {}
                 }

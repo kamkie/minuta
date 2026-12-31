@@ -3090,13 +3090,13 @@ fn timeline_citations_measure_only_the_supporting_physical_caption() {
     let sources = Citations::new(&live.rows);
     assert_eq!(
         sources.details("[[t3:410]]", &live.transcript),
-        "02:10–02:18"
+        "410 (02:10–02:18)"
     );
     assert_eq!(
         sources.details("[[t1:area is 420]]", &live.transcript),
-        "02:05–02:18"
+        "area is 420 (02:05–02:18)"
     );
-    assert_eq!(sources.details("[[t2:420]]", &live.transcript), "");
+    assert_eq!(sources.details("[[t2:420]]", &live.transcript), "420");
     assert_eq!(live.rows, saved);
     assert_eq!(live.rows[2].raw_text, "410 square metres.");
 
@@ -3131,7 +3131,7 @@ fn timeline_citations_measure_only_the_supporting_physical_caption() {
     let edited = store::document(dir).unwrap();
     assert_eq!(
         Citations::new(&edited.turns).details("[[t1:425]]", &edited.transcript),
-        "02:10–02:18"
+        "425 (02:10–02:18)"
     );
     let mut archive = Archive::load(dir, &edited.transcript, 138000, "en").unwrap();
     let before = archive.clone();
@@ -3164,19 +3164,22 @@ fn timeline_citations_use_meeting_offsets_and_avoid_guessing_missing_ends() {
     let render = |rows: &[TranscriptTurn]| Citations::new(rows).details(&token, &transcript);
     // The second WAV starts at 60:50. Neither the local 00:08 nor the
     // visible 60:58 is an end time.
-    assert_eq!(render(&rows), "60:58–61:02");
+    assert_eq!(render(&rows), "Panel description (60:58–61:02)");
     rows[0].span.as_mut().unwrap().end = 0;
-    assert_eq!(render(&rows), "60:58");
+    assert_eq!(render(&rows), "Panel description (60:58)");
     rows[0].span = None;
-    assert_eq!(render(&rows), "60:58");
+    assert_eq!(render(&rows), "Panel description (60:58)");
     rows[0].private_audio = true;
     assert_eq!(render(&rows), "");
     let live = repeated_agreement("Yes.");
     let sources = Citations::new(&live.rows);
-    assert_eq!(sources.details("[[t2:Agreed.]]", &live.transcript), "");
+    assert_eq!(
+        sources.details("[[t2:Agreed.]]", &live.transcript),
+        "Agreed."
+    );
     assert_eq!(
         sources.details("[[t1:Agreed.]]", &live.transcript),
-        "00:01–00:02"
+        "Agreed. (00:01–00:02)"
     );
 }
 
@@ -3211,7 +3214,7 @@ fn timeline_citations_keep_independent_cuts_through_overlay_corrections() {
         {
             assert_eq!(
                 sources.details(&format!("[[t1:{quote}]]"), &live.transcript),
-                expected
+                format!("{quote} ({expected})")
             );
         }
         assert_eq!(
@@ -3227,7 +3230,7 @@ fn timeline_citations_keep_independent_cuts_through_overlay_corrections() {
         let sources = Citations::new(&live.rows);
         assert_eq!(
             sources.details("[[t1:Changed]]", &live.transcript),
-            "≈00:00"
+            "Changed (≈00:00)"
         );
     }
 }
@@ -3275,8 +3278,11 @@ fn timeline_citations_use_measured_parent_for_uneven_speaker_parts() {
     assert_eq!(statuses(&result), ["ok"], "{result}");
     assert!(live.rows[0].dialogue[1].start > 8_000);
     let sources = crate::desktop::citations::Citations::new(&live.rows);
-    for token in ["[[t1:first sentence]]", "[[t1:Yes.]]"] {
-        assert_eq!(sources.details(token, &live.transcript), "00:00–00:10");
+    for quote in ["first sentence", "Yes."] {
+        assert_eq!(
+            sources.details(&format!("[[t1:{quote}]]"), &live.transcript),
+            format!("{quote} (00:00–00:10)")
+        );
     }
 }
 
@@ -3339,6 +3345,50 @@ fn timeline_citations_report_malformed_sources_in_note_receipts() {
 }
 
 #[test]
+fn timeline_citations_keep_leading_facts_and_fill_only_details_timestamp_slots() {
+    let mut live = aligned(&["420 square metres", "Ada will send the invoice"]);
+    let body = "- [[t2:Ada will send the invoice]]\n- [[t1:420 square metres]] is the measured area.\n### [[t1:420 square metres]]\n- [[t9:Ben agreed]]\n1. **[[t1:420 square metres]]** · Ada measured 420 square metres.\n- Ada · [[t1:420 square metres]] · Ada measured 420 square metres.";
+    let expected = "- Ada will send the invoice (00:01–00:02)\n- 420 square metres (00:00–00:01) is the measured area.\n### 420 square metres (00:00–00:01)\n- Ben agreed\n1. **00:00–00:01** · Ada measured 420 square metres.\n- Ada · 00:00–00:01 · Ada measured 420 square metres.";
+    let reply = note(
+        &mut live,
+        0,
+        json!([
+            {"op":"set_title","title":"[[t2:Ada will send the invoice]]"},
+            {"op":"set_tldr","markdown":"[[t1:420 square metres]] · Survey."},
+            {"op":"upsert_section","layer":"note","heading":"Site","section_id":"lot","markdown":"[[t1:420 square metres]]"},
+            {"op":"upsert_section","layer":"details","heading":"[[t1:420 square metres]]","section_id":"lot","markdown":body}
+        ]),
+    );
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(
+        reply["results"][3]["unresolved_sources"],
+        json!([{"turn_id":9,"quote":"Ben agreed"}])
+    );
+    let saved = live.engine.note.render();
+    assert!(
+        saved.starts_with("# Ada will send the invoice (00:01–00:02)"),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("420 square metres (00:00–00:01) · Survey."),
+        "{saved}"
+    );
+    assert!(
+        saved.ends_with(&format!(
+            "### 420 square metres (00:00–00:01)\n\n{expected}"
+        )),
+        "{saved}"
+    );
+    let whole = format!(
+        "## TL;DR\n\n[[t1:420 square metres]] · Survey.\n\n<!-- minuta:note -->\n\n### Site\n\n[[t1:420 square metres]]\n\n<!-- minuta:details -->\n\n### [[t1:420 square metres]]\n\n{body}"
+    );
+    assert_eq!(
+        crate::desktop::render_details(&whole, &live.transcript, &live.rows),
+        live.engine.note.summary()
+    );
+}
+
+#[test]
 fn timeline_citations_preserve_inline_measurements_and_clean_generated_layers() {
     let mut live = aligned(&["420 square metres", "Survey complete"]);
     let reply = note(
@@ -3384,7 +3434,7 @@ fn timeline_citations_keep_the_source_when_a_join_grows() {
         let targets = Citations::new(&live.rows);
         assert_eq!(
             targets.details("[[t1:three entries]]", &live.transcript),
-            "00:01–00:02"
+            "three entries (00:01–00:02)"
         );
     }
 }
@@ -3420,7 +3470,7 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     let targets = Citations::new(&rows);
     assert_eq!(
         targets.details("[[t2:Friday.]] / [[t2:on Monday]]", &live.transcript),
-        "00:01–00:02 / 00:02–00:03"
+        "Friday. (00:01–00:02) / on Monday (00:02–00:03)"
     );
     assert_eq!(targets.proof(&delayed), Some(0));
     assert_eq!(targets.proof(&joined), Some(1));
@@ -3438,11 +3488,11 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     let targets = Citations::new(&doc.turns);
     assert_eq!(
         targets.details("[[t2:Friday.]] / [[t2:on Monday]]", &doc.transcript),
-        "00:01–00:02 / 00:02–00:03"
+        "Friday. (00:01–00:02) / on Monday (00:02–00:03)"
     );
     assert_eq!(
         targets.details("[[t2:Ship on Monday]]", &doc.transcript),
-        "00:01–00:03"
+        "Ship on Monday (00:01–00:03)"
     );
     assert_eq!(targets.proof(&delayed), Some(1));
     assert_eq!(targets.proof(&joined), Some(2));
@@ -3512,7 +3562,7 @@ fn timeline_citations_follow_physical_corrections_across_a_cut_and_undo() {
     assert_eq!(targets.proof(&proof), Some(1));
     assert_eq!(
         targets.details("[[t3:noon Fridy]] / [[t2:noon Friday]]", &live.transcript),
-        "00:02–00:03 / 00:02–00:03"
+        "noon Fridy (00:02–00:03) / noon Friday (00:02–00:03)"
     );
     assert_eq!(targets.resolve(3, "Fridy after lunch"), Some(1));
     assert_eq!(targets.resolve(3, "noon Friday"), Some(1));

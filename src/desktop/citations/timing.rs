@@ -30,6 +30,31 @@ impl Interval {
     }
 }
 
+// A timestamp slot needs both Markdown list syntax (or a bare prefix)
+// and a separate statement. Otherwise the quote can be the fact itself.
+fn timestamp_slot(before: &str, after: &str, quote: &str) -> bool {
+    let before = before.rsplit('\n').next().unwrap_or_default().trim();
+    let prefix = before.trim_end_matches(['*', '_']).trim_end();
+    let after = after
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches(['*', '_'])
+        .trim_start();
+    let Some(statement) = after.strip_prefix(['·', '—', '–', '-']) else {
+        return false;
+    };
+    if !statement.chars().any(char::is_alphanumeric) || prefix.starts_with('#') {
+        return false;
+    }
+    let ordered = prefix
+        .strip_suffix(['.', ')'])
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    matches!(prefix, "" | "-" | "+")
+        || ordered
+        || prefix.ends_with('·') && statement.contains(quote)
+}
+
 impl Citations<'_> {
     // Find the physical row(s) that supplied the words, independently of
     // which row is currently visible. Turn IDs need not be chronological.
@@ -162,13 +187,14 @@ impl Citations<'_> {
     // Generated notes can be complete Markdown documents or individual
     // fields. User-authored notes and archived Markdown bypass this step.
     pub fn details(&self, text: &str, transcript: &str) -> String {
-        self.render_generated(text, transcript, &mut Vec::new())
+        self.render_generated(text, transcript, true, &mut Vec::new())
     }
 
     pub fn render_generated(
         &self,
         text: &str,
         transcript: &str,
+        details: bool,
         unresolved: &mut Vec<Value>,
     ) -> String {
         if !text.contains("[[t") {
@@ -219,10 +245,14 @@ impl Citations<'_> {
             if interval.is_none_or(|time| time.approximate) {
                 unresolved.push(json!({"turn_id":id,"quote":quote}));
             }
-            // A prefix is a timestamp slot. Inside a sentence the model
-            // can use the excerpt itself as the object of a verb.
-            let line = before.rsplit('\n').next().unwrap_or_default();
-            let inline = line.chars().any(char::is_alphanumeric) && !line.contains(quote);
+            let private = self.positions.get(&id).is_some_and(|&i| {
+                self.rows[i].private_audio
+                    || lines
+                        .get(i)
+                        .is_some_and(|line| crate::live::muted_line(line))
+            });
+            let slot = details && interval.is_some() && timestamp_slot(&out, tail, quote);
+            let inline = !quote.is_empty() && !private && !slot;
             if inline {
                 for c in quote.chars() {
                     if matches!(c, '\\' | '*' | '_' | '[' | ']' | '`' | '<' | '>') {

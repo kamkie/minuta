@@ -1072,7 +1072,11 @@ fn delta_keeps_staged_dialogue_in_the_window_and_archive(cx: &mut gpui_kit::Test
                 assert!(parts[1].start > 0);
                 assert_eq!(
                     sources.details(&tokens, &v.transcript),
-                    "00:00–00:02 / 00:00–00:02"
+                    format!(
+                        "{} (00:00–00:02) / {} (00:00–00:02)",
+                        expected[0].trim(),
+                        expected[1].trim()
+                    )
                 );
                 assert_eq!(store::document(&dir).unwrap().turns, *v.turns);
             }
