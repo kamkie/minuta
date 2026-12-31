@@ -129,6 +129,21 @@ class Cohere(unittest.TestCase):
         self.assertEqual(cohere.decision(span(), labels, 829), (None, "stale"))
         self.assertEqual(cohere.decision(span(), labels, None), ("en", "after_span"))
 
+    def test_protected_decisions_show_long_and_stale_controls_separately(self):
+        spans = [span(language="mixed"), span(id="b", language="de"),
+                 span(id="c", language="mixed", end_ms=4000), span(id="d", language="silence")]
+        labels = {key: dict(language="pl", strong=True) for key in ("a", "b", "c")}
+        labels["b"]["detected_ms"] = 900
+        rows = [cohere.retry(spans, i, "original", "explicit", labels, ["pl"], self.fail)
+                for i in range(len(spans))]
+        self.assertEqual([r["strong_language"] for r in rows], ["pl", "pl", "pl", None])
+        self.assertEqual(rows[1]["evidence"], "stale")
+        for r in rows:
+            r.update(changed=False, outcome="unchanged")
+        report = cohere.summary(rows)
+        self.assertEqual(report["protected_strong_decision"], 3)
+        self.assertEqual(report["masked_retry"], 1)
+
     def test_scored_windows_show_standalone_and_common_denominators(self):
         rows = [span(split="tune", kind="synthetic", end_ms=4000, switch_from="en",
                      words=[["Tak", 100, 500], ["tak", 3200, 3600]])]

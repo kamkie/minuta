@@ -90,19 +90,25 @@ def owned_caption(result, clip, target):
 def retry(spans, i, auto, mode, decisions, supported, run, auto_ms=0):
     s = spans[i]
     row = dict(id=s["id"], text=auto, wall_ms=0, cpu_ms=0, lookahead_ms=0)
-    if s["end_ms"] - s["start_ms"] >= 3000:
-        return dict(row, status="long_control")
-    if not safe(s):
-        return dict(row, status="protected")
+    short = s["end_ms"] - s["start_ms"] < 3000
+    protected = not safe(s)
     lang, clip = None, s
+    if mode != "context":
+        row["deadline_ms"] = None if auto_ms is None else s["end_ms"] + auto_ms
+        lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
+        row["strong_language"], _ = decision(s, decisions, None)
+        row["protected_strong_decision"] = protected and row["strong_language"] is not None
+        row["masked_retry"] = protected and short and lang in ("pl", "en") and lang in supported
+    if not short:
+        return dict(row, status="long_control")
+    if protected:
+        return dict(row, status="protected")
     if mode == "context":
         clip = context(spans, i)
         if not clip:
             return dict(row, status="no_context")
         row.update(lookahead_ms=clip["end_ms"] - s["end_ms"], clip=[clip["start_ms"], clip["end_ms"]])
     else:
-        row["deadline_ms"] = None if auto_ms is None else s["end_ms"] + auto_ms
-        lang, row["evidence"] = decision(s, decisions, row["deadline_ms"])
         if lang not in ("pl", "en") or lang not in supported:
             return dict(row, status="abstained")
         row["requested_language"] = lang
@@ -132,6 +138,8 @@ def compare(s, base, candidate):
 def summary(rows):
     return dict(rows=len(rows), status=Counter(r["status"] for r in rows),
                 failures=Counter(r["failure"] for r in rows if "failure" in r),
+                protected_strong_decision=sum(r.get("protected_strong_decision", False) for r in rows),
+                masked_retry=sum(r.get("masked_retry", False) for r in rows),
                 evidence=Counter(r["evidence"] for r in rows if "evidence" in r),
                 outcomes=Counter(r["outcome"] for r in rows),
                 retried_outcomes=Counter(r["outcome"] for r in rows if r["status"] == "retried"),

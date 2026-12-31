@@ -12,6 +12,8 @@ The first run measures potential benefit with reference language. The second tak
 
 The replay assumes AUTO starts at span end. A decision received by the end of that measured decode can be used without waiting. The `evidence` counts distinguish arrivals during the span, during AUTO, stale decisions, abstentions and untimed inputs. Untimed labels test quality only. Host load can move this simulated deadline. Add `--offline-labels` to test quality with every strong decision available, regardless of arrival time.
 
+The explicit arms record `strong_language` before applying the deadline and annotation mask. The `protected_strong_decision` count includes strong, unconflicted decisions on protected material, even long controls or stale decisions. The narrower `masked_retry` count includes only short spans that would have triggered a supported retry without the mask. Read these alongside the outcomes when estimating how much protection the annotations provide.
+
 Add `--wrong-language-control` for a separate `wrong_language.json` stress test that deliberately swaps Polish and English labels on eligible speech. Include an annotated 300 ms reply and a silence control. Silence stays on AUTO even when a supplied policy predicts a language. Exclude the deliberately wrong labels from policy quality estimates.
 
 ## Three paired files
