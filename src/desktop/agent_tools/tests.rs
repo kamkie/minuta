@@ -2065,7 +2065,8 @@ fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_ki
         "I withdraw that correction. It was 941.",
         "The gate faces east.",
     ]);
-    let made = live.board(json!([{"op":"create_topic","title":"Excavation"}]));
+    let made =
+        live.board(json!([{"op":"create_topic","title":"Excavation","summary":"Site unknown"}]));
     let topic = made["results"][0]["topic_id"].as_str().unwrap();
     let id = live.fact(topic, 1, "a beam", "Site unknown");
     for (turn, quote, text) in [
@@ -2131,6 +2132,11 @@ fn topic_history_separates_replacements_across_joins_and_reopen(cx: &mut gpui_ki
                 entity.update(cx, |v, cx| v.click(A::Tab(Tab::Topics), w, cx));
                 w.render_frame(cx);
             }
+            assert_eq!(
+                w.find("topic-fact-0-0").label(),
+                Some("Hill Fort, 941 confirmed")
+            );
+            assert_eq!(w.find("topic-fact-0-1").label(), Some("East gate"));
             let activate = |target: &str, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
                 for _ in 0..100 {
                     if w.find(target.to_owned()).focused() == Some(true) {

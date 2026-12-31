@@ -813,32 +813,22 @@ impl Desktop {
                 .gap_2()
                 .pl_6()
                 .flex_shrink_0();
-            let summary = ["summary", "known"]
-                .iter()
-                .find_map(|k| {
-                    if *k == "known" && !item.questions.is_empty() {
-                        return None;
-                    }
+            let stored_summary = item
+                .fields
+                .get("summary")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let summary = stored_summary.unwrap_or_else(|| {
+                if item.questions.is_empty() {
                     item.fields
-                        .get(*k)
+                        .get("known")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                })
-                .or((item.questions.is_empty() && !item.detail.is_empty())
-                    .then_some(item.detail.as_str()))
-                .or_else(|| {
-                    // Legacy boards without a timeline need their original rows.
-                    item.fields.get("timeline")?.as_array()?.first()?;
-                    item.related
-                        .iter()
-                        .rev()
-                        .find(|h| {
-                            h.kind == store::Kind::Observation
-                                && !conversation::duplicates_note(&h.text, &manual)
-                        })
-                        .map(|h| h.text.as_str())
-                })
-                .unwrap_or_default();
+                        .unwrap_or(&item.detail)
+                } else {
+                    ""
+                }
+            });
             let mut shown = vec![hint_key(&item.title)];
             let open = conversation::open(item);
             if matches!(group, Covered)
@@ -1026,13 +1016,14 @@ impl Desktop {
                             .questions
                             .iter()
                             .any(|q| q.sources.iter().any(|v| v["turn_id"] == fact.turn_id)))
-                    || fact.kind == store::Kind::Observation && !summary.is_empty()
+                    || fact.kind == store::Kind::Observation && stored_summary.is_some()
                 {
                     continue;
                 }
                 shown.push(hint_key(&fact.text));
                 let fact_row = row()
                     .id(format!("topic-fact-{n}-{i}"))
+                    .aria_label(fact.text.clone())
                     .test_support()
                     .gap_1()
                     .items_start()
@@ -1070,13 +1061,7 @@ impl Desktop {
                 facts.push((fact.kind == store::Kind::Issue, block));
             }
             let issue_count = facts.iter().filter(|(issue, _)| *issue).count();
-            if issue_count > 1
-                && item
-                    .fields
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            {
+            if issue_count > 1 && stored_summary.is_some() {
                 let mut issues = Vec::new();
                 for (issue, block) in facts {
                     if issue {
