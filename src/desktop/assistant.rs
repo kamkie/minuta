@@ -75,6 +75,18 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
         .collect()
 }
 
+/// Live questions and updates must use the same visible transcript. Keep
+/// physical slots for cursor comparisons when a mute covers part of a row.
+pub(super) fn agent_turns(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
+    let mut document = turns(text, rows, 0);
+    for (turn, row) in document.iter_mut().zip(rows) {
+        if row.private_audio {
+            *turn = json!({"hidden":true,"turn_id":row.turn_id,"index":turn["index"]});
+        }
+    }
+    document
+}
+
 fn corrected_guidance(
     guidance: &mut Value,
     i: usize,
@@ -833,6 +845,9 @@ impl Desktop {
         if self.session.failed.contains(&"memory") {
             return tr("Failed", "Błąd").into();
         }
+        if self.agent().is_some_and(crate::quality::Agent::delayed) {
+            return tr("Live updates delayed", "Opóźnione aktualizacje na żywo").into();
+        }
         if self.session.retry_analysis_at.is_some() {
             return tr("Retrying", "Ponawiam").into();
         }
@@ -935,6 +950,9 @@ impl Desktop {
         let mut mode = None;
         let mut suggest = false;
         if self.session.finishing {
+            if let Some(agent) = self.agent() {
+                agent.suspend_recovery(true);
+            }
             // The last corrections belong into the final update.
             if self.analysis_enabled() && self.drive_editor(w, cx) {
                 return;
@@ -944,7 +962,9 @@ impl Desktop {
                 .drafts
                 .listener
                 .as_ref()
-                .is_some_and(|l| l.take_pending());
+                .is_some_and(|l| l.take_pending())
+                || self.session.retry_analysis_at.is_some()
+                    && self.agent().is_some_and(crate::quality::Agent::draining);
             if audio_due {
                 self.session.refresh_board = true;
             }
@@ -1104,13 +1124,20 @@ impl Desktop {
                 delta.review_at = None;
                 self.session.note_due = Some(ms);
             }
+            let (backoff, retry) = self
+                .agent()
+                .map(|agent| agent.automatic_update(Instant::now()))
+                .unwrap_or_default();
+            if backoff && !self.session.hint_requested && !self.session.refresh_board {
+                return;
+            }
             let note_due = self.session.note_due.is_some_and(|at| ms >= at);
             if self.streams.contains_key("memory")
                 || self.session.failed.contains(&"memory")
                 || self
                     .session
                     .retry_analysis_at
-                    .is_some_and(|at| Instant::now() < at)
+                    .is_some_and(|at| Instant::now() < at || self.waiting_for_speech())
             {
                 return;
             }
@@ -1120,12 +1147,14 @@ impl Desktop {
                 && due
                 && (self.has_meeting_speech() || self.session.hint_requested && !no_preview);
             let settling = !adaptive && self.session.hint_due.is_some_and(|at| ms < at);
-            let analyze = self.session.retry_analysis_at.is_some()
+            let analyze = retry
+                || self.session.retry_analysis_at.is_some()
                 || (self.prefs.auto_notes || automatic || self.session.drafts.listener.is_some())
                     && (changed && !settling || note_due);
             // Coalesce passive narration. Local speech and direct questions clear
             // this deadline at commit. A new caption never pushes it further out.
-            if (suggest || analyze)
+            if !retry
+                && (suggest || analyze)
                 && ((!adaptive && self.batch_listening(ms, note_due))
                     || self.editor_busy(ms)
                     || adaptive && changed && !note_due && self.collect_speech(w, cx))
@@ -1382,6 +1411,11 @@ impl Desktop {
         }
         let snapshot = self.transcript.clone();
         let refreshing = self.session.refresh_board;
+        // Audio can need another pass even with the text cursor at the end.
+        // Its wake-up is independent of the working note's review clock.
+        let draining =
+            mode == "memory" && self.agent().is_some_and(crate::quality::Agent::draining);
+        let pending_work = draining || self.session.note_due.is_some();
         let explicit_live_request = !self.session.finishing
             && (mode == "final" || refreshing || self.session.hint_requested);
         let replay = self
@@ -1424,7 +1458,7 @@ impl Desktop {
                     let rows = &self.turns[..cursor.len()];
                     batch = turns(&snapshot, rows, first.saturating_sub(12));
                 }
-            } else if first == cursor.len() && self.session.note_due.is_none() && !suggest {
+            } else if first == cursor.len() && !pending_work && !suggest {
                 self.last_analysis = snapshot.clone();
                 return Ok(());
             }
@@ -1463,7 +1497,7 @@ impl Desktop {
                 self.session.urgent = false;
                 self.session.deferred_question = false;
             }
-            if hints.is_none() && first == cursor.len() && self.session.note_due.is_none() {
+            if hints.is_none() && first == cursor.len() && !pending_work {
                 self.last_analysis = snapshot;
                 return Ok(());
             }
@@ -1593,8 +1627,9 @@ impl Desktop {
             }
         }
         let review_note = mode == "final"
-            || self.session.finishing
-            || refreshing
+            || self.session.finishing && !draining
+            || refreshing && !self.session.finishing
+            || draining && self.agent().is_some_and(crate::quality::Agent::delayed)
             || replay.is_some()
             || self.session.note_due.is_some();
         if mode == "memory" {
@@ -1610,7 +1645,7 @@ impl Desktop {
         let model = if mode == "ask" && self.agent_questions() {
             extra.listener = self.question_listener(&id);
             if self.recording {
-                extra.turns = turns(&sent.snapshot, &sent.rows, 0);
+                extra.turns = agent_turns(&sent.snapshot, &sent.rows);
             }
             extra.meeting_context = self.get("context", cx);
             self.question_model(cx)
@@ -2503,7 +2538,7 @@ impl Desktop {
                 }
                 if mode == "memory"
                     && matches!(error, crate::notes::Failure::Transient(_))
-                    && (self.retry_analysis("transient_error", run.as_ref(), cx)
+                    && (self.retry_analysis("transient_error", &sent, run.as_ref(), cx)
                         || self.retry_last_clips())
                 {
                     return;
@@ -2643,9 +2678,33 @@ impl Desktop {
         self.session.recheck_retried = false;
         false
     }
+    fn waiting_for_speech(&self) -> bool {
+        let Some(after) = self
+            .session
+            .drafts
+            .agent
+            .as_ref()
+            .and_then(|a| a.retry_after_turn)
+        else {
+            return false;
+        };
+        !self
+            .turns
+            .iter()
+            .zip(self.lines.iter())
+            .rev()
+            .any(|(row, line)| {
+                row.turn_id > after
+                    && !row.hidden()
+                    && !row.private_audio
+                    && !live::muted_line(line)
+            })
+    }
+
     fn retry_analysis(
         &mut self,
         reason: &'static str,
+        sent: &Sent,
         run: Option<&hints::HintRun>,
         cx: &App,
     ) -> bool {
@@ -2654,10 +2713,49 @@ impl Desktop {
         } else {
             self.session.socket.invalidate(reason);
         }
-        self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
+        let previous_mode = reason == "transient_error"
+            && self
+                .session
+                .drafts
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.previous_audio_request == Some(sent.tag.request_id));
+        if !previous_mode {
+            self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
+        }
         self.session.retry_analysis_at = None;
-        if !self.recording || self.session.finishing || self.session.analysis_misses >= 3 {
+        if !self.recording || self.session.finishing {
             return false;
+        }
+        let misses = self.session.analysis_misses;
+        let recoverable = reason == "transient_error"
+            && self.prefs.agent_audio == agent::AgentAudio::Single
+            && self.agent().is_some();
+        let speech = sent.first < sent.cursor.len()
+            || self.agent().is_some_and(crate::quality::Agent::draining);
+        let (delay, wait_for_speech) = match misses {
+            // Restore the old request's intent below without spending a
+            // retry or delaying the first update in the new mode.
+            _ if previous_mode => (0, false),
+            1 => (5, false),
+            2 => (10, false),
+            _ if !recoverable => return false,
+            // End timer retries for a quiet note review without disabling
+            // live updates when someone speaks again.
+            _ if !speech => (0, true),
+            3 => (30, false),
+            4 => (60, false),
+            _ => (120, true),
+        };
+        if let Some(agent) = &mut self.session.drafts.agent {
+            // Count captions that arrived during the failed turn.
+            agent.retry_after_turn = wait_for_speech.then(|| {
+                sent.rows
+                    .iter()
+                    .map(|r| r.turn_id)
+                    .max()
+                    .unwrap_or_default()
+            });
         }
         let now = self.ms();
         if let Some(run) = run {
@@ -2692,8 +2790,7 @@ impl Desktop {
         self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes
             || agent_batch.is_some_and(|batch| batch.refreshing);
         self.schedule_missed_notes();
-        self.session.retry_analysis_at =
-            Some(Instant::now() + Duration::from_secs(u64::from(self.session.analysis_misses) * 5));
+        self.session.retry_analysis_at = Some(Instant::now() + Duration::from_secs(delay));
         true
     }
 
@@ -2786,7 +2883,7 @@ impl Desktop {
                     if !self.finish_recheck(&sent, true) {
                         self.message = e;
                     }
-                } else if !self.retry_analysis("invalid_reply", run.as_ref(), cx) {
+                } else if !self.retry_analysis("invalid_reply", &sent, run.as_ref(), cx) {
                     self.session.failed.push(mode);
                     self.message = e;
                 }

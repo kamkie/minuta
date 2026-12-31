@@ -463,6 +463,7 @@ pub(super) struct Connection {
     tail: bool,
     /// The last settlement recorded usage.
     pub metered: bool,
+    compacted: bool,
     /// Tokens the thread held after its latest response.
     context: u64,
     unbilled: Option<Charge>,
@@ -492,6 +493,7 @@ impl Connection {
             turn: None,
             tail: false,
             metered: false,
+            compacted: false,
             context: 0,
             unbilled: None,
             _cwd: cwd,
@@ -526,16 +528,29 @@ impl Connection {
         self.turn.as_deref()
     }
 
+    /// Include notifications that arrived between turns, including while
+    /// waiting for the interrupt or the final usage report.
+    pub fn take_compaction(&mut self) -> bool {
+        if !self.started {
+            while let Ok(event) = self.events.try_recv() {
+                self.meter(&event);
+            }
+        }
+        std::mem::take(&mut self.compacted)
+    }
+
     // Each report covers one model response. Price them separately, because a
     // long turn must not look like one long-context request.
     fn meter(&mut self, event: &Event) {
-        #[cfg(test)]
         if event.params["threadId"] == self.thread
             && (event.method == "thread/compacted"
                 || event.method == "item/completed"
                     && event.params["item"]["type"] == "contextCompaction")
         {
+            self.compacted = true;
+            #[cfg(test)]
             let turn = event.params["turnId"].as_str().or(self.turn.as_deref());
+            #[cfg(test)]
             self.shared.record(
                 json!({"event":"compaction","task":self.mode,"method":event.method,
                 "thread":self.thread,"turn":turn,"item":event.params["item"]["id"]}),

@@ -4,7 +4,7 @@ use super::{
     agent_tools::{self, Engine, Meeting},
     *,
 };
-use crate::quality::{Listener, LiveInterruption, ToolCall, ToolSource};
+use crate::quality::{DrainReview, Listener, LiveInterruption, ToolCall, ToolSource};
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -192,7 +192,14 @@ impl Desktop {
             ms: 0,
         };
         let state = if agent {
-            delta.engine.briefing(&mut meeting)
+            let mut state = delta.engine.briefing(&mut meeting);
+            if self
+                .agent()
+                .is_some_and(crate::quality::Agent::recovery_pending)
+            {
+                state["note"] = delta.engine.note.state(true);
+            }
+            state
         } else {
             delta.engine.header(&mut meeting)
         };
@@ -200,7 +207,7 @@ impl Desktop {
         self.session.drafts.delta = Some(delta);
         Some(if agent {
             // Stays local. The session knows which captions its thread lacks.
-            json!({"state":state,"document":assistant::turns(&self.transcript, &self.turns, 0)})
+            json!({"state":state,"document":assistant::agent_turns(&self.transcript, &self.turns)})
         } else {
             json!({"state":state,"edited_turns":edited})
         })
@@ -243,12 +250,40 @@ impl Desktop {
             let Some(w) = window else { return closed() };
             return self.execute_command_ops(&call.arguments, w, cx);
         }
-        if command && call.tool == "command_state" {
+        if command && call.tool == "command_state"
+            || source == ToolSource::Update && call.tool == "agent_state" && self.agent().is_some()
+        {
             let Some(mut delta) = self.orientation() else {
                 return closed();
             };
             if let Some(live) = &self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
+            }
+            if call.arguments["background"] == true {
+                let visible = delta["document"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t["hidden"] != true && t["muted"] != true)
+                    .filter_map(|t| t["turn_id"].as_u64())
+                    .collect::<std::collections::BTreeSet<_>>();
+                for (row, topic) in delta["state"]["topics"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .zip(&self.topics.topics)
+                {
+                    row["summary"] = json!(topic.fields.get("summary"));
+                    row["facts"] = topic
+                        .related
+                        .iter()
+                        .filter(|h| h.kind != store::Kind::Question && visible.contains(&h.turn_id))
+                        .map(|h| {
+                            json!({"entry_id":h.entry_id,"kind":h.kind,"text":h.text,
+                                "turn_id":h.turn_id,"owner":h.owner,"deadline":h.deadline})
+                        })
+                        .collect();
+                }
             }
             return delta;
         }
@@ -435,6 +470,9 @@ impl Desktop {
             .agent()
             .and_then(crate::quality::Agent::take_interruption);
         let answered = self.agent().map(crate::quality::Agent::covered);
+        let drain_review = self
+            .agent()
+            .and_then(crate::quality::Agent::take_drain_review);
         let now = self.ms();
         let end = rows.len();
         let Some(delta) = &mut self.session.drafts.delta else {
@@ -451,8 +489,12 @@ impl Desktop {
                 LiveInterruption::Skipped => {
                     delta.review_at = None;
                     delta.retry_available = false;
+                    delta.skipped.extend(ids);
                 }
-                LiveInterruption::NoReply => {
+                LiveInterruption::NoReply { pending } => {
+                    if !pending {
+                        delta.skipped.extend(ids);
+                    }
                     // A timed-out board turn keeps the existing deadline.
                     // A timed-out review uses the same budget as a refusal.
                     if !delta.defer_note
@@ -464,10 +506,25 @@ impl Desktop {
                     }
                 }
             }
-            delta.skipped.extend(ids);
             return;
         }
         // A successful review can also return an empty note_ops array.
+        match drain_review {
+            Some(DrainReview::Complete) => {
+                delta.defer_note = false;
+                delta.review_at = None;
+            }
+            Some(DrainReview::Rejected)
+                if self.recording && !self.session.stopping && !self.session.finishing =>
+            {
+                // The last clips can change a note after their text was
+                // covered. Give that review one retry even during silence.
+                delta.defer_note = true;
+                delta.retry_available = true;
+                delta.retry_review(now);
+            }
+            _ => {}
+        }
         if !delta.defer_note {
             delta.retry_available = false;
         }

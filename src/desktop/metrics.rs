@@ -683,6 +683,11 @@ impl Desktop {
             (format!("{updating} · {elapsed} s"), c.primary)
         } else if self.session.failed.contains(&"memory") {
             (tr("Update failed", "Błąd aktualizacji").into(), c.danger)
+        } else if !self.paused && self.agent().is_some_and(crate::quality::Agent::delayed) {
+            (
+                tr("Live updates delayed", "Opóźnione aktualizacje na żywo").into(),
+                c.warning,
+            )
         } else if self.session.retry_analysis_at.is_some() {
             (tr("Retrying", "Ponawiam").into(), c.warning)
         } else if self.paused {

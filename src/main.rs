@@ -1191,12 +1191,14 @@ async fn assist(
             serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
         );
         if let Some(listener) = &request.extra.listener {
-            let incomplete = listener.as_agent().is_some()
-                && request
-                    .extra
-                    .delta
-                    .as_ref()
-                    .is_some_and(|delta| !quality::Agent::missing_layers(delta).is_empty());
+            let incomplete = listener.as_agent().is_some_and(|agent| {
+                agent.recovery_pending()
+                    || request
+                        .extra
+                        .delta
+                        .as_ref()
+                        .is_some_and(|delta| !quality::Agent::missing_layers(delta).is_empty())
+            });
             if !doc.transcript.is_empty() || seed.is_empty() || incomplete {
                 let current = store::document(&dir)?;
                 let mut material = serde_json::json!({
@@ -1238,6 +1240,23 @@ async fn assist(
                         ));
                     }
                 }
+            }
+            // A complete text draft can bypass reconciliation even when the
+            // last attempts to deliver its clips failed.
+            if let (Some(agent), Some(delta)) = (listener.as_agent(), &request.extra.delta) {
+                agent.check_final_audio(app, &dir, &id, delta).await;
+            }
+            if listener
+                .as_agent()
+                .is_some_and(quality::Agent::recovery_pending)
+                && let Some(session) = listener.session()
+            {
+                let warning = crate::i18n::tr(
+                    "Astra analysis is incomplete. Some audio or note updates may be missing. Check the saved transcript.",
+                    "Analiza Astry jest niepełna. Może brakować części weryfikacji nagrania lub zmian notatki. Sprawdź zapisany transkrypt.",
+                );
+                session.notify(warning.into());
+                seed.push_str(&format!("\n\n> {warning}\n"));
             }
             let suggested_title = notes::take_title(&mut seed);
             let _guard = app.billing.lock().unwrap();

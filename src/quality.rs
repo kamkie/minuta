@@ -21,8 +21,8 @@ mod astra_delta;
 mod listener;
 pub use astra::{read_clip, reinterpret_astra, rolling::Rolling};
 pub use astra_agent::{
-    Activity, Agent, AgentAudio, AgentOptions, Command, Config as AgentConfig, LiveInterruption,
-    thread_name,
+    Activity, Agent, AgentAudio, AgentOptions, Command, Config as AgentConfig, DrainReview,
+    LiveInterruption, thread_name,
 };
 pub use astra_agent_rpc::{AgentKind, Function, NamespaceTool, ToolCall, ToolSpec, WebSearch};
 pub use astra_codex::review_login;

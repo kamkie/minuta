@@ -44,6 +44,11 @@ struct Editor {
 #[derive(Default)]
 pub(super) struct AgentLive {
     staging: bool,
+    // At most one memory request can still be running in the old mode.
+    pub(super) previous_audio_request: Option<u64>,
+    // After repeated transport failures, a timer alone cannot spend more
+    // quota on the same captions. The next eligible turn can wake the queue.
+    pub(super) retry_after_turn: Option<u64>,
     // Dropping the sender releases a final hint that arrived before the
     // desktop processed the steer acknowledgment.
     pub(super) steering: Option<tokio::sync::watch::Sender<()>>,
@@ -800,6 +805,8 @@ impl Desktop {
             return false;
         }
         self.session.stop_retried = true;
+        // The text cursor may already be at the end of a partial audio drain.
+        self.session.refresh_board = true;
         self.last_analysis.clear();
         true
     }
@@ -936,9 +943,22 @@ impl Desktop {
                 self.refresh_agent_options(None, w, cx);
             }
             A::AgentAudio(arg) if self.agent_settings_enabled() => {
+                let previous = self.prefs.agent_audio;
                 self.prefs.agent_audio =
                     serde_json::from_value(json!(arg)).map_err(|e| e.to_string())?;
                 self.persist(cx)?;
+                if previous != self.prefs.agent_audio
+                    && let Some(agent) = &mut self.session.drafts.agent
+                {
+                    self.session.analysis_misses = 0;
+                    agent.previous_audio_request =
+                        self.session.active.get("memory").map(|tag| tag.request_id);
+                    agent.retry_after_turn = None;
+                    // Retry pending work immediately in the new mode.
+                    if let Some(at) = &mut self.session.retry_analysis_at {
+                        *at = Instant::now();
+                    }
+                }
                 self.refresh_agent_options(None, w, cx);
             }
             A::SkipTurn | A::StopAnswer => {

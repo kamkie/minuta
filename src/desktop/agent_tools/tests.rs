@@ -949,6 +949,71 @@ fn delta_stale_patch_cannot_restore_a_deleted_section() {
 }
 
 #[test]
+fn self_anchor_keeps_the_existing_section_in_its_current_layer_and_position() {
+    let mut live = Live::new(TALK);
+    let detail = |id: &str, text: &str, after: Option<&str>| {
+        let mut op = section(id, text);
+        op["layer"] = json!("details");
+        op["after_section_id"] = json!(after);
+        op
+    };
+    let first = note(
+        &mut live,
+        0,
+        json!([
+            section("overview", "Lunch."),
+            detail("order", "Quantity.", None),
+            detail("rice", "Supplier.", None),
+            detail("cost", "Price.", None)
+        ]),
+    );
+    let base = first["new_rev"].as_u64().unwrap();
+    let moved = note(
+        &mut live,
+        base,
+        json!([detail("cost", "Price.", Some("order"))]),
+    );
+    assert_eq!(
+        moved["detail_section_ids"],
+        json!(["order", "cost", "rice"])
+    );
+    // The order changed after this writer's read. A content-only edit
+    // need not overwrite it or conflict with it.
+    let revised = note(
+        &mut live,
+        base,
+        json!([detail("cost", "00:09 · Ada quoted $30.", Some(" cost "))]),
+    );
+    assert_eq!(revised["status"], "ok", "{revised}");
+    assert_eq!(revised["results"][0]["created"], false);
+    assert_eq!(revised["detail_section_ids"], moved["detail_section_ids"]);
+    let rev = revised["new_rev"].as_u64().unwrap();
+    let mixed = note(
+        &mut live,
+        rev,
+        json!([
+            detail("order", "00:01 · Ada confirmed.", Some("order")),
+            detail("new", "New.", Some("new")),
+            detail("overview", "Wrong layer.", Some("overview")),
+            detail("cost", "Wrong layer.", Some("overview")),
+            detail("cost", "Missing.", Some("unknown"))
+        ]),
+    );
+    assert_eq!(mixed["status"], "partial", "{mixed}");
+    assert_eq!(
+        statuses(&mixed),
+        ["ok", "invalid", "invalid", "invalid", "invalid"]
+    );
+    for i in 1..=4 {
+        assert_eq!(mixed["results"][i]["code"], "unknown_section");
+    }
+    assert_eq!(mixed["detail_section_ids"], moved["detail_section_ids"]);
+    let summary = live.engine.note.summary();
+    let (_, details) = crate::store::note_parts(&summary);
+    assert!(details.contains("Ada confirmed.") && details.contains("Ada quoted $30."));
+}
+
+#[test]
 fn delta_moving_a_section_is_a_revision_of_its_own() {
     let mut live = Live::new(TALK);
     let first = note(
