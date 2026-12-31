@@ -102,6 +102,59 @@ fn check_joined_quotes(cx: &mut gpui_kit::TestAppContext, source: u64) {
 }
 
 #[gpui_kit::test]
+fn replacement_hint_accepts_its_own_saved_background_correction(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) =
+        record_with_persistence(cx, AgentAudio::Single, false);
+    capture(&dir);
+    let mut old = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
+    let script = f.rt.spawn(async move {
+        old.temporary_or_resume(false).await;
+        old.speech("first", &[1, 2, 3]).await;
+        old.answer("first", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        assert!(old.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        let p = next.speech("replacement", &[]).await;
+        assert!(message(&p).contains("Meeting background"));
+        assert!(message(&p).contains("Ben brings the rice"));
+        next.answer(
+            "replacement",
+            &update(delivery_fields(3, "Beth brings the rice")),
+            200,
+        )
+        .await;
+        assert!(next.receive().await.is_none());
+    });
+    spin(&f);
+    f.rt.block_on(agent.replace_on_reconnect(client));
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        v.click(A::AgentSearch("live".into()), w, cx)
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        v.session.refresh_board = true;
+        v.session.hint_requested = true;
+        v.request("memory", w, cx).unwrap();
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert!(v.transcript.contains("Beth brings"));
+        assert_eq!(v.topics.topics[0].questions[0].state, AnswerState::Answered);
+        assert_eq!(visible(v), ["Confirm the pickup time"]);
+        assert!(!v.session.hint_requested);
+        v.automate(Duration::ZERO, w, cx);
+        assert!(!v.streams.contains_key("memory"));
+    });
+    assert_eq!(agent.listened(), [1, 2, 3].into());
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn answers_use_saved_corrections_without_losing_sibling_operations(
     cx: &mut gpui_kit::TestAppContext,
 ) {

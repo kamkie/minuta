@@ -160,6 +160,8 @@ struct Watched {
     sources: Vec<PathBuf>,
     // Captions the thread contains.
     shown: Versions,
+    // Saved corrections from this reply, only while applying its hint call.
+    hint_edits: Versions,
     // A private command can see pending captions without advancing coverage.
     command_sources: Versions,
     // Versions connected by consecutive spelling-only edits of one caption.
@@ -239,6 +241,14 @@ pub struct Watch {
     state: std::sync::Mutex<Watched>,
 }
 
+struct HintEdits<'a>(&'a Watch);
+
+impl Drop for HintEdits<'_> {
+    fn drop(&mut self) {
+        self.0.lock().hint_edits.clear();
+    }
+}
+
 impl Watch {
     #[cfg(test)]
     pub(super) fn replay_batch(&self) -> Value {
@@ -251,6 +261,45 @@ impl Watch {
 
     fn lock(&self) -> MutexGuard<'_, Watched> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hint_edits(&self, own: &Versions) -> HintEdits<'_> {
+        self.lock().hint_edits.clone_from(own);
+        HintEdits(self)
+    }
+
+    /// During streaming, asked includes accepted steers. Before applying the
+    /// final operations those versions move into shown. A replacement thread
+    /// also receives already covered captions as background.
+    fn hint_source_current(&self, id: u64, text: &str, command: bool) -> Option<bool> {
+        let state = self.lock();
+        let expected = if command {
+            state.command_sources.get(&id).copied()
+        } else {
+            state
+                .asked
+                .iter()
+                .find(|t| t["turn_id"] == id)
+                .map(version)
+                .or_else(|| {
+                    state
+                        .shown
+                        .get(&id)
+                        .or_else(|| state.covered.get(&id))
+                        .copied()
+                })
+        };
+        let prior = expected?.wording;
+        let current = wording(text);
+        if !command && let Some(saved) = state.hint_edits.get(&id) {
+            return Some(saved.wording == current);
+        }
+        Some(
+            prior == current
+                || state.spelling.get(&id).is_some_and(|versions| {
+                    versions.contains(&prior) && versions.contains(&current)
+                }),
+        )
     }
 
     fn doing(&self, activity: Option<Activity>) {
@@ -1187,35 +1236,8 @@ impl Agent {
         state.controls.is_some() && !state.cancelled && !state.answering && !state.steered
     }
 
-    /// During streaming, asked includes accepted steers. Before applying the
-    /// final operations those versions move into shown. A replacement thread
-    /// also receives already covered captions as background.
     pub fn hint_source_current(&self, id: u64, text: &str, command: bool) -> Option<bool> {
-        let state = self.watch.lock();
-        let expected = if command {
-            state.command_sources.get(&id).copied()
-        } else {
-            state
-                .asked
-                .iter()
-                .find(|t| t["turn_id"] == id)
-                .map(version)
-                .or_else(|| {
-                    state
-                        .shown
-                        .get(&id)
-                        .or_else(|| state.covered.get(&id))
-                        .copied()
-                })
-        };
-        let prior = expected?.wording;
-        let current = wording(text);
-        Some(
-            prior == current
-                || state.spelling.get(&id).is_some_and(|versions| {
-                    versions.contains(&prior) && versions.contains(&current)
-                }),
-        )
+        self.watch.hint_source_current(id, text, command)
     }
 
     pub fn editor_change(&self, id: u64, old: &str, new: &str, spelling: bool) {
@@ -1820,8 +1842,7 @@ impl Agent {
             ("transcript_ops", "transcript_patch", "transcript_rev"),
             ("note_ops", "note_patch", "note_rev"),
         ];
-        let early = !command && !separate && correct_before_board(update, delta);
-        if early {
+        if !command && !separate && correct_before_board(update, delta) {
             fields[1..=3].rotate_right(1);
         }
         for (field, tool, revision) in fields {
@@ -1850,23 +1871,17 @@ impl Agent {
                 reply: sender,
             };
             let closed = || refused(crate::i18n::tr("Recording ended.", "Nagranie zakończone."));
+            // A replacement may know a covered caption only as background.
+            // Check this reply's saved versions without advancing delivery.
+            // Dropping the request future also clears the temporary versions.
+            let _edits =
+                (field == "hint_ops" && !own.is_empty()).then(|| self.watch.hint_edits(&own));
             self.shared.calls.send(request).map_err(|_| closed())?;
             let receipt = timeout(APPLY_LIMIT, answer)
                 .await
                 .map_err(|_| transport(astra_codex::deadline()))?
                 .map_err(|_| closed())?;
             own.extend(versions(&spoken(receipt.get("captions"))));
-            if early && field == "transcript_ops" && !own.is_empty() {
-                // A hint in this reply can already rely on its own saved edit.
-                // Only advance versions already shown to this thread. Coverage
-                // still waits for the entire reply to finish.
-                let mut watched = self.watch.lock();
-                for (id, version) in &own {
-                    if let Some(shown) = watched.shown.get_mut(id) {
-                        *shown = *version;
-                    }
-                }
-            }
             if field == "note_ops" {
                 self.watch.lock().note_status =
                     Some(receipt["status"].as_str().unwrap_or("error").to_owned());
@@ -3016,6 +3031,33 @@ fn meeting_files(dir: &Path, generated: Option<&str>) -> String {
     .filter_map(|(path, label)| Some((path.filter(|p| p.is_file())?, label)))
     .map(|(path, label)| format!("- `{}`{label}\n", path.display()))
     .collect::<String>()
+}
+
+#[test]
+fn reply_hint_edits_leave_delivery_and_stale_sources_alone() {
+    let watch = Watch::default();
+    let turn = |text| version(&json!({"text":text}));
+    let old = turn("before");
+    let saved = turn("after");
+    {
+        let mut state = watch.lock();
+        state.covered.insert(1, old);
+        state.shown.insert(2, old);
+        state.command_sources.insert(1, old);
+    }
+    {
+        let _edits = watch.hint_edits(&Versions::from([(1, saved), (3, saved)]));
+        assert_eq!(watch.hint_source_current(1, "after", false), Some(true));
+        assert_eq!(watch.hint_source_current(1, "manual", false), Some(false));
+        assert_eq!(watch.hint_source_current(1, "before", false), Some(false));
+        assert_eq!(watch.hint_source_current(2, "after", false), Some(false));
+        assert_eq!(watch.hint_source_current(3, "after", false), None);
+        assert_eq!(watch.hint_source_current(1, "after", true), Some(false));
+        let state = watch.lock();
+        assert!(!state.shown.contains_key(&1));
+        assert!(state.covered.get(&1) == Some(&old));
+    }
+    assert_eq!(watch.hint_source_current(1, "after", false), Some(false));
 }
 
 #[test]
