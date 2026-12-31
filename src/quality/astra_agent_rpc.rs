@@ -112,10 +112,40 @@ pub struct Event {
 
 pub type Events = mpsc::UnboundedReceiver<Event>;
 
-struct Request {
-    method: &'static str,
-    params: Value,
-    reply: Option<oneshot::Sender<Result<Value>>>,
+enum Request {
+    Call {
+        method: &'static str,
+        params: Value,
+        reply: Option<oneshot::Sender<Result<Value>>>,
+    },
+    EndResume {
+        thread: String,
+        outcome: ResumeOutcome,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ResumeOutcome {
+    Abandoned,
+    TimedOut,
+    Accepted,
+}
+
+// Keep the claim through verification, including the gap between a successful
+// oneshot send and the caller polling the response.
+struct ResumeGuard<'a> {
+    rpc: &'a Rpc,
+    thread: &'a str,
+    outcome: ResumeOutcome,
+}
+
+impl Drop for ResumeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.rpc.requests.send(Request::EndResume {
+            thread: self.thread.to_owned(),
+            outcome: self.outcome,
+        });
+    }
 }
 
 pub struct Rpc {
@@ -356,7 +386,7 @@ impl Rpc {
     ) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         self.requests
-            .send(Request {
+            .send(Request::Call {
                 method,
                 params,
                 reply: Some(reply),
@@ -384,7 +414,7 @@ impl Rpc {
         )
         .await?;
         self.requests
-            .send(Request {
+            .send(Request::Call {
                 method: "initialized",
                 params: json!({}),
                 reply: None,
@@ -573,10 +603,15 @@ impl Rpc {
             }
         };
 
+        let mut claim = resume.map(|thread| ResumeGuard {
+            rpc: self,
+            thread,
+            outcome: ResumeOutcome::Abandoned,
+        });
         let response = match self.call_with_timeout(method, params, limit).await {
             Err(Fault::Timeout) => {
-                if let Some(id) = resume {
-                    let _ = self.unsubscribe(id).await;
+                if let Some(claim) = &mut claim {
+                    claim.outcome = ResumeOutcome::TimedOut;
                 }
                 return Err(Fault::Timeout);
             }
@@ -601,11 +636,18 @@ impl Rpc {
         }
         .await;
         match verified {
-            Ok(thread) => Ok(thread),
+            Ok(thread) => {
+                if let Some(claim) = &mut claim {
+                    claim.outcome = ResumeOutcome::Accepted;
+                }
+                Ok(thread)
+            }
             Err(cause) => {
                 // Preserve the persisted thread and its ID for recovery, even
                 // when the server also fails to release our subscription.
-                let _ = self.unsubscribe(&id).await;
+                if resume.is_none() {
+                    let _ = self.unsubscribe(&id).await;
+                }
                 Err(Fault::Verification {
                     thread_id: id,
                     cause: Box::new(cause),

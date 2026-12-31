@@ -321,9 +321,9 @@ async fn resume_rename_update_inject_and_delete() {
             let p = peer.respond("thread/resume", started(&cwd)).await;
             if id == "a" {
                 peer.mcp().await;
-            } else {
-                peer.unsubscribe().await;
             }
+            // The mismatched reply for b names the active owner a. Its next
+            // request must be the settings update, never an unsubscribe.
             assert_eq!(
                 p,
                 json!({"threadId":id,"excludeTurns":true,"serviceTier":"fast","model":"astra","modelProvider":"openai",
@@ -1023,16 +1023,148 @@ async fn timed_out_resume_releases_its_known_subscription() {
     let (rpc, _, mut peer, _) = connect(WAIT);
     let cwd = std::env::current_dir().unwrap();
     let options = options(&cwd);
-    let (result, _) = tokio::join!(
+    let (result, request) = tokio::join!(
         rpc.open_thread(&options, None, Some("a"), Duration::from_millis(50)),
         async {
             peer.config(&cwd).await;
             let request = peer.request("thread/resume").await;
             assert_eq!(request["params"]["threadId"], "a");
             peer.unsubscribe().await;
+            request
         }
     );
     assert_eq!(result, Err(Fault::Timeout));
+    // The first unsubscribe could have reached the server before it resumed.
+    peer.send(json!({"id":request["id"],"result":started(&cwd)}))
+        .await;
+    peer.unsubscribe().await;
+}
+
+async fn cancel_resume(rpc: &Rpc, peer: &mut Peer, cwd: &Path) -> Value {
+    let options = options(cwd);
+    tokio::select! {
+        request = async {
+            peer.config(cwd).await;
+            peer.request("thread/resume").await
+        } => request["id"].clone(),
+        result = rpc.resume("a", &options) => panic!("unexpected early result {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cancelled_resume_releases_only_a_late_success_after_pruning() {
+    for success in [true, false] {
+        let (rpc, mut events, mut peer, _) = connect(WAIT);
+        let cwd = std::env::current_dir().unwrap();
+        let id = cancel_resume(&rpc, &mut peer, &cwd).await;
+        let (result, _) = tokio::join!(rpc.set_name("b", "Other"), async {
+            let other = peer.request("thread/name/set").await;
+            if success {
+                peer.send(json!({"id":id,"result":started(&cwd)})).await;
+                peer.unsubscribe().await;
+            } else {
+                peer.send(json!({"id":id,"error":{"code":-32600,"message":"active writer"}}))
+                    .await;
+            }
+            peer.send(json!({"id":other["id"],"result":{}})).await;
+        });
+        result.unwrap();
+        peer.send(json!({"method":"warning","params":{}})).await;
+        event(&mut events, "warning").await;
+        let (result, _) = tokio::join!(
+            rpc.set_name("b", "Again"),
+            peer.respond("thread/name/set", json!({}))
+        );
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelled_resume_defers_to_a_same_thread_retry() {
+    for (old_first, retry_ok) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (rpc, mut events, mut peer, _) = connect(WAIT);
+        let cwd = std::env::current_dir().unwrap();
+        let options = options(&cwd);
+        let old = cancel_resume(&rpc, &mut peer, &cwd).await;
+        let late = json!({"id":old,"result":started(&cwd)});
+        let (result, _) = tokio::join!(rpc.resume("a", &options), async {
+            peer.config(&cwd).await;
+            let retry = peer.request("thread/resume").await;
+            if old_first {
+                peer.send(late.clone()).await;
+            }
+            if retry_ok {
+                peer.send(json!({"id":retry["id"],"result":started(&cwd)}))
+                    .await;
+                peer.mcp().await;
+            } else {
+                peer.send(
+                    json!({"id":retry["id"],"error":{"code":-32600,"message":"active writer"}}),
+                )
+                .await;
+            }
+        });
+        if !old_first {
+            peer.send(late).await;
+        }
+        if retry_ok {
+            assert_eq!(result.unwrap().id, "a");
+            peer.send(json!({"method":"warning","params":{}})).await;
+            event(&mut events, "warning").await;
+            let (result, _) = tokio::join!(
+                rpc.set_name("a", "Owned"),
+                peer.respond("thread/name/set", json!({}))
+            );
+            result.unwrap();
+        } else {
+            assert_eq!(result, Err(Fault::ActiveWriter));
+            peer.unsubscribe().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_resume_leaves_a_started_writer_and_its_usage_intact() {
+    let (rpc, mut events, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    let (thread, _) = tokio::join!(rpc.start_thread(&options, None), async {
+        peer.config(&cwd).await;
+        peer.respond("thread/start", started(&cwd)).await;
+        peer.mcp().await;
+    });
+    assert_eq!(thread.unwrap().id, "a");
+    let old = cancel_resume(&rpc, &mut peer, &cwd).await;
+    peer.send(json!({"id":old,"result":started(&cwd)})).await;
+    peer.send(usage_event("local", 480, 120)).await;
+    let usage = event(&mut events, "thread/tokenUsage/updated").await;
+    assert_eq!(usage.usage_delta.unwrap()["totalTokens"], 480);
+    let (result, _) = tokio::join!(
+        rpc.set_name("a", "Owned"),
+        peer.respond("thread/name/set", json!({}))
+    );
+    result.unwrap();
+    let (result, _) = tokio::join!(rpc.unsubscribe("a"), peer.unsubscribe());
+    result.unwrap();
+    let next = cancel_resume(&rpc, &mut peer, &cwd).await;
+    peer.send(json!({"id":next,"result":started(&cwd)})).await;
+    peer.unsubscribe().await;
+}
+
+#[tokio::test]
+async fn cancelling_resume_during_verification_releases_the_writer() {
+    let (rpc, _, mut peer, _) = connect(WAIT);
+    let cwd = std::env::current_dir().unwrap();
+    let options = options(&cwd);
+    tokio::select! {
+        _ = async {
+            peer.config(&cwd).await;
+            peer.respond("thread/resume", started(&cwd)).await;
+            peer.request("mcpServerStatus/list").await;
+        } => {},
+        result = rpc.resume("a", &options) => panic!("unexpected early result {result:?}"),
+    }
+    peer.unsubscribe().await;
 }
 
 #[tokio::test]
