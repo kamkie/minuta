@@ -3434,6 +3434,154 @@ fn stalled_audio_stop_after_one_compacted_timeout_reattaches_once(
 }
 
 #[gpui_kit::test]
+fn transient_audio_recovery_survives_three_failures_and_still_drains_at_stop(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for action in ["quiet", "speech", "stop", "refresh", "outage", "quota"] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        let mut old = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let mut next = peer(stream);
+        let failures = if matches!(action, "outage" | "stop") {
+            5
+        } else {
+            3
+        };
+        let script = f.rt.spawn(async move {
+            old.temporary_or_resume(false).await;
+            old.speech("late", &[1]).await;
+            old.miss_deadline("late", 100).await;
+            old.speech("again", if action == "stop" { &[2, 3] } else { &[2] })
+                .await;
+            old.miss_deadline("again", 200).await;
+            assert!(old.receive().await.is_none());
+            next.temporary_or_resume(false).await;
+            for attempt in 1..=failures {
+                let request = next.receive().await.unwrap();
+                assert_eq!(request["method"], "turn/start");
+                assert_eq!(
+                    clips(&request["params"]),
+                    if action == "stop" {
+                        vec![1, 2, 3]
+                    } else {
+                        vec![1, 2]
+                    }
+                );
+                let code = if action == "quota" && attempt == 3 {
+                    "usageLimitExceeded"
+                } else {
+                    "serverOverloaded"
+                };
+                next.send(
+                    json!({"id":request["id"],"error":{"code":-32001,"message":"offline",
+                    "data":{"codexErrorInfo":code}}}),
+                )
+                .await;
+            }
+            if action != "quota" {
+                let ids: &[u64] = if matches!(action, "refresh" | "quiet") {
+                    &[1, 2]
+                } else {
+                    &[1, 2, 3]
+                };
+                let p = next.speech("recovered", ids).await;
+                assert!(message(&p).contains("Who brings the rice?"));
+                next.answer(
+                    "recovered",
+                    &update(json!({"note_ops":complete_note()})),
+                    100,
+                )
+                .await;
+            }
+            assert!(next.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        for count in [1, if action == "stop" { 3 } else { 2 }] {
+            act(&f, cx, |v, _, cx| reveal(v, count, cx));
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        for (i, delay) in [5, 10, 30, 60, 120].into_iter().take(failures).enumerate() {
+            let before = std::time::Instant::now();
+            act(&f, cx, |v, w, cx| {
+                if i > 0 {
+                    v.session.retry_analysis_at = Some(before);
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.contains_key("memory"), "{action} attempt {i}");
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, w, cx| {
+                if action == "quota" && i == 2 {
+                    assert!(v.session.failed.contains(&"memory"));
+                    assert!(v.session.retry_analysis_at.is_none());
+                } else {
+                    assert_eq!(v.hint_status(cx), "Live updates delayed");
+                    assert!(
+                        !v.session.failed.contains(&"memory"),
+                        "{action} failure {}: {}",
+                        i + 1,
+                        v.message
+                    );
+                    assert!(
+                        v.session.retry_analysis_at.unwrap() >= before + Duration::from_secs(delay)
+                    );
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.is_empty());
+            });
+        }
+        if failures == 5 {
+            act(&f, cx, |v, w, cx| {
+                v.session.retry_analysis_at = Some(std::time::Instant::now());
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.is_empty(), "silence exhausted the retry budget");
+            });
+        }
+        match action {
+            "stop" => stop(&f, cx),
+            "refresh" => act(&f, cx, |v, w, cx| v.click(A::Summary, w, cx)),
+            _ => act(&f, cx, |v, w, cx| {
+                if action == "outage" {
+                    let mut rows = TranscriptTurn::legacy(TALK);
+                    rows[2].private_audio = true;
+                    v.update_captions(TALK.into(), rows, cx);
+                    v.automate(Duration::ZERO, w, cx);
+                    assert!(v.streams.is_empty(), "private speech woke the queue");
+                }
+                if action != "quiet" {
+                    reveal(v, 3, cx);
+                }
+                if action != "quota" {
+                    v.session.retry_analysis_at = Some(std::time::Instant::now());
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert_eq!(v.streams.contains_key("memory"), action != "quota");
+            }),
+        }
+        f.until(cx, idle);
+        if action != "quota" {
+            assert_eq!(
+                agent.listened().len(),
+                if matches!(action, "refresh" | "quiet") {
+                    2
+                } else {
+                    3
+                },
+                "{action}"
+            );
+            assert!(!agent.delayed());
+            act(&f, cx, |v, _, _| assert_eq!(v.session.analysis_misses, 0));
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn stalled_audio_final_text_alone_warns_and_preserves_partial_work(
     cx: &mut gpui_kit::TestAppContext,
 ) {

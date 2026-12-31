@@ -962,7 +962,9 @@ impl Desktop {
                 .drafts
                 .listener
                 .as_ref()
-                .is_some_and(|l| l.take_pending());
+                .is_some_and(|l| l.take_pending())
+                || self.session.retry_analysis_at.is_some()
+                    && self.agent().is_some_and(crate::quality::Agent::draining);
             if audio_due {
                 self.session.refresh_board = true;
             }
@@ -1135,7 +1137,7 @@ impl Desktop {
                 || self
                     .session
                     .retry_analysis_at
-                    .is_some_and(|at| Instant::now() < at)
+                    .is_some_and(|at| Instant::now() < at || self.waiting_for_speech())
             {
                 return;
             }
@@ -2536,7 +2538,7 @@ impl Desktop {
                 }
                 if mode == "memory"
                     && matches!(error, crate::notes::Failure::Transient(_))
-                    && (self.retry_analysis("transient_error", run.as_ref(), cx)
+                    && (self.retry_analysis("transient_error", &sent, run.as_ref(), cx)
                         || self.retry_last_clips())
                 {
                     return;
@@ -2676,9 +2678,33 @@ impl Desktop {
         self.session.recheck_retried = false;
         false
     }
+    fn waiting_for_speech(&self) -> bool {
+        let Some(after) = self
+            .session
+            .drafts
+            .agent
+            .as_ref()
+            .and_then(|a| a.retry_after_turn)
+        else {
+            return false;
+        };
+        !self
+            .turns
+            .iter()
+            .zip(self.lines.iter())
+            .rev()
+            .any(|(row, line)| {
+                row.turn_id > after
+                    && !row.hidden()
+                    && !row.private_audio
+                    && !live::muted_line(line)
+            })
+    }
+
     fn retry_analysis(
         &mut self,
         reason: &'static str,
+        sent: &Sent,
         run: Option<&hints::HintRun>,
         cx: &App,
     ) -> bool {
@@ -2689,8 +2715,31 @@ impl Desktop {
         }
         self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
         self.session.retry_analysis_at = None;
-        if !self.recording || self.session.finishing || self.session.analysis_misses >= 3 {
+        if !self.recording || self.session.finishing {
             return false;
+        }
+        let misses = self.session.analysis_misses;
+        let speech = reason == "transient_error"
+            && self.prefs.agent_audio == agent::AgentAudio::Single
+            && self
+                .agent()
+                .is_some_and(|a| a.draining() || sent.first < sent.cursor.len());
+        let delay = match misses {
+            1 => 5,
+            2 => 10,
+            _ if !speech => return false,
+            3 => 30,
+            4 => 60,
+            _ => 120,
+        };
+        if let Some(agent) = &mut self.session.drafts.agent {
+            agent.retry_after_turn = (misses >= 5).then(|| {
+                sent.rows
+                    .iter()
+                    .map(|r| r.turn_id)
+                    .max()
+                    .unwrap_or_default()
+            });
         }
         let now = self.ms();
         if let Some(run) = run {
@@ -2725,8 +2774,7 @@ impl Desktop {
         self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes
             || agent_batch.is_some_and(|batch| batch.refreshing);
         self.schedule_missed_notes();
-        self.session.retry_analysis_at =
-            Some(Instant::now() + Duration::from_secs(u64::from(self.session.analysis_misses) * 5));
+        self.session.retry_analysis_at = Some(Instant::now() + Duration::from_secs(delay));
         true
     }
 
@@ -2819,7 +2867,7 @@ impl Desktop {
                     if !self.finish_recheck(&sent, true) {
                         self.message = e;
                     }
-                } else if !self.retry_analysis("invalid_reply", run.as_ref(), cx) {
+                } else if !self.retry_analysis("invalid_reply", &sent, run.as_ref(), cx) {
                     self.session.failed.push(mode);
                     self.message = e;
                 }
