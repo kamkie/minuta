@@ -3,6 +3,7 @@ use gpui_kit::component::{checkbox::Checkbox, switch::Switch};
 /// One height for every button in the recording bar.
 pub(super) const DECK_BUTTON: f32 = 28.;
 pub(super) const RAIL_WIDTH: f32 = 40.;
+const RAIL_BUTTON_WIDTH: f32 = 35.;
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
@@ -23,6 +24,12 @@ pub(super) fn icon(id: Glyph, size: f32, cx: &App) -> Svg {
         .text_color(cx.theme().muted_foreground)
         .size(px(size))
         .flex_shrink_0()
+}
+fn icon_button(button: Button, glyph: Glyph, active: bool, cx: &App) -> Button {
+    button
+        .w(px(RAIL_BUTTON_WIDTH))
+        .p_0()
+        .child(icon(glyph, 20., cx).when(active, |i| i.text_color(cx.theme().colors.primary)))
 }
 pub(super) fn disclosure(expanded: bool, cx: &App) -> Svg {
     let glyph = if expanded {
@@ -418,13 +425,11 @@ impl Desktop {
             .py(px(6.));
         for (action, glyph, label, active) in top {
             let enabled = self.ui.can_toggle_pane(&action, analysis);
+            let control = self.control_in("rail/", action, t(label), active, enabled, cx);
             rail = rail.child(
-                self.control_in("rail/", action, t(label), active, enabled, cx)
-                    .w(px(35.))
+                icon_button(control, glyph, active, cx)
                     .h(px(button))
-                    .mb(px(gap))
-                    .p_0()
-                    .child(icon(glyph, 20., cx).text_color(color(active))),
+                    .mb(px(gap)),
             );
         }
         rail = rail
@@ -481,7 +486,7 @@ impl Desktop {
             }
             rail = rail.child(
                 self.control_in("rail/", action, panels::name(page), active, true, cx)
-                    .w(px(35.))
+                    .w(px(RAIL_BUTTON_WIDTH))
                     .h(px(button + if labels { length } else { 0. }))
                     .mt(px(gap))
                     .p_0()
@@ -550,13 +555,7 @@ impl Desktop {
     }
     /// Both themes, or only the other one where space is short.
     pub(super) fn theme_switch(&self, both: bool, cx: &Context<Self>) -> Div {
-        let c = cx.theme().colors;
-        let mut themes = row()
-            .flex_shrink_0()
-            .border_1()
-            .border_color(c.border)
-            .rounded_lg()
-            .p_1();
+        let mut themes = row().flex_shrink_0().gap(px(3.));
         for (id, glyph, name, active) in [
             (
                 A::Theme(true),
@@ -574,16 +573,8 @@ impl Desktop {
         .into_iter()
         .filter(|(.., active)| both || !active)
         {
-            themes = themes.child(
-                self.control(id, t(name), active, true, cx)
-                    .size(px(25.))
-                    .p_0()
-                    .child(icon(glyph, 16., cx).text_color(if active {
-                        c.primary
-                    } else {
-                        c.muted_foreground
-                    })),
-            );
+            let control = self.control(id, t(name), active, true, cx);
+            themes = themes.child(icon_button(control, glyph, active, cx).h(px(32.)));
         }
         themes
     }

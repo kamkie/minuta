@@ -1421,6 +1421,52 @@ fn vocabulary_and_provider_models(cx: &mut TestAppContext) {
     });
 }
 #[gpui_kit::test]
+fn theme_buttons_match_the_rail_and_switch_by_mouse_and_keyboard(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.sidebar = false;
+            crate::i18n::set_ui_language("en");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let sun = w.find("Theme(true)");
+        let moon = w.find("Theme(false)");
+        let rail = w.find("rail/Panel(Topics)").bounds();
+        assert_eq!(sun.label(), Some("Light theme"));
+        assert_eq!(moon.label(), Some("Dark theme"));
+        assert_eq!(sun.bounds().size, moon.bounds().size);
+        assert_eq!(sun.bounds().size.width, rail.size.width);
+        assert!(sun.bounds().size.height >= px(30.));
+        assert!(sun.bounds().right() < moon.bounds().left());
+        assert!(moon.bounds().right() < rail.left());
+
+        w.click("Theme(true)", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("Theme(true)").checked(), Some(true));
+        assert_eq!(w.find("Theme(false)").checked(), Some(false));
+        // GPUI buttons leave keyboard focus where it was on a mouse click.
+        w.blur(cx);
+        for _ in 0..5 {
+            w.focus_next(cx);
+            w.render_frame(cx);
+            if w.find("Theme(true)").focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(w.find("Theme(true)").focused(), Some(true));
+        w.focus_next(cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("Theme(false)").focused(), Some(true));
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("Theme(true)").checked(), Some(false));
+        assert_eq!(w.find("Theme(false)").checked(), Some(true));
+        assert_eq!(entity.read(cx).prefs.light, Some(false));
+    });
+}
+
+#[gpui_kit::test]
 fn clean_live_toolbar_in_both_languages(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     for width in [600., 760., 960., 1250.] {
@@ -1447,6 +1493,12 @@ fn clean_live_toolbar_in_both_languages(cx: &mut TestAppContext) {
                 assert!(title.bounds().left() >= copy.bounds().right());
                 assert!(title.bounds().size.width >= px(150.));
                 assert!(title.bounds().right() <= w.find("Theme(true)").bounds().left());
+                assert_eq!(w.find("Theme(true)").label(), Some(super::t("Light theme")));
+                assert_eq!(w.find("Theme(false)").label(), Some(super::t("Dark theme")));
+                assert!(
+                    w.find("Theme(false)").bounds().right()
+                        <= w.find("rail/HideTranscript").bounds().left()
+                );
                 for id in [
                     "toolbar/Panel(Ask)",
                     "toolbar/Toggle(Metrics)",
