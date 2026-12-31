@@ -57,6 +57,7 @@ def load_fixture(path):
         raise ValueError("Expected v1 with nonempty spans")
     spans = fixture["spans"]
     ids, speakers, meetings = set(), {}, {}
+    source_splits, wav_splits = {}, {}
     for s in spans:
         for key in ("id", "speaker", "meeting", "wav"):
             if not isinstance(s.get(key), str) or not s[key].strip():
@@ -71,6 +72,16 @@ def load_fixture(path):
         group = (s["split"], s["kind"])
         if meetings.setdefault(s["meeting"], group) != group:
             raise ValueError(f"{s['id']}: meeting crosses groups")
+        # A crop can have its own replay ID and file. Bind both meeting IDs
+        # to the same split, even if the original appears later in the list.
+        source = s.get("source", {})
+        if s["kind"] == "cropped" or "source" in s:
+            if (not isinstance(source, dict) or not isinstance(source.get("meeting"), str)
+                    or not source["meeting"].strip()):
+                raise ValueError(f"{s['id']}: expected source.meeting")
+        for meeting in (s["meeting"], source.get("meeting", s["meeting"])):
+            if source_splits.setdefault(meeting, s["split"]) != s["split"]:
+                raise ValueError(f"{s['id']}: source meeting crosses splits")
         s.setdefault("origin_ms", 0)
         s.setdefault("track", 0)
         if (s["channel"] not in ("mic", "system")
@@ -96,7 +107,10 @@ def load_fixture(path):
         for speaker in s.get("word_speakers", []):
             if speakers.setdefault(speaker, s["split"]) != s["split"]:
                 raise ValueError(f"{s['id']}: word speaker crosses splits")
-        s["wav"] = str((Path(path).parent / s["wav"]).resolve())
+        wav = (Path(path).parent / s["wav"]).resolve()
+        if wav_splits.setdefault(wav, s["split"]) != s["split"]:
+            raise ValueError(f"{s['id']}: WAV crosses splits")
+        s["wav"] = str(wav)
     spans.sort(key=lambda s: (s["meeting"], s["start_ms"], s["channel"], s["id"]))
     last = {}
     for s in spans:
@@ -166,18 +180,24 @@ def errors(reference, hypothesis):
     return costs[-1]
 
 
-def word_score(span, prediction, start, end):
+def usable(row, partial):
+    return "words" in row or ("text" in row and (not partial or not tokens(row["text"])))
+
+
+def word_score(span, prediction, start, end, support=None):
     """A clipped row requires word onset times on both sides, unless empty."""
     counts = Counter(rows=1)
     ref = transcript(span, start, end)
     hyp = transcript(prediction, start, end)
     partial = start > span["start_ms"] or end < span["end_ms"]
     counts["partial"] = int(partial)
-    if ref is None or (partial and ref and "words" not in span):
+    if not usable(span, partial):
         counts["reference_unavailable"] = 1
-    elif hyp is None or (partial and hyp and "words" not in prediction):
+    elif not usable(prediction, partial):
         counts["prediction_unavailable"] = 1
         counts["unscored_words"] = len(ref)
+    elif support is not None and (span["id"], partial) not in support:
+        counts.update(excluded=1, excluded_words=len(ref))
     else:
         counts.update(scored=1, words=len(ref), errors=errors(ref, hyp),
                       exact=int(ref == hyp), omissions=int(bool(ref) and not hyp))
@@ -203,9 +223,10 @@ def predictions_by_id(spans, predictions):
     return found
 
 
-def events(rows, found):
+def events(rows, found, support=None):
     """Evaluate in meeting order before grouping so a speaker change retains context."""
     previous = None
+    previous_reference = None
     changes = [i for i, s in enumerate(rows) if "switch_from" in s]
     limits = dict(zip(changes, changes[1:] + [len(rows)]))
     for i, s in enumerate(rows):
@@ -217,21 +238,31 @@ def events(rows, found):
                          abstentions=int("language" in p and label is None),
                          decisions=int(label is not None))
         if clear:
+            if previous_reference is not None:
+                if "switch_from" in s:
+                    counts["contradictory_switches"] = int(s["switch_from"] != previous_reference)
+                elif target != previous_reference:
+                    counts["unmarked_transitions"] = 1
+            previous_reference = target
             counts.update(labeled=int("language" in p), decided=int(label is not None),
                           correct=int(label == target))
             if s.get("first_reply"):
                 counts.update(first_replies=1, reply_labeled=int("language" in p),
                               reply_correct=int(label == target))
         if clear and label is not None:
-            if "switch_from" not in s and label != target and label != previous:
+            # A fixture may start at the switch with no earlier detector output.
+            if label != target and label != (previous or s.get("switch_from")):
                 counts["false_switches"] += 1
             previous = label
-        first = Counter()
+        first, first_target = Counter(), Counter()
         delay = None
         if "switch_from" in s:
             counts.update(switches=1)
             start = s["start_ms"]
             stop = start + 3000
+            limit = limits[i]
+            cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
+            target_stop = min(stop, cutoff)
             # Include both channels and any simultaneous speech already in progress.
             j = i
             while j and rows[j-1]["start_ms"] > start - 8000:
@@ -239,33 +270,31 @@ def events(rows, found):
             while j < len(rows) and rows[j]["start_ms"] < stop:
                 other = rows[j]
                 if other["end_ms"] > start:
-                    first.update(word_score(other, found.get(other["id"], {}), start, stop))
+                    result = found.get(other["id"], {})
+                    window = word_score(other, result, start, stop, support)
+                    first.update(window)
+                    if other["language"] == target and max(start, other["start_ms"]) < target_stop:
+                        if target_stop < stop:
+                            window = word_score(other, result, start, target_stop, support)
+                        first_target.update(window)
                 j += 1
-            # The next annotated change ends the opportunity to catch this one.
-            limit = limits[i]
-            cutoff = rows[limit]["start_ms"] if limit < len(rows) else float("inf")
-            detected = False
+            # Grade labels on the target exchange independently of when they arrived.
+            hits = []
             for j in range(i, limit):
                 other = rows[j]
                 result = found.get(other["id"], {})
-                if other["language"] != target or result.get("language") != target:
-                    continue
-                if result.get("detected_ms", 0) > cutoff:
-                    counts["late"] += 1
-                    continue
-                if j == i:
-                    counts["immediate"] += 1
-                if "detected_ms" in result:
-                    elapsed = result["detected_ms"] - start
-                    delay = elapsed if delay is None else min(delay, elapsed)
-                elif not detected:
-                    # A later timestamp cannot stand in for an untimed first decision.
-                    detected = True
-                    break
-                detected = True
-            counts["missed"] = int(not detected)
-        words = word_score(s, p, s["start_ms"], s["end_ms"])
-        yield s, counts, words, first, delay
+                if other["language"] == target and result.get("language") == target:
+                    hits.append(result.get("detected_ms"))
+            counts.update(immediate=int(label == target), missed=int(not hits))
+            if hits:
+                if hits[0] is None:
+                    counts["untimed"] = 1
+                else:
+                    arrival = min(t for t in hits if t is not None)
+                    delay = arrival - start
+                    counts["late" if arrival > cutoff else "on_time"] = 1
+        words = word_score(s, p, s["start_ms"], s["end_ms"], support)
+        yield s, counts, words, first, first_target, delay
 
 
 def ratio(n, d):
@@ -273,13 +302,14 @@ def ratio(n, d):
 
 
 def summarize(samples, has_language):
-    counts, words, first = Counter(), Counter(), Counter()
+    counts, words, first, first_target = Counter(), Counter(), Counter(), Counter()
     delays = []
     last = {}
-    for span, observation, full, window, delay in samples:
+    for span, observation, full, window, target_window, delay in samples:
         counts.update(observation)
         words.update(full)
         first.update(window)
+        first_target.update(target_window)
         if delay is not None:
             delays.append(delay)
         # Concurrent channels contribute one interval of wall-clock exposure.
@@ -289,14 +319,16 @@ def summarize(samples, has_language):
             counts["exposure_ms"] += max(0, span["end_ms"] - max(end, span["start_ms"]))
             last[meeting] = max(end, span["end_ms"])
     for key in ("spans clear labeled decisions decided correct abstentions unavailable missing_prediction "
-                "switches immediate missed late first_replies reply_labeled reply_correct false_switches exposure_ms").split():
+                "switches immediate missed untimed on_time late first_replies reply_labeled reply_correct "
+                "false_switches exposure_ms unmarked_transitions contradictory_switches").split():
         counts.setdefault(key, 0)
     if not has_language:
-        for key in ("correct", "immediate", "missed", "late", "reply_correct", "false_switches"):
+        for key in ("correct", "immediate", "missed", "untimed", "on_time", "late", "reply_correct", "false_switches"):
             counts[key] = None
-    for group in (words, first):
+    for group in (words, first, first_target):
         for key in ("rows", "scored", "words", "errors", "exact", "omissions", "reference_unavailable",
-                    "prediction_unavailable", "unscored_words", "partial", "partial_unscored"):
+                    "prediction_unavailable", "unscored_words", "partial", "partial_unscored",
+                    "excluded", "excluded_words"):
             group.setdefault(key, 0)
         group["wer"] = ratio(group["errors"], group["words"])
     return {
@@ -304,20 +336,33 @@ def summarize(samples, has_language):
         "coverage": ratio(counts["decided"], counts["clear"]) if has_language else None,
         "reply_success": ratio(counts["reply_correct"], counts["first_replies"]) if has_language else None,
         "false_per_hour": ratio(counts["false_switches"] * 3600000, counts["exposure_ms"]) if has_language else None,
-        "detection_delays_ms": delays, "full": words, "first_3s": first,
+        "detection_delays_ms": delays, "full": words, "first_3s": first, "first_3s_target": first_target,
     }
 
 
 def score(spans, predictions):
-    found = predictions_by_id(spans, predictions)
-    has_language = any("language" in p for p in predictions)
+    return grouped_scores(spans, predictions_by_id(spans, predictions))
+
+
+def common_support(spans, arms):
+    """Compare prediction lists on identical scorable words in every window."""
+    indexed = {name: predictions_by_id(spans, rows) for name, rows in arms.items()}
+    # Each window uses the same reference bounds across arms. A transcript can
+    # support a full intersection but lack the word times needed for a clip.
+    support = {(s["id"], partial) for s in spans for partial in (False, True)
+               if all(usable(found.get(s["id"], {}), partial) for found in indexed.values())}
+    return {name: grouped_scores(spans, found, support) for name, found in indexed.items()}
+
+
+def grouped_scores(spans, found, support=None):
+    has_language = any("language" in p for p in found.values())
     meetings = defaultdict(list)
     for s in spans:
         meetings[s["meeting"]].append(s)
     groups = defaultdict(lambda: defaultdict(list))
     for rows in meetings.values():
         pl_only = all(s["language"] in ("pl", "silence") for s in rows)
-        for event in events(rows, found):
+        for event in events(rows, found, support):
             s = event[0]
             facets = groups[s["split"], s["kind"]]
             duration = s["end_ms"] - s["start_ms"]
@@ -439,10 +484,18 @@ def live_alignment(span, text):
         return "bypass"
     if "activity" not in span:
         return "unknown"
-    activity = Counter()
+    changes = defaultdict(Counter)
     for a, b, speaker in span["activity"]:
-        activity[speaker] += b - a
-    return "candidate" if sum(ms >= 320 for ms in activity.values()) > 1 else "bypass"
+        changes[a][speaker] += 1
+        changes[b][speaker] -= 1
+    active, exclusive = Counter(), Counter()
+    last = 0
+    for boundary in sorted(changes):
+        if len(active) == 1:
+            exclusive[next(iter(active))] += boundary - last
+        active += changes[boundary]  # Counter drops speakers whose last interval just ended.
+        last = boundary
+    return "candidate" if sum(ms >= 320 for ms in exclusive.values()) > 1 else "bypass"
 
 
 def auto(spans, home, languages):

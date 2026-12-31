@@ -85,6 +85,20 @@ class Fixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "speaker occurs in both splits"):
             fixture(mixed, span("x", 0, 500, meeting="n", speaker="b", split="tune"))
 
+    def test_crop_and_original_share_a_split_even_across_distinct_files(self):
+        a = span("a", 0, 500, kind="cropped", meeting="m1-c1", source={"meeting": "m1"})
+        b = span("b", 0, 500, wav="other.wav", meeting="m1", speaker="b", split="tune")
+        with self.assertRaisesRegex(ValueError, "source meeting crosses splits"):
+            fixture(a.copy(), b.copy())
+        with self.assertRaisesRegex(ValueError, "source meeting crosses splits"):
+            fixture(b | dict(kind="cropped", meeting="m1-c2", source={"meeting": "m1"}), a.copy())
+        with self.assertRaisesRegex(ValueError, "WAV crosses splits"):
+            fixture(a.copy(), b | dict(meeting="m2", wav="./speech.wav"))
+        with self.assertRaisesRegex(ValueError, "source.meeting"):
+            fixture(span("x", 0, 500, kind="cropped"))
+        rows = fixture(a.copy(), b | dict(split="eval"))
+        self.assertEqual(len(rows), 2)
+
     def test_reject_leakage_duplicates_and_bad_times(self):
         a = span("a", 0, 8000, tags=["boundary"])
         for b in [span("a", 8000, 8300), span("b", 7999, 8300), span("b", 8000, 16001),
@@ -99,6 +113,18 @@ class Fixture(unittest.TestCase):
 
 
 class Scoring(unittest.TestCase):
+    def test_reference_warnings_preserve_explicit_switches_and_reset_per_meeting(self):
+        rows = fixture(span("p", 0, 1000), span("m", 100, 200, "mixed", channel="mic"),
+                       span("q", 500, 1500, "en", channel="mic"), span("s", 1500, 1700, "silence"),
+                       span("r", 1700, 2400, switch_from="de"), span("n", 0, 500, "en", meeting="n"))
+        groups = replay.score(rows, [])["eval/synthetic"]
+        self.assertEqual(groups["all"]["switches"], 1)
+        self.assertEqual(groups["all"]["unmarked_transitions"], 1)
+        self.assertEqual(groups["all"]["contradictory_switches"], 1)
+        self.assertEqual(groups["channel/mic"]["unmarked_transitions"], 1)
+        self.assertEqual(groups["direction/de-pl"]["contradictory_switches"], 1)
+        self.assertEqual(groups["meeting/n"]["unmarked_transitions"], 0)
+
     def test_first_reply_delay_abstention_and_word_cutoff(self):
         rows = fixture(
             span("q", 7500, 8000, "en", switch_from="pl", text="When?", channel="mic"),
@@ -139,7 +165,8 @@ class Scoring(unittest.TestCase):
         rows = fixture(span("a", 0, 500, tags=["technical"]),
                        span("b", 300, 1000, channel="mic", speaker="b", tags=["overlap"]),
                        span("c", 1000, 1500), span("d", 1500, 2000),
-                       span("e", 0, 500, meeting="n"), span("f", 0, 500, meeting="o", kind="cropped"),
+                       span("e", 0, 500, meeting="n"),
+                       span("f", 0, 500, meeting="o", kind="cropped", source={"meeting": "m"}),
                        span("g", 0, 500, meeting="r", kind="natural"))
         predictions = [dict(id=key, language="pl" if key == "c" else "en") for key in "abcdefg"]
         results = replay.score(rows, predictions)
@@ -149,6 +176,81 @@ class Scoring(unittest.TestCase):
         self.assertEqual(groups["pl_only"]["false_switches"], 3)
         self.assertEqual(groups["meeting/m"]["false_per_hour"], 3600)
         self.assertEqual(groups["tag/overlap"]["spans"], 1)
+
+    def test_third_language_entry_at_switch_is_false_once_even_if_corrected(self):
+        rows = fixture(span("p", 0, 1000), span("q", 1000, 1500, "en", switch_from="pl"),
+                       span("r", 1500, 2000, "en"))
+        for onset, reply, false, missed in [("de", "de", 1, 1), ("de", "en", 1, 0), ("pl", "pl", 0, 1)]:
+            predictions = [dict(id="p", language="pl"), dict(id="q", language=onset),
+                           dict(id="r", language=reply)]
+            report = replay.score(rows, predictions)["eval/synthetic"]
+            self.assertEqual(report["all"]["false_switches"], false)
+            self.assertEqual(report["direction/pl-en"]["false_switches"], false)
+            self.assertEqual(report["all"]["missed"], missed)
+        report = replay.score(rows[1:], predictions[1:])["eval/synthetic"]["all"]
+        self.assertEqual(report["false_switches"], 0)
+
+    def test_target_window_keeps_next_exchange_errors_out_of_switch_direction(self):
+        rows = fixture(span("q", 1000, 1500, "en", switch_from="pl", text="What happened?"),
+                       span("a", 1500, 2000, "en", text="Nothing."),
+                       span("p", 2000, 4000, switch_from="en", text="Dziś mamy nowe dane."))
+        results = [dict(id="q", text="What happened?"), dict(id="a", text="Nothing."), dict(id="p", text="")]
+        groups = replay.score(rows, results)["eval/synthetic"]
+        english = groups["direction/pl-en"]
+        self.assertEqual(english["first_3s"]["wer"], 4/7)
+        self.assertEqual(english["first_3s_target"]["words"], 3)
+        self.assertEqual(english["first_3s_target"]["errors"], 0)
+        self.assertEqual(groups["direction/en-pl"]["first_3s_target"]["errors"], 4)
+
+    def test_target_window_clips_overlap_and_ignores_other_languages(self):
+        rows = fixture(span("q", 0, 2000, "en", switch_from="pl",
+                            words=[["First", 0, 500], ["second", 1000, 1400]]),
+                       span("d", 300, 600, "de", channel="mic", text="Ja"),
+                       span("p", 1000, 1500, switch_from="en", channel="mic", text="Tak"))
+        predictions = [dict(id="q", words=[["First", 10, 450], ["wrong", 1000, 1430]]),
+                       dict(id="d", text=""), dict(id="p", text="")]
+        report = replay.score(rows, predictions)["eval/synthetic"]["direction/pl-en"]
+        self.assertEqual(report["first_3s"]["wer"], 3/4)
+        self.assertEqual(report["first_3s_target"]["words"], 1)
+        self.assertEqual(report["first_3s_target"]["errors"], 0)
+
+    def test_common_support_matches_intersections_instead_of_entire_spans(self):
+        rows = fixture(span("q", 0, 1000, "en", switch_from="pl", text="When?"),
+                       span("p", 1000, 4000, switch_from="en",
+                            words=[["Tak", 1100, 1300], ["już", 3300, 3600]]))
+        question = dict(id="q", text="When?")
+        arms = {"empty": [question, dict(id="p", text="")],
+                "untimed": [dict(id="p", text="Tak już."), question],
+                "timed": [question, dict(id="p", words=rows[1]["words"])]}
+        reports = replay.common_support(rows, arms)
+        for name, report in reports.items():
+            groups = report["eval/synthetic"]
+            window = groups["direction/pl-en"]["first_3s"]
+            self.assertEqual((window["rows"], window["scored"], window["words"]), (2, 1, 1))
+            self.assertEqual(window["excluded"], int(name != "untimed"))
+            self.assertEqual(window["partial_unscored"], 1)
+            self.assertEqual(groups["direction/en-pl"]["first_3s"]["words"], 2)
+            self.assertEqual(groups["all"]["full"]["words"], 3)
+            self.assertEqual(groups["all"]["first_3s_target"]["words"], 3)
+        self.assertEqual(reports["empty"]["eval/synthetic"]["all"]["first_3s"]["errors"], 2)
+
+    def test_common_support_excludes_missing_rows_and_five_second_cutoffs(self):
+        rows = fixture(span("a", 0, 5000, "en", switch_from="pl",
+                            words=[["Sure.", 0, 400], ["Yes.", 3200, 3700]]),
+                       span("b", 5000, 5500, "en", text="Okay."))
+        arms = {"auto": [dict(id="a", text=""), dict(id="b", text="Okay.")],
+                "retry": [dict(id="a", text="Sure.")]}
+        reports = replay.common_support(rows, arms)
+        for report in reports.values():
+            group = report["eval/synthetic"]["all"]
+            self.assertEqual(group["full"]["scored"], 1)
+            self.assertEqual(group["full"]["words"], 2)
+            for key in ("first_3s", "first_3s_target"):
+                self.assertEqual(group[key]["scored"], 0)
+                self.assertIsNone(group[key]["wer"])
+        auto = reports["auto"]["eval/synthetic"]["all"]
+        self.assertEqual(auto["first_3s"]["excluded_words"], 1)
+        self.assertEqual(auto["full"]["excluded"], 1)
 
     def test_auto_missing_labels_and_untimed_partial_rows(self):
         rows = fixture(span("a", 0, 5000, "en", switch_from="pl", first_reply=True,
@@ -163,14 +265,29 @@ class Scoring(unittest.TestCase):
         self.assertEqual(report["first_3s"]["partial_unscored"], 1)
         self.assertEqual(report["first_3s"]["unscored_words"], 1)
 
-    def test_late_decision_cannot_rescue_previous_switch(self):
-        rows = fixture(span("a", 0, 500, "en", switch_from="pl"), span("b", 500, 1000, switch_from="en"))
-        results = [dict(id="a", language="en", detected_ms=800), dict(id="b", language="pl")]
-        report = replay.score(rows, results)["eval/synthetic"]["all"]
-        self.assertEqual((report["missed"], report["immediate"], report["late"]), (1, 1, 1))
+    def test_switch_hits_do_not_depend_on_reporting_latency(self):
+        rows = fixture(span("p", 0, 1000), span("d", 1000, 1500, "de", switch_from="pl"),
+                       span("b", 1500, 2500, switch_from="de"))
+        results = [dict(id=s["id"], language=s["language"]) for s in rows]
+        untimed = replay.score(rows, results)["eval/synthetic"]["all"]
+        timed = [p | dict(detected_ms=s["end_ms"] + 50) for p, s in zip(results, rows)]
+        measured = replay.score(rows, timed)["eval/synthetic"]["all"]
+        for report in (untimed, measured):
+            self.assertEqual((report["missed"], report["immediate"]), (0, 2))
+        self.assertEqual((untimed["untimed"], untimed["on_time"], untimed["late"]), (2, 0, 0))
+        self.assertEqual((measured["untimed"], measured["on_time"], measured["late"]), (0, 1, 1))
+        self.assertEqual(measured["detection_delays_ms"], [550, 1050])
 
 
 class Alignment(unittest.TestCase):
+    def test_only_exclusive_activity_counts_towards_live_splitting(self):
+        def alignment(*activity):
+            return replay.live_alignment(span("x", 0, 4000, activity=activity), "Yes. One moment.")
+
+        self.assertEqual(alignment([0, 3000, "a"], [1000, 1400, "b"]), "bypass")
+        self.assertEqual(alignment([0, 3000, "a"], [2900, 3100, "b"], [3000, 3319, "b"]), "bypass")
+        self.assertEqual(alignment([0, 3000, "a"], [2900, 3100, "b"], [3000, 3320, "b"]), "candidate")
+
     def test_sure_live_and_offline_contexts(self):
         choose = runpy.run_path(str(replay.ROOT / "src/nemotron.py"))["language_selector"]
         rows = [dict(id="opening", channel="system", text="Wróćmy do spotkania."),
