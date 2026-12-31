@@ -1643,9 +1643,6 @@ impl Agent {
         )
         .await
         .map_err(|e| state.failed(e, false))?;
-        // A voice command may have renewed the thread ahead of a scheduled
-        // timeout recovery. Keep the retry and its cooldown on this thread.
-        self.watch.lock().recovery.reconnect = false;
         rotation.record(app, id, state.connection().unwrap());
         Ok(true)
     }
@@ -2092,6 +2089,7 @@ impl Agent {
         // entry in audio_map.
         let spoken_command = clip.is_some();
         let mut audio_bytes = 0;
+        let mut renewed = false;
         let mut input = match &clip {
             Some(pcm) => {
                 let mut input = text(format!(
@@ -2100,7 +2098,8 @@ impl Agent {
                 ));
                 let wav = astra::clip_wav(pcm)?;
                 audio_bytes = wav.len();
-                self.rotate_audio(&mut state, app, dir, id, ("voice", audio_bytes), true)
+                renewed = self
+                    .rotate_audio(&mut state, app, dir, id, ("voice", audio_bytes), true)
                     .await?;
                 input.push(audio_input(wav));
                 input
@@ -2176,6 +2175,11 @@ impl Agent {
             }
             self.apply(&mut state, &turn, &update, &delta["state"], true)
                 .await?;
+            if renewed {
+                // A verified thread alone cannot resolve a stalled model.
+                // Keep the scheduled process restart until a reply applies.
+                self.watch.lock().recovery.reconnect = false;
+            }
             Ok(Commanded {
                 heard,
                 answer: update["answer"].as_str().map(str::to_owned),

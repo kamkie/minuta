@@ -4,6 +4,83 @@ use super::*;
 const CLIP: usize = 96_044;
 
 #[gpui_kit::test]
+fn voice_renewal_timeout_keeps_the_scheduled_process_restart(cx: &mut gpui_kit::TestAppContext) {
+    use crate::desktop::talk::{Destination, Spoken};
+    let (Recording { f, dir, context }, agent) =
+        record_with_persistence(cx, AgentAudio::Single, false);
+    capture(&dir);
+    agent.set_audio_budget(2 * CLIP);
+    let mut server = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
+    let script = f.rt.spawn(async move {
+        server.temporary_or_resume(false).await;
+        server.speech("first", &[1]).await;
+        server.miss_deadline("first", 100).await;
+        server.speech("second", &[2]).await;
+        server.miss_deadline("second", 200).await;
+        server.renew(false).await;
+        let p = server
+            .respond("turn/start", json!({"turn":{"id":"voice"}}))
+            .await;
+        assert_eq!(p["threadId"], "b");
+        assert_eq!(p["input"][1]["type"], "audio");
+        assert!(message(&p).contains("Recheck the folder instructions"));
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(46)).await;
+        tokio::time::resume();
+        let p = server.respond("turn/interrupt", json!({})).await;
+        assert_eq!(p["turnId"], "voice");
+        server.complete_on_b("voice", None).await;
+        assert!(server.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        let retry = next.speech("retry", &[1, 2]).await;
+        assert!(!message(&retry).contains("Private command"));
+        next.answer("retry", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        assert!(next.receive().await.is_none());
+    });
+    spin(&f);
+    f.rt.block_on(agent.replace_on_reconnect(client));
+    for count in 1..=2 {
+        act(&f, cx, |v, _, cx| reveal(v, count, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+    }
+    assert!(agent.delayed());
+    act(&f, cx, |v, w, cx| {
+        let target = v.voice_target(cx);
+        v.dispatch_spoken(
+            4_000,
+            Destination::Command,
+            Spoken::new("How many?".into(), Some(vec![500; 24_000])),
+            target,
+            w,
+            cx,
+        )
+        .unwrap();
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| v.automate(Duration::ZERO, w, cx));
+    f.until(cx, idle);
+    assert_eq!(f.rt.block_on(agent.reconnections()), 1);
+    assert_eq!(agent.listened(), [1, 2].into());
+    assert!(!agent.delayed());
+    assert!(
+        agent
+            .replay_events()
+            .iter()
+            .any(|(_, e)| e["event"] == "rotated"
+                && e["task"] == "voice"
+                && e["audio_bytes"] == 2 * CLIP
+                && e["next_bytes"] == 48_044)
+    );
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn injected_speech_and_voice_share_the_batch_budget(cx: &mut gpui_kit::TestAppContext) {
     use crate::desktop::talk::{Destination, Spoken};
     let (Recording { f, dir, context }, agent) =
