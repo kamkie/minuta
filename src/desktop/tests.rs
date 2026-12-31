@@ -4756,7 +4756,8 @@ fn conversation_content_is_model_classified() {
         "openai","claude","gemini","openai_key","gemini_key","claude_key","purpose","memory_model","hint_model","memory","hint","title","goal","goal_suggestion","context","pair","manual",
         "topic","speaker","edit","hint_filter","turn_id","text","correct","resegment","attribute","note","suggested_goal",
         "requested","priority","voice_request","interim","direct","commentary","while_listening","local_speaking",
-        "reword","dismissed","corrected_turn","corrected_text","original_asr","repairs","affected_entries"];
+        "reword","dismissed","corrected_turn","corrected_text","original_asr","repairs","affected_entries",
+        "board_ops","hint_ops"];
     #[rustfmt::skip]
     const TAGS:&[&str]=&["memory","ask","hint","reply","clarify","challenge","revisit","suggest","remind",
         "waiting","listening","tangent","discussion","return","open","partial","answered","negative","deferred","tentative","unknown",

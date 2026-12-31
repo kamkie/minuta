@@ -320,6 +320,27 @@ pub(super) struct StartRequest {
     pub prepared: Instant,
 }
 
+impl UiAction {
+    /// Stage a user status change. Publish the Undo target only after saving.
+    pub(super) fn set_topic_status(
+        &self,
+        topics: &mut store::MeetingTopics,
+    ) -> Option<store::Topic> {
+        use store::TopicStatus::*;
+        let (index, status) = match *self {
+            A::Cover(i) => (i, Covered),
+            A::Later(i) => (i, Deferred),
+            A::Reopen(i) => (i, Open),
+            _ => return None,
+        };
+        let item = topics.topics.get_mut(index)?;
+        let previous = item.clone();
+        item.status = status;
+        item.fields.insert("manual".into(), json!(true));
+        Some(previous)
+    }
+}
+
 impl Desktop {
     fn route_voice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.session.talk.is_some()
@@ -2127,19 +2148,11 @@ impl Desktop {
                 self.probe = start.then_some(result);
             }
             A::Topic => self.add_topic(w, cx)?,
-            A::Cover(index) | A::Later(index) | A::Reopen(index) => {
-                use store::TopicStatus::*;
+            A::Cover(_) | A::Later(_) | A::Reopen(_) => {
                 let mut topics = self.topics.clone();
-                if let Some(item) = topics.topics.get_mut(index) {
-                    item.status = match action {
-                        A::Cover(_) => Covered,
-                        A::Later(_) => Deferred,
-                        _ => Open,
-                    };
-                    item.fields.insert("manual".into(), json!(true));
-                    let previous = self.topics.topics[index].clone();
+                if let Some(previous) = action.set_topic_status(&mut topics) {
                     self.commit_topics(topics, cx)?;
-                    self.session.undo_topic = Some((index, previous, false));
+                    self.session.undo_topic = Some(TopicUndo::Status(vec![previous]));
                 }
             }
             A::Edit(index) if self.busy.is_none() => {

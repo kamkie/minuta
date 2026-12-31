@@ -4,7 +4,7 @@ use super::{
     agent_tools::{self, Engine, Meeting},
     *,
 };
-use crate::quality::{Listener, ToolCall};
+use crate::quality::{Listener, LiveInterruption, ToolCall, ToolSource};
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -12,9 +12,17 @@ pub(super) mod replay;
 #[cfg(test)]
 pub(super) mod tests;
 
+const NOTE_INTERVAL_MS: u64 = 50_000;
+
 #[derive(Default)]
 pub(super) struct DeltaLive {
     pub engine: Engine,
+    // A board-only batch must not advance the saved draft's speech cursor.
+    pub defer_note: bool,
+    pub review_at: Option<u64>,
+    // New speech allows one more review, whether due now or deferred.
+    retry_available: bool,
+    pub refreshing: bool,
     // Captions the current batch covers, including the agent's corrections.
     covered: Option<(Vec<String>, Vec<TranscriptTurn>)>,
     // Skip defers these captions to a future update without leaving a job
@@ -22,6 +30,34 @@ pub(super) struct DeltaLive {
     pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
+}
+
+impl DeltaLive {
+    pub(super) fn note_due(
+        &mut self,
+        now: u64,
+        updated: Option<u64>,
+        review: bool,
+        new_speech: bool,
+    ) -> bool {
+        let deadline = updated.map(|last| last.saturating_add(NOTE_INTERVAL_MS));
+        self.defer_note =
+            !review && !self.engine.note.is_empty() && deadline.is_some_and(|at| now < at);
+        self.retry_available |= new_speech;
+        if !self.defer_note {
+            // A newer review takes the place of any scheduled one.
+            self.review_at = None;
+        } else if new_speech {
+            self.review_at = deadline;
+        }
+        !self.defer_note
+    }
+
+    fn retry_review(&mut self, now: u64) {
+        if std::mem::take(&mut self.retry_available) {
+            self.review_at = Some(now.saturating_add(NOTE_INTERVAL_MS));
+        }
+    }
 }
 
 /// MINUTA_ASTRA_DELTA overrides the saved choice for scripted comparisons.
@@ -83,6 +119,21 @@ impl Desktop {
         let generation = self.generation;
         cx.spawn_in(w, async move |view, cx| {
             while let Some(request) = calls.recv().await {
+                // The server can finish in the same read as a steer response.
+                // Reconcile against the run chosen by its acknowledgment.
+                if request.final_hint()
+                    && let Ok(Some(mut steering)) = view.update(cx, |v, _| {
+                        v.session
+                            .drafts
+                            .agent
+                            .as_ref()?
+                            .steering
+                            .as_ref()
+                            .map(|s| s.subscribe())
+                    })
+                {
+                    let _ = steering.changed().await;
+                }
                 // Stop and reload replace the meeting from disk. Apply the call
                 // to the result, not to the state about to be discarded.
                 while view
@@ -99,10 +150,10 @@ impl Desktop {
                 }
                 // The turn may have ended while this call was queued.
                 let _ = view.update_in(cx, |v, w, cx| {
-                    let command = request.private_command;
+                    let source = request.source;
                     request.apply(|call| {
                         if v.generation == generation {
-                            v.apply_delta_call(call, command, Some(w), cx)
+                            v.apply_delta_call(call, source, Some(w), cx)
                         } else {
                             closed()
                         }
@@ -137,6 +188,7 @@ impl Desktop {
             hold: false,
             writable: false,
             recording: false,
+            private_command: false,
             ms: 0,
         };
         let state = if agent {
@@ -161,17 +213,18 @@ impl Desktop {
 
     #[cfg(test)]
     pub(super) fn delta_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
-        self.apply_delta_call(call, false, None, cx)
+        self.apply_delta_call(call, ToolSource::Update, None, cx)
     }
 
     /// Apply one call completely or leave the meeting unchanged.
     fn apply_delta_call(
         &mut self,
         call: &ToolCall,
-        command: bool,
+        source: ToolSource,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Value {
+        let command = source == ToolSource::PrivateCommand;
         if command
             && (!self.recording
                 || self.paused
@@ -217,22 +270,61 @@ impl Desktop {
         } else {
             self.session.hint_run.clone()
         };
-        let mut out = engine.call(
-            &mut Meeting {
-                topics: &mut topics,
-                transcript: &self.transcript,
-                rows: &self.turns,
-                voice_choices: &self.meter["voiceChoices"],
-                notes: (command || self.session.update_highlights).then_some(manual.as_str()),
-                hints: &mut cards,
-                run: run.as_mut(),
-                hold,
-                writable,
-                recording: writable && self.recording,
-                ms,
-            },
-            call,
-        );
+        let current = || {
+            self.session
+                .active
+                .get("memory")
+                .is_some_and(|tag| tag.snapshot_revision == self.session.revision)
+                && run.as_ref().is_some_and(|r| r.goal == self.get("goal", cx))
+                && delta.covered.as_ref().is_some_and(|(_, rows)| {
+                    let mut live = self.turns.iter();
+                    // The parallel editor can fix spelling while a hint is in
+                    // flight. Match the same source and user edits as Sent.
+                    rows.iter().all(|row| live.any(|now| same_words(row, now)))
+                })
+        };
+        let live = writable && self.recording && !self.session.finishing;
+        let recording = live
+            && !self.paused
+            && (command || self.agent().is_none() || call.tool != "hint" || current());
+        let mut meeting = Meeting {
+            topics: &mut topics,
+            transcript: &self.transcript,
+            rows: &self.turns,
+            voice_choices: &self.meter["voiceChoices"],
+            notes: (command || self.session.update_highlights).then_some(manual.as_str()),
+            hints: &mut cards,
+            run: run.as_mut(),
+            hold,
+            writable,
+            recording,
+            private_command: command,
+            ms,
+        };
+        if source == ToolSource::Preview {
+            if !meeting.recording
+                || !self
+                    .agent()
+                    .is_some_and(crate::quality::Agent::preview_active)
+                || hold
+                || meeting.run.as_ref().is_none_or(|r| r.preview_at.is_some())
+            {
+                return closed();
+            }
+            engine.preview(&mut meeting, &call.arguments);
+            for mut card in cards.into_iter().skip(self.hints.len()) {
+                // Until commit, a newly assigned topic ID has no meaning on
+                // the real board. A pin or dismissal must not save that ID.
+                if !hints::subject_open(&self.topics, &card) {
+                    card.topic.clear();
+                }
+                self.hints.push(card);
+            }
+            self.session.hint_run = run;
+            cx.notify();
+            return Value::Null;
+        }
+        let mut out = engine.call(&mut meeting, call);
         if out.board {
             let queued = cards
                 .iter()
@@ -243,6 +335,9 @@ impl Desktop {
             if let Err(error) = self.commit_topics(topics, cx) {
                 self.hints = previous;
                 return self.unsaved(error, cx);
+            }
+            if !out.undo_status.is_empty() {
+                self.session.undo_topic = Some(TopicUndo::Status(out.undo_status));
             }
             if let Some(delta) = &mut self.session.drafts.delta {
                 delta.queued.extend(queued);
@@ -300,6 +395,20 @@ impl Desktop {
             }
         }
         if let Some(delta) = &mut self.session.drafts.delta {
+            if !command && self.session.drafts.agent.is_some() && call.tool == "note_patch" {
+                if out.reply["status"] == "ok" {
+                    delta.defer_note = false;
+                    delta.review_at = None;
+                } else if !delta.defer_note {
+                    // The turn succeeded. Keep accepted edits and let the next
+                    // review use the receipt instead of replaying operations.
+                    delta.defer_note = true;
+                    // The recording clock resumes with the meeting.
+                    if live {
+                        delta.retry_review(ms);
+                    }
+                }
+            }
             delta.engine = engine;
         }
         cx.notify();
@@ -315,9 +424,9 @@ impl Desktop {
     /// The batch is complete. Accept the note as covering its captions unless
     /// somebody else changed them meanwhile.
     pub(super) fn finish_delta(&mut self, snapshot: &str, rows: &[TranscriptTurn]) {
-        let skipped = self
+        let interruption = self
             .agent()
-            .is_some_and(crate::quality::Agent::take_skipped);
+            .and_then(crate::quality::Agent::take_interruption);
         let answered = self.agent().map(crate::quality::Agent::covered);
         let now = self.ms();
         let end = rows.len();
@@ -330,9 +439,30 @@ impl Desktop {
         let delivered = &covered[..end.min(covered.len())];
         delta.engine.deliver(&lines.join("\n"), delivered);
         let ids = delivered.iter().map(|r| r.turn_id);
-        if skipped {
+        if let Some(reason) = interruption {
+            match reason {
+                LiveInterruption::Skipped => {
+                    delta.review_at = None;
+                    delta.retry_available = false;
+                }
+                LiveInterruption::NoReply => {
+                    // A timed-out board turn keeps the existing deadline.
+                    // A timed-out review uses the same budget as a refusal.
+                    if !delta.defer_note
+                        && self.recording
+                        && !self.session.stopping
+                        && !self.session.finishing
+                    {
+                        delta.retry_review(now);
+                    }
+                }
+            }
             delta.skipped.extend(ids);
             return;
+        }
+        // A successful review can also return an empty note_ops array.
+        if !delta.defer_note {
+            delta.retry_available = false;
         }
         // A concurrent audio edit can invalidate the note snapshot even
         // though the main lane has finished processing these physical turns.
@@ -340,7 +470,8 @@ impl Desktop {
             delta.skipped.remove(&id);
             self.session.drafts.covered.insert(id);
         }
-        if self.turns.len() < end
+        if delta.defer_note
+            || self.turns.len() < end
             || covered.len() < end
             || snapshot.lines().count() < end
             || !covered[..end]

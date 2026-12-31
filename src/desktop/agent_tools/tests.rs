@@ -46,6 +46,7 @@ impl Live {
                 hold: self.hold,
                 writable: !self.stopping,
                 recording: !self.stopping,
+                private_command: false,
                 ms: self.ms,
             },
         )

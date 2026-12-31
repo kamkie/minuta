@@ -209,6 +209,12 @@ A label turns amber at 30 seconds and red at one minute. Audio passes and drafts
 
 This experimental mode uses the ChatGPT plan signed in to Codex on this PC. It is unavailable in private meetings. Astra receives new captions and updates topics, questions, hints and the note in small steps. Your own edits stay protected.
 
+Hints can appear while Astra is still writing the rest of an update. You can dismiss or pin them immediately. If you skip the update or it fails, unconfirmed suggestions disappear.
+
+Astra starts the working note with the first useful material and normally reviews it about every 50 seconds of recording. Topics and hints can change between reviews. If a review of new speech times out or Minuta rejects an edit, Astra schedules one more review about 50 seconds later, even during silence. A newer review replaces the scheduled one. **Pause** keeps the review pending until you resume. **Skip** cancels it.
+
+You can request a note edit with **Hold for command** at any time. **Stop** catches up on pending changes before saving the executive summary, overview and timestamped details.
+
 You can change Fast mode, web search and audio during a recording. Choose the context folder and whether to save the thread before you start.
 
 - **Context folder** is where the thread starts. Astra reads the folder's `AGENTS.md` and useful files before the first captions. Without a choice it uses the meeting's own folder.

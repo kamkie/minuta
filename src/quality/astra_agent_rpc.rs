@@ -375,7 +375,7 @@ impl Rpc {
                 "capabilities":{
                     "experimentalApi":true, "requestAttestation":false,
                     "optOutNotificationMethods":[
-                        "item/agentMessage/delta","item/reasoning/summaryTextDelta",
+                        "item/reasoning/summaryTextDelta",
                         "item/reasoning/summaryPartAdded","item/reasoning/textDelta"
                     ]
                 }

@@ -530,7 +530,7 @@ fn batch(
 pub(super) struct RequestTag {
     meeting_generation: u64,
     pub(super) request_id: u64,
-    snapshot_revision: u64,
+    pub(super) snapshot_revision: u64,
 }
 
 struct Sent {
@@ -1094,6 +1094,15 @@ impl Desktop {
                 }
                 self.session.observed_note = Some(manual);
             }
+            // The note's deadline is independent of the My notes debounce.
+            // Promote it once, coalescing with any speech or hint due now.
+            if let Some(delta) = &mut self.session.drafts.delta
+                && delta.review_at.is_some_and(|at| ms >= at)
+                && !self.streams.contains_key("memory")
+            {
+                delta.review_at = None;
+                self.session.note_due = Some(ms);
+            }
             let note_due = self.session.note_due.is_some_and(|at| ms >= at);
             if self.streams.contains_key("memory")
                 || self.session.failed.contains(&"memory")
@@ -1579,6 +1588,11 @@ impl Desktop {
                 }
             }
         }
+        let review_note = mode == "final"
+            || self.session.finishing
+            || refreshing
+            || replay.is_some()
+            || self.session.note_due.is_some();
         if mode == "memory" {
             extra.skip_highlights = !self.session.update_highlights;
             extra.hint_preferences = Some(self.get("hint_prompt", cx));
@@ -1599,6 +1613,20 @@ impl Desktop {
         } else if live_session {
             extra.listener = self.session.drafts.listener.clone();
             extra.delta = self.delta_batch();
+            if self.agent().is_some()
+                && let Some(batch) = &mut extra.delta
+            {
+                let ms = self.ms();
+                let drafts = &mut self.session.drafts;
+                let delta = drafts.delta.as_mut().unwrap();
+                delta.refreshing = refreshing;
+                batch["state"]["note_due"] = json!(delta.note_due(
+                    ms,
+                    drafts.updated_ms,
+                    review_note,
+                    sent.first < sent.cursor.len(),
+                ));
+            }
             extra.explicit_live_request = explicit_live_request;
             extra.note_style = self.get("final_prompt", cx);
             extra.meeting_context = self.get("context", cx);
@@ -2646,10 +2674,19 @@ impl Desktop {
                 self.session.hint_due = Some(now);
             }
         }
-        if !self.get("manual", cx).trim().is_empty() {
+        let agent_batch = self
+            .session
+            .drafts
+            .delta
+            .as_ref()
+            .filter(|_| self.agent().is_some());
+        if !self.get("manual", cx).trim().is_empty()
+            || agent_batch.is_some_and(|batch| !batch.defer_note)
+        {
             self.session.note_due.get_or_insert(now);
         }
-        self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes;
+        self.session.refresh_board |= self.session.update_highlights && !self.prefs.auto_notes
+            || agent_batch.is_some_and(|batch| batch.refreshing);
         self.schedule_missed_notes();
         self.session.retry_analysis_at =
             Some(Instant::now() + Duration::from_secs(u64::from(self.session.analysis_misses) * 5));
@@ -2772,7 +2809,9 @@ impl Desktop {
         let mut outcome = None;
         let reviewed = run.as_ref().is_some_and(|r| r.reviewing);
         if let Some(run) = run.take_if(|_| self.session.drafts.delta.is_some()) {
-            // Tool calls already published these cards.
+            // Tool calls already published accepted cards. A skipped turn,
+            // rejected hint or changed final answer can leave previews behind.
+            run.discard(&mut live);
             let result = run.published();
             outcome = Some((run, result));
         }

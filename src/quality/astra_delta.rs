@@ -207,15 +207,27 @@ fn forbidden(method: &str, p: &Value) -> bool {
     }
 }
 
+/// Assigned locally, independently of any model-supplied arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolSource {
+    Update,
+    PrivateCommand,
+    Preview,
+}
+
 /// One tool call waiting for the thread that owns the meeting.
 pub struct ToolRequest {
-    pub private_command: bool,
+    pub source: ToolSource,
     pub(super) call: ToolCall,
     pub(super) grant: Arc<Grant>,
     pub(super) reply: oneshot::Sender<Value>,
 }
 
 impl ToolRequest {
+    pub fn final_hint(&self) -> bool {
+        self.source == ToolSource::Update && self.call.tool == "hint"
+    }
+
     /// The turn ended or the agent stopped waiting for this call.
     pub fn abandoned(&self) -> bool {
         self.reply.is_closed() || !self.grant.hold().open
@@ -265,7 +277,7 @@ impl ToolHandler for Bridge {
                 call,
                 grant,
                 reply,
-                private_command: false,
+                source: ToolSource::Update,
             })
             .map_err(|_| "The meeting is closed")?;
         let reply = response.await.map_err(|_| "The meeting is closed")?;
@@ -609,7 +621,7 @@ impl Connection {
         let id = started.map_err(fault)?;
         // The reader bound this turn before it passed the response on.
         let known = pass.grant.hold().turn.as_deref() == Some(&id);
-        self.turn = Some(id);
+        self.turn = Some(id.clone());
         if !known {
             return Err(astra_codex::unavailable());
         }
@@ -626,8 +638,33 @@ impl Connection {
                     if self.accept(&event)? {
                         return Ok(());
                     }
+                    if self.mode == "memory"
+                        && event.params["threadId"] == self.thread
+                        && event.params["turnId"] == id
+                        && let Some(prefix) = running.as_mut().and_then(|r| r.preview.as_mut())
+                        && let Some(arguments) = prefix.observe(&event.method, &event.params)
+                    {
+                        // Never block draining events on a provisional card. Dropping
+                        // the receiver abandons a queued preview when the turn ends.
+                        let (reply, pending) = oneshot::channel();
+                        prefix.pending = Some(pending);
+                        let _ = self.shared.calls.send(ToolRequest {
+                            source: ToolSource::Preview,
+                            call: ToolCall {
+                                thread_id: self.thread.clone(), turn_id: id.clone(),
+                                call_id: "preview".into(), namespace: None,
+                                tool: "hint".into(), arguments, supported_result_format: None,
+                            },
+                            grant: pass.grant.clone(), reply,
+                        });
+                    }
                 }
-                control = Running::next(&mut running) => self.control(control).await,
+                control = Running::next(&mut running) => {
+                    if let Some(running) = &mut running {
+                        running.preview = None;
+                    }
+                    self.control(control).await;
+                },
             }
         }
     }

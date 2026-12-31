@@ -733,6 +733,29 @@ impl HintRun {
         live: &mut Vec<Hint>,
         ms: u64,
     ) -> &'static str {
+        self.publish_batch(items, state, live, ms, true)
+    }
+
+    /// The agent checks each operation separately. Sibling previews remain
+    /// eligible until the last operation in the update has been checked.
+    pub fn publish_one(
+        &mut self,
+        item: &Value,
+        state: &mut MeetingTopics,
+        live: &mut Vec<Hint>,
+        ms: u64,
+    ) {
+        self.publish_batch(std::slice::from_ref(item), state, live, ms, false);
+    }
+
+    fn publish_batch(
+        &mut self,
+        items: &[Value],
+        state: &mut MeetingTopics,
+        live: &mut Vec<Hint>,
+        ms: u64,
+        retire_previews: bool,
+    ) -> &'static str {
         let selected = self.ranked(items, state, live, false);
         // Several requests can share one visible card and one history row.
         for (item, decision) in items.iter().zip(&self.timing.decisions) {
@@ -756,7 +779,9 @@ impl HintRun {
             "silent"
         };
         self.timing.shown = selected.len();
-        self.discard(live);
+        if retire_previews {
+            self.discard(live);
+        }
         if !selected.is_empty() {
             self.timing.visible();
         }
@@ -793,10 +818,9 @@ impl HintRun {
                 .iter_mut()
                 .find(|p| self.preview.contains(&p.hint_id) && p.text == h.text)
             {
-                p.hidden = false;
-                p.topic = h.topic;
-                p.covered_follow_up = h.covered_follow_up;
-                p.qa = h.qa;
+                h.hint_id = p.hint_id;
+                h.remaining = p.remaining.min(h.lifetime);
+                *p = h;
                 remember(state, p, self.preview_at.unwrap_or(ms));
                 decision.history = p.record;
             } else {
