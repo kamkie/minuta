@@ -530,7 +530,15 @@ impl Desktop {
             return false;
         };
         let closing = editor.closing.is_some();
-        let waiting = self.unheard(editor).collect::<Vec<_>>();
+        // A turn of the meeting thread may hold these clips already. Until it
+        // settles, send only what it is certain never to hear.
+        let texts =
+            (self.streams.contains_key("memory") && agent.listening()).then(|| agent.texts());
+        let listened = agent.listened();
+        let (waiting, held): (Vec<_>, Vec<_>) = self
+            .unheard(editor)
+            .filter(|(_, id)| !listened.contains(id))
+            .partition(|(_, id)| texts.as_ref().is_none_or(|texts| texts.contains(id)));
         let due = waiting.first().is_some_and(|&(i, _)| {
             waiting.len() >= EDITOR_CAPTIONS
                 || meeting::caption_ms(&self.turns[i], &self.lines[i])
@@ -559,7 +567,11 @@ impl Desktop {
             editor.off = true;
             lane.close();
             let running = editor.running;
-            let unheard = waiting.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+            let unheard = waiting
+                .iter()
+                .chain(&held)
+                .map(|(_, id)| *id)
+                .collect::<Vec<_>>();
             if !unheard.is_empty() {
                 self.message = localized_format!(
                     crate::i18n::current(),
@@ -582,7 +594,7 @@ impl Desktop {
         }
         let sending = &waiting[..waiting.len().min(EDITOR_CAPTIONS)];
         let (Some(&(first, _)), Some(&(last, _))) = (sending.first(), sending.last()) else {
-            return false;
+            return finishing && !held.is_empty();
         };
         let new = sending.iter().map(|(_, id)| *id).collect::<Vec<_>>();
         let start = first.saturating_sub(EDITOR_CONTEXT);
