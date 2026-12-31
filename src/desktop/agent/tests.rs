@@ -4270,14 +4270,18 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
             server.answer("unread", &update(answer), 200).await;
             // Silence changes nothing, whatever the reply asks for and
             // whatever the recognizer made of the noise.
-            for (turn, heard) in [("silent", json!(null)), ("noise", json!(" "))] {
+            for (turn, heard) in [("silent", json!(" ")), ("noise", json!(null))] {
                 let p = server
                     .respond("turn/start", json!({"turn":{"id":turn}}))
                     .await;
                 assert_eq!(p["input"][1]["type"], "audio");
-                let ops = json!([{"op":"add_task","text":"Imagined"}]);
-                let note = json!([{"op":"set_tldr","markdown":"Imagined."}]);
-                let reply = json!({"command_text":heard,"command_ops":ops,"note_ops":note});
+                if turn == "noise" {
+                    assert!(message(&p).ends_with(r#""Add a task""#));
+                }
+                let mut reply = everything();
+                reply["command_text"] = heard;
+                reply["command_ops"] = json!([{"op":"add_task","text":"Imagined"}]);
+                server.stream_cards(turn, &reply).await;
                 server.answer(turn, &update(reply), 300).await;
             }
             // An edited command is text on the same thread.
@@ -4295,9 +4299,9 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
             assert!(server.receive().await.is_none());
         });
         spin(&f);
-        let mut speak = |words: &str| {
+        let mut speak = |words: &str, sample: i16| {
             act(&f, cx, |v, w, cx| {
-                let spoken = Spoken::new(words.into(), Some(vec![500; 24_000]));
+                let spoken = Spoken::new(words.into(), Some(vec![sample; 24_000]));
                 let target = v.voice_target(cx);
                 v.dispatch_spoken(4_000, Destination::Command, spoken, target, w, cx)
                     .unwrap();
@@ -4318,25 +4322,27 @@ fn single_session_hears_a_spoken_command_and_runs_it_once(cx: &mut gpui_kit::Tes
             seen.unwrap()
         };
         let heard = (4_000, "Add a task to book a van".to_owned());
-        let (entries, feedback, tasks) = speak("Add a tusk");
+        let (entries, feedback, tasks) = speak("Add a tusk", 500);
         assert_eq!(entries, std::slice::from_ref(&heard));
         assert_eq!(feedback.0, heard.1);
         assert_eq!(tasks, 1);
-        let (entries, feedback, _) = speak("");
+        let (entries, feedback, _) = speak("", 500);
         let asked = (4_000, "How many trays?".to_owned());
         assert_eq!(entries, [heard.clone(), asked.clone()]);
         assert_eq!(feedback, (asked.1.clone(), "Forty.".into()));
-        let (entries, feedback, tasks) = speak("");
+        let (entries, feedback, tasks) = speak("", 0);
         assert_eq!(entries, [heard.clone(), asked.clone()]);
         assert!(feedback.1.starts_with("Nothing heard"), "{}", feedback.1);
         assert_eq!(tasks, 1);
         // The recognized words stay in the history for an edit.
-        let (entries, feedback, tasks) = speak("Add a task");
+        let (entries, feedback, tasks) = speak("Add a task", 0);
         assert_eq!(entries, [heard, asked, (4_000, "Add a task".into())]);
         assert_eq!(feedback.0, "Add a task");
         assert!(feedback.1.starts_with("Nothing heard"), "{}", feedback.1);
         assert_eq!(tasks, 1);
         act(&f, cx, |v, w, cx| {
+            untouched(v);
+            assert!(v.hints.is_empty());
             v.click(A::EditVoice(0), w, cx);
             assert_eq!(v.get("question", cx), "Add a task to book a van");
             v.set("question", "Book a truck", w, cx);
