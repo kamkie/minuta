@@ -69,6 +69,16 @@ Run the same `score` command with this result. The digest covers all span annota
 
 Only `id` is required. Omit `language` when unavailable and use null for an explicit abstention. Supply `detected_ms` on the meeting clock when measured. Omit unavailable text or word timing. The AUTO probe keeps `live_selector` and `offline_selector` separate from detector decisions.
 
+For paired comparisons, verify the same fixture digest on each result and pass its prediction list to `common_support`. The return value maps each arm name to the same groups as `score`.
+
+```python
+paired = bilingual.common_support(spans, {"auto": auto["predictions"], "retry": retry["predictions"]})
+for name, groups in paired.items():
+    print(name, groups["tune/synthetic"]["all"]["first_3s_target"])
+```
+
+The helper compares only intersections scorable by every arm, independently for `full`, `first_3s` and `first_3s_target`. A five-second row with untimed text can contribute to `full` while its clipped words are excluded even for an arm with an empty prediction. `excluded` and `excluded_words` count otherwise usable intersections and reference words lost because another arm lacked evidence. Language metrics and original row counts stay unchanged.
+
 ## Read a report
 
 Each split and source group has an `all` total, whole meetings, speakers, channels, languages, switch directions, tags and duration buckets with inclusive upper limits in ms. `longer` covers spans above 5 s. Empty buckets keep their denominators. A null rate indicates missing evidence or a zero denominator.

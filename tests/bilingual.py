@@ -180,18 +180,24 @@ def errors(reference, hypothesis):
     return costs[-1]
 
 
-def word_score(span, prediction, start, end):
+def usable(row, partial):
+    return "words" in row or ("text" in row and (not partial or not tokens(row["text"])))
+
+
+def word_score(span, prediction, start, end, support=None):
     """A clipped row requires word onset times on both sides, unless empty."""
     counts = Counter(rows=1)
     ref = transcript(span, start, end)
     hyp = transcript(prediction, start, end)
     partial = start > span["start_ms"] or end < span["end_ms"]
     counts["partial"] = int(partial)
-    if ref is None or (partial and ref and "words" not in span):
+    if not usable(span, partial):
         counts["reference_unavailable"] = 1
-    elif hyp is None or (partial and hyp and "words" not in prediction):
+    elif not usable(prediction, partial):
         counts["prediction_unavailable"] = 1
         counts["unscored_words"] = len(ref)
+    elif support is not None and (span["id"], partial) not in support:
+        counts.update(excluded=1, excluded_words=len(ref))
     else:
         counts.update(scored=1, words=len(ref), errors=errors(ref, hyp),
                       exact=int(ref == hyp), omissions=int(bool(ref) and not hyp))
@@ -217,7 +223,7 @@ def predictions_by_id(spans, predictions):
     return found
 
 
-def events(rows, found):
+def events(rows, found, support=None):
     """Evaluate in meeting order before grouping so a speaker change retains context."""
     previous = None
     previous_reference = None
@@ -265,11 +271,11 @@ def events(rows, found):
                 other = rows[j]
                 if other["end_ms"] > start:
                     result = found.get(other["id"], {})
-                    window = word_score(other, result, start, stop)
+                    window = word_score(other, result, start, stop, support)
                     first.update(window)
                     if other["language"] == target and max(start, other["start_ms"]) < target_stop:
                         if target_stop < stop:
-                            window = word_score(other, result, start, target_stop)
+                            window = word_score(other, result, start, target_stop, support)
                         first_target.update(window)
                 j += 1
             # Grade labels on the target exchange independently of when they arrived.
@@ -287,7 +293,7 @@ def events(rows, found):
                     arrival = min(t for t in hits if t is not None)
                     delay = arrival - start
                     counts["late" if arrival > cutoff else "on_time"] = 1
-        words = word_score(s, p, s["start_ms"], s["end_ms"])
+        words = word_score(s, p, s["start_ms"], s["end_ms"], support)
         yield s, counts, words, first, first_target, delay
 
 
@@ -321,7 +327,8 @@ def summarize(samples, has_language):
             counts[key] = None
     for group in (words, first, first_target):
         for key in ("rows", "scored", "words", "errors", "exact", "omissions", "reference_unavailable",
-                    "prediction_unavailable", "unscored_words", "partial", "partial_unscored"):
+                    "prediction_unavailable", "unscored_words", "partial", "partial_unscored",
+                    "excluded", "excluded_words"):
             group.setdefault(key, 0)
         group["wer"] = ratio(group["errors"], group["words"])
     return {
@@ -334,15 +341,28 @@ def summarize(samples, has_language):
 
 
 def score(spans, predictions):
-    found = predictions_by_id(spans, predictions)
-    has_language = any("language" in p for p in predictions)
+    return grouped_scores(spans, predictions_by_id(spans, predictions))
+
+
+def common_support(spans, arms):
+    """Compare prediction lists on identical scorable words in every window."""
+    indexed = {name: predictions_by_id(spans, rows) for name, rows in arms.items()}
+    # Each window uses the same reference bounds across arms. A transcript can
+    # support a full intersection but lack the word times needed for a clip.
+    support = {(s["id"], partial) for s in spans for partial in (False, True)
+               if all(usable(found.get(s["id"], {}), partial) for found in indexed.values())}
+    return {name: grouped_scores(spans, found, support) for name, found in indexed.items()}
+
+
+def grouped_scores(spans, found, support=None):
+    has_language = any("language" in p for p in found.values())
     meetings = defaultdict(list)
     for s in spans:
         meetings[s["meeting"]].append(s)
     groups = defaultdict(lambda: defaultdict(list))
     for rows in meetings.values():
         pl_only = all(s["language"] in ("pl", "silence") for s in rows)
-        for event in events(rows, found):
+        for event in events(rows, found, support):
             s = event[0]
             facets = groups[s["split"], s["kind"]]
             duration = s["end_ms"] - s["start_ms"]

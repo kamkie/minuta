@@ -214,6 +214,44 @@ class Scoring(unittest.TestCase):
         self.assertEqual(report["first_3s_target"]["words"], 1)
         self.assertEqual(report["first_3s_target"]["errors"], 0)
 
+    def test_common_support_matches_intersections_instead_of_entire_spans(self):
+        rows = fixture(span("q", 0, 1000, "en", switch_from="pl", text="When?"),
+                       span("p", 1000, 4000, switch_from="en",
+                            words=[["Tak", 1100, 1300], ["już", 3300, 3600]]))
+        question = dict(id="q", text="When?")
+        arms = {"empty": [question, dict(id="p", text="")],
+                "untimed": [dict(id="p", text="Tak już."), question],
+                "timed": [question, dict(id="p", words=rows[1]["words"])]}
+        reports = replay.common_support(rows, arms)
+        for name, report in reports.items():
+            groups = report["eval/synthetic"]
+            window = groups["direction/pl-en"]["first_3s"]
+            self.assertEqual((window["rows"], window["scored"], window["words"]), (2, 1, 1))
+            self.assertEqual(window["excluded"], int(name != "untimed"))
+            self.assertEqual(window["partial_unscored"], 1)
+            self.assertEqual(groups["direction/en-pl"]["first_3s"]["words"], 2)
+            self.assertEqual(groups["all"]["full"]["words"], 3)
+            self.assertEqual(groups["all"]["first_3s_target"]["words"], 3)
+        self.assertEqual(reports["empty"]["eval/synthetic"]["all"]["first_3s"]["errors"], 2)
+
+    def test_common_support_excludes_missing_rows_and_five_second_cutoffs(self):
+        rows = fixture(span("a", 0, 5000, "en", switch_from="pl",
+                            words=[["Sure.", 0, 400], ["Yes.", 3200, 3700]]),
+                       span("b", 5000, 5500, "en", text="Okay."))
+        arms = {"auto": [dict(id="a", text=""), dict(id="b", text="Okay.")],
+                "retry": [dict(id="a", text="Sure.")]}
+        reports = replay.common_support(rows, arms)
+        for report in reports.values():
+            group = report["eval/synthetic"]["all"]
+            self.assertEqual(group["full"]["scored"], 1)
+            self.assertEqual(group["full"]["words"], 2)
+            for key in ("first_3s", "first_3s_target"):
+                self.assertEqual(group[key]["scored"], 0)
+                self.assertIsNone(group[key]["wer"])
+        auto = reports["auto"]["eval/synthetic"]["all"]
+        self.assertEqual(auto["first_3s"]["excluded_words"], 1)
+        self.assertEqual(auto["full"]["excluded"], 1)
+
     def test_auto_missing_labels_and_untimed_partial_rows(self):
         rows = fixture(span("a", 0, 5000, "en", switch_from="pl", first_reply=True,
                             words=[["Sure.", 0, 400], ["Yes.", 3200, 3700]]))
