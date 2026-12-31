@@ -300,6 +300,9 @@ fn reasked(undo: bool) {
     };
     assert_eq!(turns(&target), [1, 2, 3, 4]);
     assert_eq!(turns(&b), [5]);
+    assert_eq!(live.topic(&target).related.len(), 1);
+    assert_eq!(live.topic(&target).related[0].text, "When exactly?");
+    assert_eq!(live.topic(&b).related.len(), 1);
 }
 
 #[test]

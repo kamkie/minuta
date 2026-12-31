@@ -865,6 +865,23 @@ pub(super) fn merge(
                         .iter()
                         .find(|h| !revision.is_empty() && h.entry_id == revision)
                 })
+                .or_else(|| {
+                    // A rephrased question keeps its board entry as well as
+                    // its question ID, so a split or Undo moves both together.
+                    if kind != Kind::Question {
+                        return None;
+                    }
+                    let topic = &state.topics[current?];
+                    let q = topic
+                        .questions
+                        .iter()
+                        .find(|q| !q.intent.is_empty() && change["intent"] == q.intent)?;
+                    topic.related.iter().find(|h| {
+                        h.kind == Kind::Question
+                            && h.text == q.text
+                            && q.sources.iter().any(|s| s["turn_id"] == h.turn_id)
+                    })
+                })
                 .map(|h| h.entry_id.clone())
                 .unwrap_or_default();
             super::board::attach(
