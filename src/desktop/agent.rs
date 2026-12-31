@@ -44,6 +44,9 @@ struct Editor {
 #[derive(Default)]
 pub(super) struct AgentLive {
     staging: bool,
+    // After repeated transport failures, a timer alone cannot spend more
+    // quota on the same captions. The next eligible turn can wake the queue.
+    pub(super) retry_after_turn: Option<u64>,
     // Dropping the sender releases a final hint that arrived before the
     // desktop processed the steer acknowledgment.
     pub(super) steering: Option<tokio::sync::watch::Sender<()>>,

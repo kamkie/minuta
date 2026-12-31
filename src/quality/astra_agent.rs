@@ -168,6 +168,7 @@ struct Watched {
     // that the final audio drain finished.
     recovery_note: bool,
     recovery_audio: bool,
+    reviewed_drain: bool,
     // A steered message replaces the whole application context.
     settings: Map<String, Value>,
     interruption: Option<LiveInterruption>,
@@ -531,7 +532,7 @@ struct State {
     #[cfg(test)]
     reconnections: Option<usize>,
     #[cfg(test)]
-    replacement: Option<tokio::io::DuplexStream>,
+    replacements: std::collections::VecDeque<tokio::io::DuplexStream>,
 }
 
 /// A private command, as text or together with the clip of the user's voice.
@@ -1121,6 +1122,15 @@ impl Agent {
         watch.recovery_note || watch.recovery_audio
     }
 
+    pub fn draining(&self) -> bool {
+        let watch = self.watch.lock();
+        watch.recovery_audio && watch.requested.audio == AgentAudio::Single
+    }
+
+    pub fn take_drain_review(&self) -> bool {
+        std::mem::take(&mut self.watch.lock().reviewed_drain)
+    }
+
     /// Only passive live updates observe the cooldown. Ask, commands, Stop
     /// and an explicit refresh use their usual paths.
     pub fn automatic_update(&self, now: Instant) -> (bool, bool) {
@@ -1418,7 +1428,7 @@ impl Agent {
         #[cfg(test)]
         if let Some(count) = &mut state.reconnections {
             *count += 1;
-            if let Some(stream) = state.replacement.take() {
+            if let Some(stream) = state.replacements.pop_front() {
                 let gate = Arc::new(Gate::default());
                 let (reader, writer) = tokio::io::split(stream);
                 let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
@@ -1514,8 +1524,10 @@ impl Agent {
         };
         // A transport failure can replace a thread again halfway through
         // recovery. Keep completed work and bound every subsequent drain.
-        if state.sequence > 0 && requested.audio == AgentAudio::Single {
-            state.rebuilding |= new && (self.config.kind == AgentKind::Ephemeral || state.bounded);
+        let replacing = state.sequence > 0 || state.started;
+        let keep_audio =
+            self.config.kind == AgentKind::Ephemeral || state.bounded || state.rebuilding;
+        if replacing && (new || requested.audio == AgentAudio::Single) {
             state.forget_pending();
         }
         if new {
@@ -1526,19 +1538,19 @@ impl Agent {
             state.earlier = false;
             state.oriented = false;
             state.seeded = false;
-            if !state.rebuilding {
+            if !keep_audio {
                 state.heard.clear();
                 state.unreviewed.clear();
             }
+            // Thread history and work already committed to Minuta have
+            // different lifetimes. Restore context even after a settings change.
+            state.rebuilding |= replacing;
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
             watched.collect = false;
             watched.staged.clear();
             watched.shown.clear();
-            if !state.rebuilding {
-                watched.covered.clear();
-            }
         }
         if self.config.kind == AgentKind::Persisted {
             state.thread = Some(thread.id.clone());
@@ -1757,6 +1769,71 @@ impl Agent {
         Ok(())
     }
 
+    /// Ask the meeting owner after connect. A replacement can be discovered
+    /// while opening the turn, after the original request snapshot was taken.
+    async fn snapshot(&self, state: &mut State, command: bool) -> Result<Value, notes::Failure> {
+        let closed = || refused(crate::i18n::tr("Recording ended.", "Nagranie zakończone."));
+        let full = state.rebuilding;
+        let connection = state.connection().ok_or_else(closed)?;
+        let pass = connection.gate.open(&connection.thread);
+        let (send, recv) = oneshot::channel();
+        let tool = if command {
+            "command_state"
+        } else {
+            "agent_state"
+        };
+        self.shared
+            .calls
+            .send(ToolRequest {
+                source: if command {
+                    ToolSource::PrivateCommand
+                } else {
+                    ToolSource::Update
+                },
+                call: ToolCall {
+                    thread_id: connection.thread.clone(),
+                    turn_id: String::new(),
+                    call_id: tool.into(),
+                    namespace: None,
+                    tool: tool.into(),
+                    arguments: json!({"background":full}),
+                    supported_result_format: None,
+                },
+                grant: pass.grant.clone(),
+                reply: send,
+            })
+            .map_err(|_| closed())?;
+        let delta = timeout(APPLY_LIMIT, recv)
+            .await
+            .map_err(|_| closed())?
+            .map_err(|_| closed())?;
+        if !delta["state"].is_object() {
+            return Err(closed());
+        }
+        Ok(delta)
+    }
+
+    // Keep previously answered text out of the operations, coverage, and audio
+    // of this turn. Outstanding and revised captions have their own sections.
+    fn background(&self, message: &mut String, all: &[&Value]) {
+        let watch = self.watch.lock();
+        let known = all
+            .iter()
+            .copied()
+            .filter(|t| {
+                t["turn_id"]
+                    .as_u64()
+                    .is_some_and(|id| watch.covered.get(&id) == Some(&version(t)))
+            })
+            .collect::<Vec<_>>();
+        section_of(
+            message,
+            "Meeting background",
+            "These captions have already been processed. Continue from the current board and working note.\n",
+            &known,
+        );
+    }
+
     /// Share the thread lock with live updates. An answer reads outstanding
     /// captions but never marks them shown, applies patches or consumes results.
     pub async fn ask(
@@ -1793,22 +1870,33 @@ impl Agent {
                 ),
             );
         }
+        let mut state = self.acquire(!followup).await;
+        self.connect(&mut state, app, dir, id).await?;
+        let mode = if followup { "followup" } else { "ask" };
+        let delta = if state.rebuilding {
+            self.snapshot(&mut state, false).await?
+        } else {
+            Value::Null
+        };
+        let turns = if state.rebuilding {
+            let all = spoken(delta.get("document"));
+            self.background(&mut message, &all);
+            all
+        } else {
+            extra
+                .turns
+                .iter()
+                .filter(|t| t["muted"] != true && t["hidden"] != true)
+                .collect()
+        };
         let mut input = text(message);
         if let Some(image) = &extra.image {
             notes::validate_jpeg(image)?;
             input.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{image}")}));
         }
-        let mut state = self.acquire(!followup).await;
-        self.connect(&mut state, app, dir, id).await?;
-        let mode = if followup { "followup" } else { "ask" };
-        let turns = extra
-            .turns
-            .iter()
-            .filter(|t| t["muted"] != true && t["hidden"] != true)
-            .collect::<Vec<_>>();
         let outstanding = self.watch.lock().outstanding(&turns, None);
         let context = state_context(
-            &Value::Null,
+            &delta,
             &[],
             json!({}),
             &state.settings,
@@ -1845,6 +1933,9 @@ impl Agent {
             state.close().await;
         }
         let (ended, charge) = result?;
+        if matches!(ended, Ended::Reply(..)) {
+            state.rebuilding = false;
+        }
         let mut reply = done(charge);
         reply.text = match ended {
             _ if self.watch.lock().answer_cancelled => {
@@ -1904,7 +1995,7 @@ impl Agent {
         // The clip belongs to this turn only. It is no caption, so it has no
         // entry in audio_map.
         let spoken_command = clip.is_some();
-        let input = match &clip {
+        let mut input = match &clip {
             Some(pcm) => {
                 let mut input = text(format!(
                     "### Private command\nThe attached audio is the command. Provisional recognition: {}",
@@ -1915,36 +2006,13 @@ impl Agent {
             }
             None => text(format!("### Private command\n{words}")),
         };
-        let delta = {
-            let connection = state.connection().ok_or_else(closed)?;
-            let pass = connection.gate.open(&connection.thread);
-            let (send, recv) = oneshot::channel();
-            self.shared
-                .calls
-                .send(ToolRequest {
-                    source: ToolSource::PrivateCommand,
-                    call: ToolCall {
-                        thread_id: connection.thread.clone(),
-                        turn_id: String::new(),
-                        call_id: "command/state".into(),
-                        namespace: None,
-                        tool: "command_state".into(),
-                        arguments: Value::Null,
-                        supported_result_format: None,
-                    },
-                    grant: pass.grant.clone(),
-                    reply: send,
-                })
-                .map_err(|_| closed())?;
-            timeout(APPLY_LIMIT, recv)
-                .await
-                .map_err(|_| closed())?
-                .map_err(|_| closed())?
-        };
-        if !delta["state"].is_object() {
-            return Err(closed());
-        }
+        let delta = self.snapshot(&mut state, true).await?;
         let all = spoken(delta.get("document"));
+        if state.rebuilding {
+            let mut message = input[0]["text"].as_str().unwrap_or_default().to_owned();
+            self.background(&mut message, &all);
+            input[0]["text"] = json!(message);
+        }
         let outstanding = self.watch.lock().outstanding(&all, None);
         let cited = outstanding
             .late
@@ -2004,6 +2072,7 @@ impl Agent {
             }
             self.apply(&mut state, &turn, &update, &delta["state"], true)
                 .await?;
+            state.rebuilding = false;
             Ok(Commanded {
                 heard,
                 answer: update["answer"].as_str().map(str::to_owned),
@@ -2028,6 +2097,7 @@ impl Agent {
         self.shared.settle();
         let reconnect = {
             let mut watch = self.watch.lock();
+            watch.reviewed_drain = false;
             watch.recovery.retry = false;
             std::mem::take(&mut watch.recovery.reconnect)
         };
@@ -2040,8 +2110,13 @@ impl Agent {
         self.connect(&mut state, app, dir, id).await?;
         state.check_compaction();
         state.remember(request);
-        let empty = Value::Null;
-        let delta = extra.delta.as_ref().unwrap_or(&empty);
+        let replacement;
+        let delta = if state.rebuilding {
+            replacement = self.snapshot(&mut state, false).await?;
+            &replacement
+        } else {
+            extra.delta.as_ref().unwrap_or(&Value::Null)
+        };
         let all = spoken(delta.get("document"));
         // The board cursor moves on after a skipped turn. This does not.
         let last = extra.turns.last().and_then(|t| t["index"].as_u64());
@@ -2052,39 +2127,21 @@ impl Agent {
         } = self.watch.lock().outstanding(&all, last);
         // Unanswered captions can be older than the recent ones in the batch. A
         // new thread no longer knows which ones were skipped.
-        let mut audible = extra.turns.clone();
-        audible.extend(
-            all.iter()
-                .filter(|t| t["index"].as_u64() <= last)
-                .filter(|t| {
-                    t["turn_id"]
+        let first = extra.turns.first().and_then(|t| t["index"].as_u64());
+        let audible = all
+            .iter()
+            .filter(|t| t["index"].as_u64() <= last)
+            .filter(|t| {
+                t["index"].as_u64() >= first
+                    || t["turn_id"]
                         .as_u64()
                         .is_some_and(|id| !state.answered.contains(&id))
-                })
-                .map(|t| (*t).clone()),
-        );
+            })
+            .map(|t| (*t).clone())
+            .collect::<Vec<_>>();
         let mut message = String::new();
         if state.rebuilding {
-            section(
-                &mut message,
-                "Live update recovery",
-                "Continue from the current board and working note. Earlier captions below are background only. Keep completed actions and update only what has changed.",
-            );
-            let watched = self.watch.lock();
-            let mut recent = all
-                .iter()
-                .copied()
-                .filter(|t| {
-                    t["index"].as_u64() <= last
-                        && t["turn_id"]
-                            .as_u64()
-                            .is_some_and(|id| watched.covered.get(&id) == Some(&version(t)))
-                })
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>();
-            recent.reverse();
-            section_of(&mut message, "Recent background", "", &recent);
+            self.background(&mut message, &all);
         }
         let batch = extra
             .turns
@@ -2139,6 +2196,13 @@ impl Agent {
         } else {
             Default::default()
         };
+        // Only preparation knows which batch contains the last readable clip.
+        let last_drain = self.draining() && !more && !more_review;
+        let note_due = last_drain
+            || extra
+                .delta
+                .as_ref()
+                .is_none_or(|d| d["state"]["note_due"] != false);
         if message.is_empty() && !map.is_empty() {
             section(
                 &mut message,
@@ -2146,7 +2210,7 @@ impl Agent {
                 "Check the previously supplied captions against this audio.",
             );
         }
-        if message.is_empty() && !batch.is_empty() {
+        if message.is_empty() && !batch.is_empty() && !last_drain {
             if !extra.explicit_live_request {
                 // An urgent request already carried these captions, and the
                 // update that answered it covers them.
@@ -2158,7 +2222,7 @@ impl Agent {
                 "The user asks to refresh the notes. Check the board and the note against the meeting so far and fix what is missing or wrong.",
             );
         }
-        if message.is_empty() && delta["state"]["note_due"] == true {
+        if message.is_empty() && note_due {
             section(
                 &mut message,
                 "Working note review",
@@ -2173,7 +2237,7 @@ impl Agent {
             );
         }
         let mut input = text(message);
-        let mut signals = json!({"guidance":guidance(&extra.guidance)});
+        let mut signals = json!({"guidance":guidance(&extra.guidance),"note_due":note_due});
         if !review.is_empty() {
             signals["review_clips"] = json!(review);
         }
@@ -2213,14 +2277,7 @@ impl Agent {
                 self.config.adaptive_limit.is_some() && state.effective.audio == AgentAudio::Single,
             )
         });
-        self.begin(
-            &cited,
-            &state.settings,
-            map,
-            review,
-            preview,
-            delta["state"]["note_due"] != false,
-        );
+        self.begin(&cited, &state.settings, map, review, preview, note_due);
         let result = self
             .run(
                 &mut state,
@@ -2309,6 +2366,12 @@ impl Agent {
                 pending.store(true, std::sync::atomic::Ordering::Release);
             }
             if matches!(accepted, Ok(true)) {
+                // An unchanged note can be a valid last review. A rejected
+                // patch or a still-stale note must retain its own retry path.
+                watch.reviewed_drain = last_drain
+                    && !state.bounded
+                    && watch.note_status.is_none()
+                    && !watch.recovery_note;
                 watch.recovery_audio = state.bounded;
             } else if watch.recovery.timeouts >= 2 || needs_drain {
                 watch.recovery_audio = true;
@@ -2565,6 +2628,13 @@ impl Agent {
         delta: &Value,
     ) -> Result<(), notes::Failure> {
         self.connect(state, app, dir, id).await?;
+        let replacement;
+        let delta = if state.rebuilding {
+            replacement = self.snapshot(state, false).await?;
+            &replacement
+        } else {
+            delta
+        };
         let mut message = String::from(
             "### Recording stopped\nPatch the board and the meeting note so both match the final corrected transcript. Leave correct sections alone. Return the whole note if Minuta's note is empty. Show no more hints.\n",
         );
@@ -2576,6 +2646,9 @@ impl Agent {
             section(&mut message, "Previous reply", UNUSABLE_REPLY);
         }
         let all = spoken(delta.get("document"));
+        if state.rebuilding {
+            self.background(&mut message, &all);
+        }
         let Outstanding {
             late,
             edited,
@@ -2627,9 +2700,10 @@ impl Agent {
             });
         }
         self.bill("final", charge.as_ref());
-        if self.watch.lock().recovery_audio && state.effective.audio == AgentAudio::Single {
+        if state.effective.audio == AgentAudio::Single {
             // Look for one still-readable clip using the same recording,
-            // privacy and edit checks as the live drain. The final is text only.
+            // privacy and edit checks as the live drain. A transport loss or
+            // final compaction can leave work without a prior timeout streak.
             let known = state.answered.union(&state.excluded).copied().collect();
             let pending = std::sync::atomic::AtomicBool::new(false);
             if let Some(document) = delta["document"].as_array()
@@ -2713,7 +2787,7 @@ impl Agent {
 
     #[cfg(test)]
     pub async fn replace_on_reconnect(&self, stream: tokio::io::DuplexStream) {
-        self.state.lock().await.replacement = Some(stream);
+        self.state.lock().await.replacements.push_back(stream);
     }
 
     #[cfg(test)]

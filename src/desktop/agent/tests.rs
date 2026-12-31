@@ -3242,7 +3242,7 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             let p = next.speech("recovery", &[2, 3]).await;
             assert!(state(&p)["review_clips"].is_null());
             assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
-            assert!(message(&p).contains("Recent background"));
+            assert!(message(&p).contains("Meeting background"));
             assert!(message(&p).contains("Who brings the rice?"));
             if outage {
                 next.miss_deadline("recovery", 400).await;
@@ -3434,6 +3434,154 @@ fn stalled_audio_stop_after_one_compacted_timeout_reattaches_once(
 }
 
 #[gpui_kit::test]
+fn transient_audio_recovery_survives_three_failures_and_still_drains_at_stop(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for action in ["quiet", "speech", "stop", "refresh", "outage", "quota"] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        let mut old = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let mut next = peer(stream);
+        let failures = if matches!(action, "outage" | "stop") {
+            5
+        } else {
+            3
+        };
+        let script = f.rt.spawn(async move {
+            old.temporary_or_resume(false).await;
+            old.speech("late", &[1]).await;
+            old.miss_deadline("late", 100).await;
+            old.speech("again", if action == "stop" { &[2, 3] } else { &[2] })
+                .await;
+            old.miss_deadline("again", 200).await;
+            assert!(old.receive().await.is_none());
+            next.temporary_or_resume(false).await;
+            for attempt in 1..=failures {
+                let request = next.receive().await.unwrap();
+                assert_eq!(request["method"], "turn/start");
+                assert_eq!(
+                    clips(&request["params"]),
+                    if action == "stop" {
+                        vec![1, 2, 3]
+                    } else {
+                        vec![1, 2]
+                    }
+                );
+                let code = if action == "quota" && attempt == 3 {
+                    "usageLimitExceeded"
+                } else {
+                    "serverOverloaded"
+                };
+                next.send(
+                    json!({"id":request["id"],"error":{"code":-32001,"message":"offline",
+                    "data":{"codexErrorInfo":code}}}),
+                )
+                .await;
+            }
+            if action != "quota" {
+                let ids: &[u64] = if matches!(action, "refresh" | "quiet") {
+                    &[1, 2]
+                } else {
+                    &[1, 2, 3]
+                };
+                let p = next.speech("recovered", ids).await;
+                assert!(message(&p).contains("Who brings the rice?"));
+                next.answer(
+                    "recovered",
+                    &update(json!({"note_ops":complete_note()})),
+                    100,
+                )
+                .await;
+            }
+            assert!(next.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        for count in [1, if action == "stop" { 3 } else { 2 }] {
+            act(&f, cx, |v, _, cx| reveal(v, count, cx));
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        for (i, delay) in [5, 10, 30, 60, 120].into_iter().take(failures).enumerate() {
+            let before = std::time::Instant::now();
+            act(&f, cx, |v, w, cx| {
+                if i > 0 {
+                    v.session.retry_analysis_at = Some(before);
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.contains_key("memory"), "{action} attempt {i}");
+            });
+            f.until(cx, idle);
+            act(&f, cx, |v, w, cx| {
+                if action == "quota" && i == 2 {
+                    assert!(v.session.failed.contains(&"memory"));
+                    assert!(v.session.retry_analysis_at.is_none());
+                } else {
+                    assert_eq!(v.hint_status(cx), "Live updates delayed");
+                    assert!(
+                        !v.session.failed.contains(&"memory"),
+                        "{action} failure {}: {}",
+                        i + 1,
+                        v.message
+                    );
+                    assert!(
+                        v.session.retry_analysis_at.unwrap() >= before + Duration::from_secs(delay)
+                    );
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.is_empty());
+            });
+        }
+        if failures == 5 {
+            act(&f, cx, |v, w, cx| {
+                v.session.retry_analysis_at = Some(std::time::Instant::now());
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.is_empty(), "silence exhausted the retry budget");
+            });
+        }
+        match action {
+            "stop" => stop(&f, cx),
+            "refresh" => act(&f, cx, |v, w, cx| v.click(A::Summary, w, cx)),
+            _ => act(&f, cx, |v, w, cx| {
+                if action == "outage" {
+                    let mut rows = TranscriptTurn::legacy(TALK);
+                    rows[2].private_audio = true;
+                    v.update_captions(TALK.into(), rows, cx);
+                    v.automate(Duration::ZERO, w, cx);
+                    assert!(v.streams.is_empty(), "private speech woke the queue");
+                }
+                if action != "quiet" {
+                    reveal(v, 3, cx);
+                }
+                if action != "quota" {
+                    v.session.retry_analysis_at = Some(std::time::Instant::now());
+                }
+                v.automate(Duration::ZERO, w, cx);
+                assert_eq!(v.streams.contains_key("memory"), action != "quota");
+            }),
+        }
+        f.until(cx, idle);
+        if action != "quota" {
+            assert_eq!(
+                agent.listened().len(),
+                if matches!(action, "refresh" | "quiet") {
+                    2
+                } else {
+                    3
+                },
+                "{action}"
+            );
+            assert!(!agent.delayed());
+            act(&f, cx, |v, _, _| assert_eq!(v.session.analysis_misses, 0));
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn stalled_audio_final_text_alone_warns_and_preserves_partial_work(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -3540,6 +3688,108 @@ fn backlog(dir: &Path) -> (Vec<String>, Vec<TranscriptTurn>) {
 }
 
 #[gpui_kit::test]
+fn replacement_context_reaches_the_first_question_command_or_update(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::desktop::talk::Destination;
+    for action in ["ask", "command", "update", "stall"] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        let (mut lines, mut rows) = backlog(&dir);
+        rows[0].manual_edit = Some("Revised first item".into());
+        lines[0] = "[00:00] Ada · Revised first item".into();
+        lines[1] = format!("[00:00] {} · Order 2", crate::live::MUTED);
+        rows[3].private_audio = true;
+        let mut old = attach(&f, &agent, context.path());
+        let (client, stream) = duplex(1 << 20);
+        let mut next = peer(stream);
+        let script = f.rt.spawn(async move {
+            old.temporary_or_resume(false).await;
+            old.respond("turn/start",json!({"turn":{"id":"first"}})).await;
+            old.answer("first",&update(json!({"note_ops":complete_note(),"board_ops":[
+                {"op":"create_topic","title":"Food","summary":null,"ref":"new-1"},
+                {"op":"add_fact","topic_id":"new-1","kind":"decision","text":"Confirmed lunch","turn_id":5,
+                    "quote":"Order 5","replaces_entry_id":null,"owner":null,"deadline":null}
+            ]})),100).await;
+            if action == "stall" {
+                for (id, clip) in [("late",23),("again",24)] {
+                    old.speech(id, &[clip]).await;
+                    old.miss_deadline(id, clip*100).await;
+                }
+            }
+            assert!(old.receive().await.is_none());
+            next.temporary_or_resume(false).await;
+            let p = next.speech("replacement", if action == "stall" { &[23,24] } else { &[] }).await;
+            let snapshot = state(&p);
+            assert!(message(&p).contains("Order 5\n"), "{action}: {}",message(&p));
+            assert!(message(&p).contains("Revised first item"));
+            for omitted in ["Order 1\n","Order 2\n","Order 4\n"] {
+                assert!(!message(&p).contains(omitted), "{action}: {omitted}");
+            }
+            assert_eq!(snapshot["note"]["sections"][0]["markdown"], "Salmon ordered.");
+            let fact = &snapshot["topics"][0]["facts"][0];
+            assert_eq!(fact["text"], "Confirmed lunch");
+            assert!(fact["entry_id"].as_str().is_some_and(|id| !id.is_empty()));
+            next.answer("replacement", &update(json!({"answer":"Lunch."})),100).await;
+            if action=="stall" {
+                let p = next.begin("question").await;
+                assert!(message(&p).contains("What was order 5?"));
+                assert!(!p["additionalContext"].to_string().contains("Order 4"));
+                next.answer("question",&update(json!({"answer":"Lunch."})),200).await;
+            }
+            assert!(next.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(client));
+        let counts: &[usize] = if action == "stall" {
+            &[22, 23, 24]
+        } else {
+            &[24]
+        };
+        for &count in counts {
+            act(&f, cx, |v, _, cx| {
+                v.update_captions(lines[..count].join("\n"), rows[..count].to_vec(), cx)
+            });
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        if action != "stall" {
+            act(&f, cx, |v, w, cx| {
+                v.click(A::AgentSearch("live".into()), w, cx)
+            });
+            f.until(cx, idle);
+        }
+        if action == "stall" {
+            act(&f, cx, |v, w, cx| v.automate(Duration::ZERO, w, cx));
+            f.until(cx, idle);
+        }
+        act(&f, cx, |v, w, cx| match action {
+            "ask" | "stall" => {
+                v.set("question", "What was order 5?", w, cx);
+                v.click(A::Ask, w, cx);
+            }
+            "command" => v
+                .dispatch_voice(
+                    1000,
+                    Destination::Command,
+                    "Review lunch.".into(),
+                    v.voice_target(cx),
+                    w,
+                    cx,
+                )
+                .unwrap(),
+            _ => {
+                v.session.refresh_board = true;
+                v.request("memory", w, cx).unwrap();
+            }
+        });
+        f.until(cx, idle);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn stalled_audio_skip_defers_large_review_to_stop_without_reconnecting(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -3557,6 +3807,7 @@ fn stalled_audio_skip_defers_large_review_to_stop_without_reconnecting(
             let turn = format!("drain{i}");
             let p = server.speech(&turn, &[]).await;
             assert_eq!(state(&p)["review_clips"], json!(batch));
+            assert_eq!(state(&p)["note_due"], i != 1);
             server
                 .answer(
                     &turn,
@@ -3613,18 +3864,20 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
             if stop_midway && i == 1 {
                 let lost = next.receive().await.unwrap();
                 assert_eq!(clips(&lost["params"]), ids);
+                assert_eq!(state(&lost["params"])["note_due"], false);
                 // Lose the transport before the start acknowledgment.
                 next = peer(replacement_server.take().unwrap());
                 next.temporary_or_resume(false).await;
             }
             let p = next.speech(&turn, &ids).await;
             assert!(state(&p)["review_clips"].is_null());
+            assert_eq!(state(&p)["note_due"], i != 1, "{turn}, stop={stop_midway}");
             if i == 0 {
                 assert!(message(&p).contains("Order 24"));
             }
             next.answer(
                 &turn,
-                &update(json!({"note_ops":complete_note()})),
+                &update(json!({"note_ops":if i == 0 { complete_note() } else { json!([]) }})),
                 100 * (i as u64 + 1),
             )
             .await;
@@ -3664,11 +3917,18 @@ fn drain_stalled_audio(cx: &mut gpui_kit::TestAppContext, stop_midway: bool) {
     });
     for last in [12, 20, 24] {
         act(&f, cx, |v, w, cx| {
+            v.meter["ms"] = json!(40_000 + last * 100);
             v.automate(Duration::ZERO, w, cx);
             assert!(v.streams.contains_key("memory"), "through {last}");
         });
         f.until(cx, idle);
         assert!(agent.covered().contains(&23));
+        act(&f, cx, |v, _, _| {
+            assert_eq!(
+                v.session.drafts.updated_ms,
+                Some(if last == 24 { 42_400 } else { 41_200 })
+            );
+        });
         assert_eq!(
             agent.listened(),
             std::iter::once(1).chain(5..=last).collect()
@@ -5035,6 +5295,80 @@ fn clips_of_earlier_recordings_are_never_sent(cx: &mut gpui_kit::TestAppContext)
             script.await.unwrap();
             replaced.await.unwrap();
         });
+    }
+}
+
+#[gpui_kit::test]
+fn small_audio_backlog_after_final_compaction_or_two_disconnects_warns(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for (disconnect, compact) in [(true, false), (false, true), (false, false)] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let (one, after) = duplex(1 << 20);
+        let (two, last) = duplex(1 << 20);
+        let script = f.rt.spawn(async move {
+            server.temporary_or_resume(false).await;
+            server.speech("first", &[1]).await;
+            server
+                .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            if !disconnect {
+                server.speech("miss", &[2, 3]).await;
+                server.finish("miss", "completed").await;
+            } else {
+                for stream in [after, last] {
+                    let lost = server.receive().await.unwrap();
+                    assert_eq!(clips(&lost["params"]), [2, 3]);
+                    server = peer(stream);
+                    server.temporary_or_resume(false).await;
+                }
+            }
+            let p = server.begin("final").await;
+            if !disconnect {
+                assert_eq!(state(&p)["review_clips"], json!([2, 3]));
+            }
+            if compact {
+                server
+                    .item(
+                        "completed",
+                        "final",
+                        json!({"type":"contextCompaction","id":"c"}),
+                    )
+                    .await;
+            }
+            server
+                .answer("final", &update(json!({"note_ops":complete_note()})), 200)
+                .await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(one));
+        f.rt.block_on(agent.replace_on_reconnect(two));
+        act(&f, cx, |v, _, cx| reveal(v, 1, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+        if !disconnect {
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        stop(&f, cx);
+        f.rt.block_on(script).unwrap();
+        let incomplete = compact || disconnect;
+        assert_eq!(
+            agent.listened(),
+            if incomplete {
+                [1].into()
+            } else {
+                [1, 2, 3].into()
+            }
+        );
+        assert_eq!(agent.recovery_pending(), incomplete);
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert_eq!(summary.contains("analysis is incomplete"), incomplete);
     }
 }
 
