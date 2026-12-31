@@ -361,14 +361,14 @@ fn corrected_preview_retries_once_after_release(cx: &mut gpui_kit::TestAppContex
 fn dismissing_a_preview_ends_its_request_even_after_a_correction(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    for case in ["dismiss", "late_dismiss"] {
+    for case in ["dismiss", "held_dismiss", "late_dismiss"] {
         preview_action(cx, case);
     }
 }
 
 #[gpui_kit::test]
 fn pinning_a_preview_keeps_it_without_a_second_request(cx: &mut gpui_kit::TestAppContext) {
-    for case in ["pin", "late_pin"] {
+    for case in ["pin", "held_pin", "late_pin"] {
         preview_action(cx, case);
     }
 }
@@ -429,6 +429,9 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
             v.change_hint(0, case == "pin", cx).unwrap();
         }
         correct_caption(v, cx, 1, "40", "14", false);
+        if matches!(case, "held_dismiss" | "held_pin") {
+            v.change_hint(0, case == "held_pin", cx).unwrap();
+        }
         if case == "steer" {
             v.session.hint_requested = true;
             v.preempt_agent(w, cx);
@@ -442,7 +445,11 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
     release.send(()).unwrap();
     f.until(cx, idle);
     act(&f, cx, |v, w, cx| {
-        assert_eq!(visible(v).len(), usize::from(case != "dismiss"), "{case}");
+        assert_eq!(
+            visible(v).len(),
+            usize::from(!matches!(case, "dismiss" | "held_dismiss")),
+            "{case}"
+        );
         for _ in 0..2 {
             v.automate(Duration::ZERO, w, cx);
             assert!(!v.streams.contains_key("memory"), "{case}");
@@ -458,13 +465,25 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
         assert_eq!(v.streams.contains_key("memory"), retry, "{case}");
     });
     f.until(cx, idle);
-    act(&f, cx, |v, _, _| {
+    act(&f, cx, |v, w, cx| {
         if retry {
             assert_eq!(visible(v), ["Can they deliver 14 trays?"], "{case}");
         } else {
             assert_eq!(
                 visible(v).len(),
                 usize::from(case.ends_with("pin")),
+                "{case}"
+            );
+            if case.ends_with("pin") {
+                v.change_hint(0, true, cx).unwrap();
+                v.reveal_queued_hints(cx);
+            } else {
+                v.click(A::UndoHint, w, cx);
+            }
+            assert!(visible(v).is_empty(), "{case}");
+            assert_eq!(
+                store::topics(&dir).unwrap().memory["history"][0]["state"],
+                "source_changed",
                 "{case}"
             );
         }
