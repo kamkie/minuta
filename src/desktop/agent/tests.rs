@@ -2130,7 +2130,13 @@ fn agent_replaces_a_linked_thread_only_when_it_is_gone(cx: &mut gpui_kit::TestAp
                     server
                         .send(json!({"id":request["id"],"result":wrong}))
                         .await;
-                    server.respond("thread/unsubscribe", json!({})).await;
+                    // A rejected resume drains the cleanup request and closes
+                    // the connection without waiting for an acknowledgement.
+                    let cleanup = server.receive().await.expect("missing unsubscribe");
+                    assert_eq!(cleanup["method"], "thread/unsubscribe");
+                    assert_eq!(cleanup["params"], json!({"threadId":"old"}));
+                    assert!(cleanup["id"].is_u64());
+                    assert_ne!(cleanup["id"], request["id"]);
                 }
                 Case::Lost => return,
             }
