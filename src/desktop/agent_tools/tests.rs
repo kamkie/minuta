@@ -3345,6 +3345,23 @@ fn timeline_citations_report_malformed_sources_in_note_receipts() {
 }
 
 #[test]
+fn timeline_citations_keep_ranges_and_hyphenated_words_intact() {
+    let live = aligned(&["5 minutes or three years"]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for (input, expected) in [
+        ("- [[t1:5]]–10 minutes", "- 00:00–00:01 · 5–10 minutes"),
+        (
+            "- [[t1:three]]-year plan",
+            "- 00:00–00:01 · three-year plan",
+        ),
+        ("- [[t1:5]] · Ada said 5.", "- 00:00–00:01 · Ada said 5."),
+        ("- [[t1:5]] — Ada said 5.", "- 00:00–00:01 — Ada said 5."),
+    ] {
+        assert_eq!(sources.details(input, &live.transcript), expected);
+    }
+}
+
+#[test]
 fn timeline_citations_keep_leading_facts_and_fill_only_details_timestamp_slots() {
     let mut live = aligned(&["420 square metres", "Ada will send the invoice"]);
     let body = "- [[t2:Ada will send the invoice]]\n- [[t1:420 square metres]] is the measured area.\n### [[t1:420 square metres]]\n- [[t9:Ben agreed]]\n1. **[[t1:420 square metres]]** · Ada measured 420 square metres.\n- Ada · [[t1:420 square metres]] · Ada measured 420 square metres.";

@@ -39,12 +39,15 @@ fn timestamp_slot(before: &str, after: &str, quote: &str) -> bool {
         .lines()
         .next()
         .unwrap_or_default()
-        .trim_start_matches(['*', '_'])
-        .trim_start();
-    let Some(statement) = after.strip_prefix(['·', '—', '–', '-']) else {
+        .trim_start_matches(['*', '_']);
+    let Some(statement) = after.trim_start().strip_prefix(['·', '—', '–', '-']) else {
         return false;
     };
-    if !statement.chars().any(char::is_alphanumeric) || prefix.starts_with('#') {
+    if !after.starts_with(char::is_whitespace)
+        || !statement.starts_with(char::is_whitespace)
+        || !statement.chars().any(char::is_alphanumeric)
+        || prefix.starts_with('#')
+    {
         return false;
     }
     let ordered = prefix
@@ -253,6 +256,15 @@ impl Citations<'_> {
             });
             let slot = details && interval.is_some() && timestamp_slot(&out, tail, quote);
             let inline = !quote.is_empty() && !private && !slot;
+            // Keep a range or hyphenated word intact when the quote begins it.
+            let attached = inline
+                && tail
+                    .trim_start_matches(['*', '_'])
+                    .starts_with(['-', '–', '—']);
+            if attached && let Some(time) = interval {
+                out.push_str(&time.label());
+                out.push_str(" · ");
+            }
             if inline {
                 for c in quote.chars() {
                     if matches!(c, '\\' | '*' | '_' | '[' | ']' | '`' | '<' | '>') {
@@ -261,7 +273,7 @@ impl Citations<'_> {
                     out.push(c);
                 }
             }
-            if let Some(interval) = interval {
+            if !attached && let Some(interval) = interval {
                 if inline {
                     out.push_str(" (");
                 }
