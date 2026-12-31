@@ -531,7 +531,7 @@ struct State {
     #[cfg(test)]
     reconnections: Option<usize>,
     #[cfg(test)]
-    replacement: Option<tokio::io::DuplexStream>,
+    replacements: std::collections::VecDeque<tokio::io::DuplexStream>,
 }
 
 /// A private command, as text or together with the clip of the user's voice.
@@ -1418,7 +1418,7 @@ impl Agent {
         #[cfg(test)]
         if let Some(count) = &mut state.reconnections {
             *count += 1;
-            if let Some(stream) = state.replacement.take() {
+            if let Some(stream) = state.replacements.pop_front() {
                 let gate = Arc::new(Gate::default());
                 let (reader, writer) = tokio::io::split(stream);
                 let (rpc, events) = Rpc::connect(reader, writer, Self::bridge(&gate), APPLY_LIMIT);
@@ -2689,9 +2689,10 @@ impl Agent {
             });
         }
         self.bill("final", charge.as_ref());
-        if self.watch.lock().recovery_audio && state.effective.audio == AgentAudio::Single {
+        if state.effective.audio == AgentAudio::Single {
             // Look for one still-readable clip using the same recording,
-            // privacy and edit checks as the live drain. The final is text only.
+            // privacy and edit checks as the live drain. A transport loss or
+            // final compaction can leave work without a prior timeout streak.
             let known = state.answered.union(&state.excluded).copied().collect();
             let pending = std::sync::atomic::AtomicBool::new(false);
             if let Some(document) = delta["document"].as_array()
@@ -2775,7 +2776,7 @@ impl Agent {
 
     #[cfg(test)]
     pub async fn replace_on_reconnect(&self, stream: tokio::io::DuplexStream) {
-        self.state.lock().await.replacement = Some(stream);
+        self.state.lock().await.replacements.push_back(stream);
     }
 
     #[cfg(test)]

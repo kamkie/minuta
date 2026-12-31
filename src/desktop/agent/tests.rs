@@ -5141,6 +5141,80 @@ fn clips_of_earlier_recordings_are_never_sent(cx: &mut gpui_kit::TestAppContext)
 }
 
 #[gpui_kit::test]
+fn small_audio_backlog_after_final_compaction_or_two_disconnects_warns(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for (disconnect, compact) in [(true, false), (false, true), (false, false)] {
+        let (Recording { f, dir, context }, agent) =
+            record_with_persistence(cx, AgentAudio::Single, false);
+        capture(&dir);
+        let mut server = attach(&f, &agent, context.path());
+        let (one, after) = duplex(1 << 20);
+        let (two, last) = duplex(1 << 20);
+        let script = f.rt.spawn(async move {
+            server.temporary_or_resume(false).await;
+            server.speech("first", &[1]).await;
+            server
+                .answer("first", &update(json!({"note_ops":complete_note()})), 100)
+                .await;
+            if !disconnect {
+                server.speech("miss", &[2, 3]).await;
+                server.finish("miss", "completed").await;
+            } else {
+                for stream in [after, last] {
+                    let lost = server.receive().await.unwrap();
+                    assert_eq!(clips(&lost["params"]), [2, 3]);
+                    server = peer(stream);
+                    server.temporary_or_resume(false).await;
+                }
+            }
+            let p = server.begin("final").await;
+            if !disconnect {
+                assert_eq!(state(&p)["review_clips"], json!([2, 3]));
+            }
+            if compact {
+                server
+                    .item(
+                        "completed",
+                        "final",
+                        json!({"type":"contextCompaction","id":"c"}),
+                    )
+                    .await;
+            }
+            server
+                .answer("final", &update(json!({"note_ops":complete_note()})), 200)
+                .await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        f.rt.block_on(agent.replace_on_reconnect(one));
+        f.rt.block_on(agent.replace_on_reconnect(two));
+        act(&f, cx, |v, _, cx| reveal(v, 1, cx));
+        update_now(&f, cx);
+        f.until(cx, idle);
+        act(&f, cx, |v, _, cx| reveal(v, 3, cx));
+        if !disconnect {
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        stop(&f, cx);
+        f.rt.block_on(script).unwrap();
+        let incomplete = compact || disconnect;
+        assert_eq!(
+            agent.listened(),
+            if incomplete {
+                [1].into()
+            } else {
+                [1, 2, 3].into()
+            }
+        );
+        assert_eq!(agent.recovery_pending(), incomplete);
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert_eq!(summary.contains("analysis is incomplete"), incomplete);
+    }
+}
+
+#[gpui_kit::test]
 fn refused_last_batch_after_stop_still_delivers_its_clip_once(cx: &mut gpui_kit::TestAppContext) {
     for refusals in [1, 2] {
         let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Single);
