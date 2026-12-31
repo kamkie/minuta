@@ -270,17 +270,40 @@ class Alignment(unittest.TestCase):
 
     def test_timing_probes_cannot_score_impossible_speaker_choices(self):
         for path in ("live", "offline"):
-            solo = self.row | dict(activity=[[0, 800, "A"]])
-            rows = [self.compare(path, "pl", s=s, probe=True) for s in (solo, span())]
+            solo = self.row | dict(activity=[[0, 800, "A"]], word_speakers=["A", "A"])
+            missing = self.row.copy()
+            del missing["activity"]
+            rows = [self.compare(path, "pl", s=s, probe=True) for s in (solo, missing)]
             sample = wx.summarize(rows)["forced"]
             self.assertEqual(sample["activity"], {"missing": 1, "single_voice": 1})
             self.assertEqual(sample["control"]["timed"], 4)
             self.assertEqual(sample["control"]["attribution_words"], 0)
             self.assertEqual(sample["control"]["unknown"], 0)
+
+    def test_interruption_owner_counts_without_exclusive_frames(self):
+        s = self.row | dict(end_ms=1600, activity=[[0, 1600, "A"], [640, 1120, "B"]],
+                            words=[["Tak", 40, 250], ["tak", 700, 950]])
+        for path, sample in (("offline", "eligible"), ("live", "forced")):
+            for start, end, wrong, unknown in ((.35, .55, 1, 0), (.7, .95, 0, 1)):
+                self.raw[1].update(start=start, end=end)
+                result = self.compare(path, "pl", s=s, probe=True)
+                self.assertEqual(result["sample"], sample)
+                self.assertEqual(result["activity_kind"], "single_voice")
+                metrics = wx.summarize([result])[sample]["control"]
+                self.assertEqual((metrics["attribution_words"], metrics["wrong"], metrics["unknown"]),
+                                 (2, wrong, unknown))
+
+    def test_ownership_survives_missing_voice_and_full_overlap(self):
+        for path in ("live", "offline"):
+            solo = self.row | dict(activity=[[0, 800, "A"]])
+            result = self.compare(path, "pl", s=solo, probe=True)
+            self.assertEqual(result["sample"], "forced")
+            self.assertEqual(result["control"]["wrong"], 1)
             overlap = self.row | dict(activity=[[0, 800, "A"], [0, 800, "B"]])
             result = self.compare(path, "pl", s=overlap, probe=True)
             self.assertEqual(result["activity_kind"], "no_exclusive_voice")
-            self.assertNotIn("attribution_words", result["control"])
+            self.assertEqual(result["control"]["attribution_words"], 2)
+            self.assertEqual(result["control"]["unknown"], 2)
 
     def test_word_mismatch_missing_and_reversed_times(self):
         self.raw[1]["word"] = "other"
