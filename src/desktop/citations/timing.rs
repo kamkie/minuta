@@ -57,9 +57,12 @@ fn following_statement<'a>(before: &str, after: &'a str) -> Option<&'a str> {
 // A dash or dot may introduce a continuation rather than a restatement.
 // In particular, "5" in "15" is not a second copy of the lower bound.
 fn repeats(statement: &str, quote: &str) -> bool {
+    let (Some(first), Some(last)) = (quote.chars().next(), quote.chars().next_back()) else {
+        return false;
+    };
     statement.match_indices(quote).any(|(start, _)| {
-        !statement[..start].ends_with(char::is_alphanumeric)
-            && !statement[start + quote.len()..].starts_with(char::is_alphanumeric)
+        !agent_tools::joins_excerpt(first, statement[..start].chars().rev())
+            && !agent_tools::joins_excerpt(last, statement[start + quote.len()..].chars())
     })
 }
 

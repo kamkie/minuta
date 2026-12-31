@@ -32,7 +32,7 @@ pub(super) use board::ensure_ids;
 pub(super) use note::Note;
 use spec::NAMESPACE;
 pub(super) use spec::{editor, functions, update};
-pub(super) use transcript::{moved_quote, quote_sources, revisable};
+pub(super) use transcript::{joins_excerpt, moved_quote, quote_sources, revisable};
 
 const MAX_OPS: usize = 40;
 // A retry repeats a call of the same turn. This covers dozens of the largest

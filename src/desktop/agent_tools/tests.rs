@@ -3485,6 +3485,34 @@ fn timeline_citations_report_malformed_sources_in_note_receipts() {
 }
 
 #[test]
+fn timeline_citations_only_deduplicate_whole_excerpts() {
+    let live = aligned(&["5 minutes or 500 units in three days", "寿司三つ"]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for (quote, statement) in [
+        ("5", "10.5 minutes"),
+        ("5", "5.5 minutes"),
+        ("5", "5–10 minutes"),
+        ("500", "1,500 units"),
+        ("500", "1\u{202f}500 units"),
+        ("three", "twenty-three days"),
+        ("5", "Ada corrected the count to 5.5."),
+    ] {
+        let body = format!("- [[t1:{quote}]] — {statement}");
+        assert_eq!(
+            sources.details(&body, &live.transcript),
+            format!("- 00:00–00:01 · {quote} — {statement}")
+        );
+    }
+    assert_eq!(
+        sources.details(
+            "- [[t2:寿司三つ]] · Adaは寿司三つを注文した。",
+            &live.transcript
+        ),
+        "- 00:01–00:02 · Adaは寿司三つを注文した。"
+    );
+}
+
+#[test]
 fn timeline_citations_keep_ranges_and_hyphenated_words_intact() {
     let live = aligned(&["5 minutes or three years", "Ada will send the invoice"]);
     let sources = crate::desktop::citations::Citations::new(&live.rows);

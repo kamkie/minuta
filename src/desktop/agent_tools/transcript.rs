@@ -403,6 +403,30 @@ impl Wording {
     }
 }
 
+// Check the edge of a literal excerpt without normalizing away its punctuation.
+// The iterator starts just outside the quote and runs away from it on either side.
+pub(in crate::desktop) fn joins_excerpt(
+    edge: char,
+    mut outside: impl Iterator<Item = char>,
+) -> bool {
+    let Some(next) = outside.next() else {
+        return false;
+    };
+    if next.is_alphanumeric() {
+        return !(Wording::spaceless(next) && Wording::spaceless(edge));
+    }
+    if matches!(next, '-' | '‐' | '‑' | '–' | '—' | '−') {
+        return outside.next().is_some_and(char::is_alphanumeric);
+    }
+    if edge.is_numeric()
+        && (Wording::sentence_punctuation(next)
+            || matches!(next, '/' | '’' | '\'' | '٫' | '٬' | '\u{a0}' | '\u{202f}'))
+    {
+        return outside.next().is_some_and(char::is_numeric);
+    }
+    is_combining_mark(next)
+}
+
 /// Invert the presentation cuts. Work in the same Unicode stream that
 /// resegment checked, so moved punctuation has no effect on word ownership.
 pub(in crate::desktop) fn quote_sources(
