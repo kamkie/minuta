@@ -344,6 +344,38 @@ fn intact_edges_of_a_shortened_edit_can_still_support_a_quote() {
 }
 
 #[test]
+fn a_moved_number_in_spaceless_text_does_not_keep_its_anchor() {
+    for (heard, likely) in [
+        ("椅子十五把桌子六十张", "椅子六十把桌子十五张"),
+        ("我们十五和六十个", "我们六十和十五个"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        for quote in ["六十", "十五"] {
+            let reply = live.board(json!([answer(quote)]));
+            assert_eq!(
+                reply["results"][0]["code"], "ambiguous_quote",
+                "{heard} {reply}"
+            );
+            assert!(live.topics.topics[0].questions[0].pending());
+        }
+    }
+}
+
+#[test]
+fn unchanged_spaceless_prefixes_and_suffixes_still_support_quotes() {
+    let raw = "椅子十五把桌子六十张";
+    for (likely, quote) in [
+        ("椅子十五把桌子七十张", "十五"),
+        ("椅子五把桌子六十张", "六十"),
+    ] {
+        let mut live = meeting(raw);
+        assert_eq!(edit(&mut live, raw, likely)["status"], "ok");
+        check_reloaded_answer(&mut live, quote, quote);
+    }
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (

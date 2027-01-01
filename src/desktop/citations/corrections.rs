@@ -151,10 +151,12 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
         {
             return false;
         }
-        // Compare both word positions. If the word count changed, only an
-        // intact prefix or suffix gives a unique alignment.
+        // Word counts alone cannot locate a quote within a run without
+        // spaces. Compare the attached text on both sides as well.
         let aligned = before.split_whitespace().count() == left.split_whitespace().count()
-            && after.split_whitespace().count() == right.split_whitespace().count();
+            && after.split_whitespace().count() == right.split_whitespace().count()
+            && before.rsplit(char::is_whitespace).next() == left.rsplit(char::is_whitespace).next()
+            && after.split(char::is_whitespace).next() == right.split(char::is_whitespace).next();
         let anchored = (before == left || after == right)
             && unique(&edit.heard, text)
             && unique(&edit.likely, text);
