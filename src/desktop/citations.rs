@@ -108,15 +108,24 @@ impl<'a> Citations<'a> {
         let source = &self.rows[*self.positions.get(&id)?];
         let target = &self.rows[i];
         let parts = target.timed_parts(self.rows);
-        if !quote.is_empty() && unique(target.visible(), quote) {
-            let start = target.visible().find(quote)?;
+        if !quote.is_empty()
+            && let Some(start) = target.visible().find(quote)
+        {
+            // Repeated words on one joined row do not identify a single cut.
+            let last = target.visible().rfind(quote)?;
+            if start == last
+                && unique(&source.display_text, quote)
+                && let Some(span) = source.span.filter(|s| s.start < s.end)
+            {
+                return Some(span);
+            }
             let mut offset = 0;
             return parts
                 .iter()
                 .filter_map(|(text, span)| {
                     let at = offset;
                     offset += text.len();
-                    (at < start + quote.len() && offset > start).then_some(*span)
+                    (at < last + quote.len() && offset > start).then_some(*span)
                 })
                 .reduce(TurnSpan::cover);
         }

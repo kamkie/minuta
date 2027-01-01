@@ -911,6 +911,7 @@ impl Desktop {
                 }
             }
             A::Evidence(i) => {
+                self.session.cited_span = None;
                 if let Some(item) = self.topics.topics.get(i) {
                     self.session.selected = Some(i);
                     if !self.recording {

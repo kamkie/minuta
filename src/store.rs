@@ -1065,43 +1065,72 @@ impl TranscriptTurn {
         // Match by position so repeated words keep their own recording times.
         let words =
             |c: &char| !c.is_whitespace() && !matches!(c, '.' | ',' | ':' | ';' | '?' | '!' | '…');
-        let mut physical = group.iter().flat_map(|(row, span)| {
-            row.display_text
-                .chars()
-                .filter(words)
-                .map(move |c| (c, *span))
-        });
+        let physical: Vec<_> = group
+            .iter()
+            .flat_map(|(row, span)| {
+                row.display_text
+                    .chars()
+                    .filter(words)
+                    .map(move |c| (c, *span))
+            })
+            .collect();
+        let visible: Vec<_> = group
+            .iter()
+            .flat_map(|(row, _)| {
+                row.visible()
+                    .char_indices()
+                    .filter(|(_, c)| words(c))
+                    .map(move |(at, c)| (c, row.turn_id, at))
+            })
+            .collect();
+        // A later correction can change the length. Keep the matching ends
+        // anchored and use the covered interval for the changed middle.
+        let common = physical
+            .iter()
+            .zip(&visible)
+            .take_while(|(a, b)| a.0.to_lowercase().eq(b.0.to_lowercase()))
+            .count();
+        let tail = physical
+            .iter()
+            .rev()
+            .zip(visible.iter().rev())
+            .take_while(|(a, b)| a.0.to_lowercase().eq(b.0.to_lowercase()))
+            .count();
+        let changed = physical
+            .get(common..physical.len() - tail)
+            .into_iter()
+            .flatten()
+            .map(|(_, span)| *span)
+            .reduce(TurnSpan::cover)
+            .or_else(|| {
+                physical
+                    .get(common.saturating_sub(1))
+                    .map(|(_, span)| *span)
+            });
         let mut parts = Vec::new();
         let mut start = 0;
         let mut current = None;
-        let fallback = || {
-            group
-                .iter()
-                .map(|(_, s)| *s)
-                .reduce(TurnSpan::cover)
-                .map(|s| (self.visible(), s))
-                .into_iter()
-                .collect()
-        };
-        for (row, _) in &group {
-            for (at, c) in row.visible().char_indices().filter(|(_, c)| words(c)) {
-                let Some((original, span)) = physical.next() else {
-                    return fallback();
-                };
-                if !original.to_lowercase().eq(c.to_lowercase()) {
-                    return fallback();
-                }
-                if row.turn_id == self.turn_id
-                    && let Some(previous) = current.replace(span)
-                    && previous != span
-                {
-                    parts.push((&self.visible()[start..at], previous));
-                    start = at;
-                }
+        for (i, &(_, id, at)) in visible.iter().enumerate() {
+            if id != self.turn_id {
+                continue;
             }
-        }
-        if physical.next().is_some() {
-            return fallback();
+            let from_start = (i < common).then(|| physical[i].1);
+            let from_end = (i >= visible.len() - tail)
+                .then(|| physical[physical.len() - (visible.len() - i)].1);
+            let span = match (from_start, from_end) {
+                (Some(a), Some(b)) => a.cover(b),
+                (Some(s), _) | (_, Some(s)) => s,
+                _ => match changed {
+                    Some(s) => s,
+                    None => return vec![],
+                },
+            };
+            if let Some(previous) = current.replace(span)
+                && previous != span
+            {
+                parts.push((&self.visible()[start..at], previous));
+                start = at;
+            }
         }
         if let Some(span) = current {
             parts.push((&self.visible()[start..], span));

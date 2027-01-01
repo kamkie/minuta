@@ -87,17 +87,31 @@ pub fn timed_speech(text: &str, turns: &[crate::store::TranscriptTurn], mut skip
         if crate::live::muted_line(line) || row.is_some_and(|r| r.hidden()) {
             continue;
         }
-        let count = row.map_or(1, |r| r.parts(line).len().max(1));
-        if skip >= count || row.is_some_and(|r| r.private_audio) {
-            skip = skip.saturating_sub(count);
+        let dialogue = row.map(|r| r.parts(line)).unwrap_or_default();
+        let count = dialogue.len().max(1);
+        if skip >= count {
+            skip -= count;
             continue;
         }
         let Some(row) = row else {
             lines.push(line.to_owned());
             continue;
         };
-        if let Some(dialogue) = row.dialogue_text(line, "\n") {
-            lines.extend(dialogue.lines().skip(skip).map(str::to_owned));
+        if !dialogue.is_empty() {
+            for (j, part) in dialogue.iter().enumerate().skip(skip) {
+                let stamp = row
+                    .span
+                    .and_then(|span| {
+                        let start = part.start;
+                        let end = dialogue.get(j + 1).map_or(span.end, |next| next.start);
+                        (span.start <= start && start < end && end <= span.end)
+                            .then(|| crate::store::TurnSpan { start, end, ..span }.range())
+                    })
+                    .unwrap_or_else(|| {
+                        format!("{:02}:{:02}", part.start / 60000, part.start / 1000 % 60)
+                    });
+                lines.push(format!("[{stamp}] {} · {}", part.speaker, part.text.trim()));
+            }
             skip = 0;
             continue;
         }

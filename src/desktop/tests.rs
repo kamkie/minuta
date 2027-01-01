@@ -2643,8 +2643,11 @@ fn details_recording_ranges_jump_inside_a_join(cx: &mut TestAppContext) {
         );
         w.click(action, cx);
         w.render_frame(cx);
-        assert_eq!(w.find(("caption-time", 0usize)).label(), Some("00:20"));
+        assert_eq!(entity.read(cx).session.cited_span, Some((1, last)));
+        assert_eq!(w.find(("caption-time", 0usize)).label(), Some("00:00"));
         assert!(w.find_all(("caption-body", 1usize)).is_empty());
+        entity.update(cx, |v, cx| v.click(A::Evidence(0), w, cx));
+        assert_eq!(entity.read(cx).session.cited_span, None);
     });
 }
 

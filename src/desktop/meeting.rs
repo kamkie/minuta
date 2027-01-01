@@ -905,7 +905,7 @@ impl Desktop {
                     }
                     offset += part.len();
                 }
-                Some((span, range?))
+                range
             });
             let parts = turn.map(|row| row.parts(line)).unwrap_or_default();
             let split = !parts.is_empty();
@@ -922,7 +922,6 @@ impl Desktop {
             let time_cell = || div().w(px(48.)).flex_shrink_0();
             let timestamp = |stamp: String, part: usize| {
                 if part == 0
-                    && focus.is_none()
                     && let Some(turn) = turn
                     && let Some(span) = turn.span
                     && let Some(range) = overlaps.get(i).copied().flatten()
@@ -963,7 +962,7 @@ impl Desktop {
                 let unchanged = displayed == words;
                 let mut body =
                     SelectableText::new("caption", displayed.into_owned()).in_paint_order();
-                if let Some((_, range)) = &focus
+                if let Some(range) = &focus
                     && unchanged
                     && !split
                 {
@@ -1003,10 +1002,7 @@ impl Desktop {
                 // Both controls apply to the entire turn, never to an individual speaker.
                 r = r.child(time_cell()).child(speaker_cell());
             } else if !stamp.is_empty() {
-                let stamp = focus
-                    .as_ref()
-                    .map_or_else(|| stamp.to_owned(), |(s, _)| short_time(s.start));
-                r = r.child(timestamp(stamp, 0));
+                r = r.child(timestamp(stamp.to_owned(), 0));
             }
             let mut edit_whole = None;
             if !speaker.is_empty() && (!split || editable) {
