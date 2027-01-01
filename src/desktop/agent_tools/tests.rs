@@ -2187,7 +2187,7 @@ fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
 fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
     // Captions, spelling fix, correction that matters, captions it changed.
     type Case<'a> = ([&'a str; 2], Option<[&'a str; 2]>, [&'a str; 2], &'a [u64]);
-    let cases: [Case; 20] = [
+    let cases: [Case; 25] = [
         (
             ["budżeeet", "20 zł"],
             Some(["budżeeet 20", "budżet 20"]),
@@ -2265,6 +2265,23 @@ fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
             &[1, 2],
         ),
         (["we go", "on Friday"], None, ["Friday", "Friday?"], &[2]),
+        // Punctuation and wording change together.
+        (
+            ["We can ship.", "Friday morning"],
+            None,
+            ["ship. Friday", "ship? Monday"],
+            &[1, 2],
+        ),
+        (
+            ["We can ship.", "Friday morning"],
+            None,
+            ["ship. Friday", "ship. Monday"],
+            &[2],
+        ),
+        // Unspaced text joins two captions in one word.
+        (["预算", "20元"], None, ["预算20元", "预算12元"], &[2]),
+        (["预算", "20元"], None, ["预算20元", "预算210元"], &[2]),
+        (["预算", "20元"], None, ["预算20元", "预算约20元"], &[1, 2]),
     ];
     for (before, spelling, [heard, likely], expected) in cases {
         let mut live = aligned(&before);
@@ -2275,33 +2292,27 @@ fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
             assert_eq!(statuses(&reply), ["ok"], "{before:?} {reply}");
         };
         let fix = |heard: &str, likely: &str, spelling: bool| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99,"spelling_only":spelling});
-        patch(&mut live, boundary(&[1, 2], &[&before.join(" ")]));
+        let space = if before[0] == "预算" { "" } else { " " };
+        patch(&mut live, boundary(&[1, 2], &[&before.join(space)]));
         if let Some([heard, likely]) = spelling {
             patch(&mut live, fix(heard, likely, true));
             assert!(changed(&live, 0).is_empty());
         }
         patch(&mut live, fix(heard, likely, false));
         assert_eq!(changed(&live, 0), expected, "{before:?} {heard} {likely}");
+        // A hint that is still being written depends on the same captions.
+        let read = live.rows.iter().map(|r| (r.turn_id, 0)).collect();
+        let found = live.edits.outdated(&read, &live.rows);
+        let found = found.into_iter().collect::<Vec<_>>();
+        assert_eq!(found, expected, "in flight: {before:?} {heard} {likely}");
     }
-    // Unspaced text joins two captions in one word.
-    let mut live = aligned(&["预算", "20元"]);
-    live.engine.separate_editor = true;
-    for op in [
-        boundary(&[1, 2], &["预算20元"]),
-        json!({"op":"correct","turn_id":1,"heard":"预算20元","likely":"预算12元","reason":"Audio","confidence":0.99}),
-    ] {
-        let rev = live.rev("transcript_rev");
-        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    }
-    assert_eq!(changed(&live, 0), [2]);
 }
 
 #[test]
 fn a_correction_that_was_taken_back_after_a_join_is_recognized() {
     // Captions, corrections after joining them, captions that read differently.
     type Case<'a> = ([&'a str; 2], &'a [[&'a str; 2]], &'a [u64]);
-    let cases: [Case; 9] = [
+    let cases: [Case; 16] = [
         (
             ["the launch is on", "20 March"],
             &[["20", "12"], ["12", "20"]],
@@ -2341,16 +2352,44 @@ fn a_correction_that_was_taken_back_after_a_join_is_recognized() {
             &[["is 20", "is not 20"]],
             &[1, 2],
         ),
+        (
+            ["the price is", "20 zł"],
+            &[["is 20", "is not 20"], ["not 20", "20"]],
+            &[],
+        ),
+        (
+            ["the price is not", "20 zł"],
+            &[["not 20", "20"], ["20", "not 20"]],
+            &[],
+        ),
+        // The space between both captions was removed, then put back.
+        (["it goes a", "part now"], &[["a part", "apart"]], &[1, 2]),
+        (
+            ["it goes a", "part now"],
+            &[["a part", "apart"], ["apart", "a part"]],
+            &[],
+        ),
+        // Each caption is restored on its own.
+        (
+            ["the launch in March", "for ten people"],
+            &[["March for ten", "April for twelve"], ["April", "March"]],
+            &[2],
+        ),
+        (
+            ["the launch in March", "for ten people"],
+            &[["March for ten", "April for twelve"], ["twelve", "ten"]],
+            &[1],
+        ),
+        (
+            ["We can ship.", "Friday"],
+            &[["ship. Friday", "ship? Monday"], ["Monday", "Friday"]],
+            &[1],
+        ),
     ];
     for (before, corrections, expected) in cases {
         let mut live = aligned(&before);
         live.engine.separate_editor = true;
-        let sent = live
-            .rows
-            .iter()
-            .map(|r| (r.turn_id, r.visible().to_owned()));
-        let sent = sent.collect::<std::collections::BTreeMap<_, _>>();
-        let read = sent.keys().map(|id| (*id, 0)).collect();
+        let read = live.rows.iter().map(|r| (r.turn_id, 0)).collect();
         let space = if before[0].is_ascii() { " " } else { "" };
         let mut ops = vec![boundary(&[1, 2], &[&before.join(space)])];
         ops.extend(corrections.iter().map(|[heard, likely]| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99})));
@@ -2359,7 +2398,7 @@ fn a_correction_that_was_taken_back_after_a_join_is_recognized() {
             let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
             assert_eq!(statuses(&reply), ["ok"], "{before:?} {reply}");
         }
-        let found = live.edits.outdated(&read, &sent, &live.rows);
+        let found = live.edits.outdated(&read, &live.rows);
         let found = found.into_iter().collect::<Vec<_>>();
         assert_eq!(found, expected, "{before:?} {corrections:?}");
     }

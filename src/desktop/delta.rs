@@ -23,30 +23,6 @@ struct FollowUp {
     unanswered: Option<(Option<String>, String)>,
 }
 
-/// Captions a request was given: when, and with which wording.
-#[derive(Default)]
-struct Sent {
-    at: Read,
-    words: std::collections::BTreeMap<u64, String>,
-}
-
-impl Sent {
-    /// A caption it was given earlier keeps its first wording.
-    fn add(&mut self, rows: &[TranscriptTurn], edits: &Edits) {
-        for row in rows {
-            self.at.entry(row.turn_id).or_insert_with(|| {
-                self.words.insert(row.turn_id, row.visible().to_owned());
-                edits.len()
-            });
-        }
-    }
-
-    /// Captions whose words no longer say what the request was given.
-    fn corrected(&self, rows: &[TranscriptTurn], edits: &Edits) -> std::collections::BTreeSet<u64> {
-        edits.outdated(&self.at, &self.words, rows)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct DeltaLive {
     pub engine: Engine,
@@ -65,8 +41,8 @@ pub(super) struct DeltaLive {
     queued: Vec<usize>,
     edits: Edits,
     // A private command can run while the next update waits for its turn.
-    update: Sent,
-    command: Sent,
+    update: Read,
+    command: Read,
     // At most one is pending, however many hints a correction costs.
     follow_up: Option<FollowUp>,
 }
@@ -75,7 +51,9 @@ impl DeltaLive {
     /// The running update has these captions in their current wording, unless
     /// it received them earlier.
     pub(super) fn read(&mut self, rows: &[TranscriptTurn]) {
-        self.update.add(rows, &self.edits);
+        for row in rows {
+            self.update.entry(row.turn_id).or_insert(self.edits.len());
+        }
     }
 
     fn follow_up(&mut self, next: FollowUp) {
@@ -222,7 +200,7 @@ impl Desktop {
         let batch = self.orientation()?;
         let delta = self.session.drafts.delta.as_mut()?;
         delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
-        delta.update = Sent::default();
+        delta.update.clear();
         delta.read(&self.turns);
         // A newer request already works with the corrected captions.
         if self.session.hint_run.as_ref().is_some_and(|r| r.requested) {
@@ -323,8 +301,8 @@ impl Desktop {
             if let Some(live) = &mut self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
                 if command {
-                    live.command = Sent::default();
-                    live.command.add(&self.turns, &live.edits);
+                    let edits = live.edits.len();
+                    live.command = self.turns.iter().map(|r| (r.turn_id, edits)).collect();
                 } else {
                     live.read(&self.turns);
                 }
@@ -384,13 +362,13 @@ impl Desktop {
             self.session.hint_run.clone()
         };
         if let Some(run) = &mut run {
-            let sent = if command {
+            let read = if command {
                 &delta.command
             } else {
                 &delta.update
             };
-            run.read.clone_from(&sent.at);
-            run.corrected = sent.corrected(&self.turns, &delta.edits);
+            run.read.clone_from(read);
+            run.corrected = delta.edits.outdated(read, &self.turns);
         }
         let current = || {
             self.session

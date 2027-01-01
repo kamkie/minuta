@@ -859,10 +859,10 @@ pub(super) fn apply(
     base: u64,
     edits: &mut Vec<Edit>,
 ) -> Op {
-    let lengths = |rows: &[TranscriptTurn], ids: &[u64]| {
+    let texts = |rows: &[TranscriptTurn], ids: &[u64]| {
         let found = ids.iter().filter_map(|id| {
             let row = rows.iter().find(|r| r.turn_id == *id)?;
-            Some((*id, super::edits::size(&scan(row.visible()))))
+            Some((*id, row.visible().to_owned()))
         });
         found.collect::<Vec<_>>()
     };
@@ -870,10 +870,9 @@ pub(super) fn apply(
         TranscriptOp::Attribute { .. } => patch(m, rows, op, ledger, base),
         TranscriptOp::Resegment { turn_ids, .. } => {
             let ids = turn_ids.clone();
-            let before = lengths(rows, &ids);
+            let before = texts(rows, &ids);
             let result = patch(m, rows, op, ledger, base)?;
-            let after = lengths(rows, &ids);
-            edits.push(Edit::Moved { before, after });
+            edits.push(Edit::moved(before, &texts(rows, &ids)));
             Ok(result)
         }
         TranscriptOp::Correct {
@@ -884,14 +883,11 @@ pub(super) fn apply(
         } => {
             let (id, material) = (*turn_id, !spelling_only);
             let heard = heard.trim().to_owned();
-            let text = |rows: &[TranscriptTurn]| {
-                let row = rows.iter().find(|r| r.turn_id == id);
-                row.map(|r| r.visible().to_owned()).unwrap_or_default()
-            };
-            let before = text(rows);
+            let before = texts(rows, &[id]);
             let result = patch(m, rows, op, ledger, base)?;
-            let after = text(rows);
-            edits.extend(Edit::corrected(id, &before, &after, &heard, material));
+            for ((_, before), (_, after)) in before.into_iter().zip(texts(rows, &[id])) {
+                edits.extend(Edit::corrected(id, before, &after, &heard, material));
+            }
             Ok(result)
         }
     }
