@@ -86,13 +86,13 @@ fn attached_prefix_len(before: &str, quote: &str) -> usize {
 
 // A protected source can start partway through any reading. Follow its
 // longest contiguous run of words across reflow and nested wikilinks.
-fn protected_prefix(body: &str, reading: &str) -> usize {
+fn protected_prefix(body: &str, reading: &str) -> (usize, bool) {
     let words = reading.split_whitespace().collect::<Vec<_>>();
-    let mut matched = 0;
+    let mut matched = (0, false);
     for start in 0..words.len() {
         let mut rest = body;
         let mut link = false;
-        for word in &words[start..] {
+        for (i, word) in words.iter().enumerate().skip(start) {
             rest = rest.trim_start();
             if let Some(inner) = rest.strip_prefix("[[") {
                 link = true;
@@ -114,29 +114,71 @@ fn protected_prefix(body: &str, reading: &str) -> usize {
                     continue;
                 }
             }
-            matched = matched.max(body.len() - rest.len());
+            matched = matched.max((body.len() - rest.len(), i + 1 == words.len()));
         }
     }
     matched
 }
 
-// When no reading matches a broken marker, withhold the unverified fragment
-// up to the next independent Markdown block, citation or wikilink.
+// A wikilink may be part of the private wording, even if its label changed.
+// A subsequent turn marker starts independent evidence.
+fn private_fragment(body: &str) -> &str {
+    let layer = [crate::store::NOTE_MARKER, crate::store::DETAIL_MARKER]
+        .iter()
+        .filter_map(|marker| body.find(marker))
+        .min()
+        .unwrap_or(body.len());
+    let end = body[..layer]
+        .match_indices("[[t")
+        .find(|(i, _)| {
+            body[i + 3..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with(|c: char| c.is_ascii_digit() || c == ':')
+        })
+        .map_or(layer, |(i, _)| i);
+    &body[..end]
+}
+
+fn private_closer(body: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut rest = body;
+    let mut ticks = 0;
+    while let Some(at) = rest.find(['[', ']', '`']) {
+        rest = &rest[at..];
+        if rest.starts_with('`') {
+            let tail = rest.trim_start_matches('`');
+            let width = rest.len() - tail.len();
+            if ticks == 0 {
+                ticks = width;
+            } else if ticks == width {
+                ticks = 0;
+            }
+            rest = tail;
+        } else if ticks != 0 {
+            rest = &rest[1..];
+        } else if let Some(tail) = rest.strip_prefix("[[") {
+            depth += 1;
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("]]") {
+            if depth == 0 {
+                return Some(body.len() - tail.len());
+            }
+            depth -= 1;
+            rest = tail;
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    None
+}
+
+// Keep unverified words private up to the next independent Markdown block.
 fn markdown_boundary(body: &str) -> usize {
-    let end = [
-        "[[",
-        "\n\n",
-        "\r\n\r\n",
-        crate::store::NOTE_MARKER,
-        crate::store::DETAIL_MARKER,
-    ]
-    .iter()
-    .filter_map(|s| body.find(s))
-    .min()
-    .unwrap_or(body.len());
-    for (i, _) in body[..end].match_indices('\n') {
+    for (i, _) in body.match_indices('\n') {
         let line = body[i + 1..].trim_start_matches([' ', '\t']);
-        if line.starts_with('#')
+        if line.starts_with(['\n', '\r', '#', '>'])
+            || line.starts_with("```")
+            || line.starts_with("~~~")
             || line
                 .strip_prefix(['-', '+', '*'])
                 .is_some_and(|s| s.starts_with(char::is_whitespace))
@@ -146,29 +188,35 @@ fn markdown_boundary(body: &str) -> usize {
                     .strip_prefix(['.', ')'])
                     .is_some_and(|s| s.starts_with(char::is_whitespace))
         {
-            return i;
+            return body[..i].trim_end_matches('\r').len();
         }
     }
-    body[..end].trim_end_matches(['\n', '\r']).len()
+    body.trim_end_matches(['\n', '\r']).len()
 }
 
 fn after_private<'a>(body: &'a str, row: &TranscriptTurn) -> (&'a str, bool) {
-    let matched = [row.visible(), &row.raw_text, &row.display_text]
+    let fragment = private_fragment(body);
+    let (matched, complete) = [row.visible(), &row.raw_text, &row.display_text]
         .into_iter()
         .chain(row.prior_evidence.iter().map(String::as_str))
-        .map(|reading| protected_prefix(body, reading))
+        .map(|reading| protected_prefix(fragment, reading))
         .max()
         .unwrap_or_default();
-    let remaining = &body[matched..];
-    if let Some((excerpt, tail)) = remaining.split_once("]]")
-        && !excerpt.contains("[[")
-    {
-        return (tail, false);
+    let remaining = &fragment[matched..];
+    // Across blocks only the verified wording can lead to a closer.
+    // A literal bracket pair in a later paragraph belongs to that paragraph.
+    let block = markdown_boundary(fragment);
+    if matched > block {
+        if let Some(tail) = remaining.trim_start_matches([' ', '\t']).strip_prefix("]]") {
+            return (&body[fragment.len() - tail.len()..], false);
+        }
+    } else if let Some(end) = private_closer(&fragment[matched..block]) {
+        return (&body[matched + end..], false);
     }
-    let cut = if matched > 0 {
+    let cut = if complete {
         matched
     } else {
-        markdown_boundary(body)
+        matched + markdown_boundary(remaining)
     };
     (body[cut..].trim_start_matches([' ', '\t']), true)
 }

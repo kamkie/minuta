@@ -989,6 +989,7 @@ fn split(
     let new = create(board, title, summary)?;
     let mut target = board.topics.remove(new);
     let item = &mut board.topics[at];
+    let owner = merge::history::card_owner(item);
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut item.questions)
         .into_iter()
         .partition(|q| ids.contains(&q.question_id));
@@ -1021,7 +1022,7 @@ fn split(
     if let Some(next) = item.fields.get("next_entry") {
         target.fields.insert("next_entry".into(), next.clone());
     }
-    merge::history::split(item, &mut target);
+    merge::history::split(item, &mut target, owner);
     conversation::sync_questions(&mut target);
     let to = topic_key(&target);
     let (count, left) = (fact_count(&target), fact_count(item));
