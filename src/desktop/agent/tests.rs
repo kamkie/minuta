@@ -315,7 +315,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
                 {"op":"open_question","topic_id":"new-1","text":"Who brings the rice?","intent":"rice-owner",
                     "turn_ids":[2],"known":null,"gaps":null,"ref":"new-2"},
                 {"op":"update_question","question_id":"new-2","state":"answered","known":null,"gaps":null,
-                    "answer":"Ben, on Friday","answer_turn_id":3,"answer_quote":"Ben brings the rice","speaker_independent":null},
+                    "answer":"Ben, on Friday","answer_turn_id":3,"answer_quote":"Ben brings the rice","speaker_independent":null,"completed_task_ids":null},
                 {"op":"update_topic","topic_id":"missing","title":"No","status":null,"summary":null}
             ],
             "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"It is open",

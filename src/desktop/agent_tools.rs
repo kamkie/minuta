@@ -345,6 +345,25 @@ impl Engine {
                 .map(|q| json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text}))
         });
         state["open_questions"] = questions.collect();
+        // A parked question can still be answered, along with the tasks it left.
+        let parked = m
+            .topics
+            .topics
+            .iter()
+            .filter(|t| !board::closed_by_user(t))
+            .flat_map(|t| t.questions.iter().map(move |q| (t, q)))
+            .filter(|(_, q)| q.state == crate::store::AnswerState::Deferred)
+            .map(|(t, q)| {
+                let tasks = tasks::follow_ups(m.topics, t, q, m.rows, m.rows.len())
+                    .into_iter()
+                    .map(|(id, h)| json!({"task_id":id,"text":h.text}))
+                    .collect::<Vec<_>>();
+                json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text,"tasks":tasks})
+            })
+            .collect::<Vec<_>>();
+        if !parked.is_empty() {
+            state["deferred_questions"] = json!(parked);
+        }
         let revised = m
             .rows
             .iter()

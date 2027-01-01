@@ -186,6 +186,69 @@ pub(super) fn apply(
     }
 }
 
+/// Open tasks that can be waiting for this question: recorded on its topic
+/// after it was asked and before row `end`. Which of them only wait for the
+/// answer is the model's call. Anything the user marked stays out.
+pub(super) fn follow_ups<'a>(
+    board: &store::MeetingTopics,
+    topic: &'a store::Topic,
+    question: &store::SpokenQuestion,
+    rows: &[store::TranscriptTurn],
+    end: usize,
+) -> Vec<(String, &'a store::Highlight)> {
+    let at = |id: u64| rows.iter().position(|r| r.turn_id == id);
+    let Some(asked) = question
+        .sources
+        .iter()
+        .filter_map(|s| at(s["turn_id"].as_u64()?))
+        .min()
+    else {
+        return vec![];
+    };
+    topic
+        .related
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| {
+            h.kind == store::Kind::Action
+                && at(h.turn_id).is_some_and(|i| (asked..end).contains(&i))
+        })
+        .map(|(i, h)| (task_id(topic, h, i), h))
+        .filter(|(id, _)| board.memory["task_results"][id].is_null())
+        .collect()
+}
+
+/// Complete a follow-up with the answer it was waiting for.
+pub(super) fn answered(
+    board: &mut store::MeetingTopics,
+    id: &str,
+    question: &str,
+    proof: &Value,
+    topic: &str,
+    intent: &str,
+) {
+    board.memory["task_results"][id] = json!({"outcome":Outcome::Completed,
+        "turn_id":proof["turn_id"],"quote":proof["quote"],"question_id":question});
+    close_cues(board, id, topic, intent);
+}
+
+pub(super) fn reopen(board: &mut store::MeetingTopics, id: &str) {
+    if let Some(results) = board.memory["task_results"].as_object_mut() {
+        results.remove(id);
+    }
+    reopen_cues(board, id);
+}
+
+fn reopen_cues(board: &mut store::MeetingTopics, id: &str) {
+    for row in board.memory["history"].as_array_mut().into_iter().flatten() {
+        if row["closed_by_task"] == id && opportunities::stage(row) == Some(Stage::Addressed) {
+            row["state"] = json!(Stage::Unaddressed);
+            row["resolution"] = Value::Null;
+            row["closed_by_task"] = Value::Null;
+        }
+    }
+}
+
 fn close_cues(board: &mut store::MeetingTopics, id: &str, topic: &str, intent: &str) {
     if intent.is_empty() {
         return;
@@ -213,13 +276,7 @@ pub(super) fn toggle(board: &mut store::MeetingTopics, id: &str) -> bool {
     board.memory["task_results"][id] =
         json!({"manual":true,"outcome":done.then_some(Outcome::Completed)});
     if !done {
-        for row in board.memory["history"].as_array_mut().into_iter().flatten() {
-            if row["closed_by_task"] == id && opportunities::stage(row) == Some(Stage::Addressed) {
-                row["state"] = json!(Stage::Unaddressed);
-                row["resolution"] = Value::Null;
-                row["closed_by_task"] = Value::Null;
-            }
-        }
+        reopen_cues(board, id);
     } else if let Some((key, intent)) = board.topics.iter().find_map(|topic| {
         topic
             .related

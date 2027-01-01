@@ -571,7 +571,16 @@ pub(super) fn merge(
                 && !matches!(kind, Some(Kind::Question | Kind::Deferred))
                 && change["state"] != "deferred"
         });
-        let revised_answer = covered_fact
+        // A later answer settles a question parked with its topic, unless the
+        // user parked it.
+        let parked = current.is_some_and(|i| {
+            let item = &state.topics[i];
+            matches!(item.status, TopicStatus::Deferred)
+                && item.fields.get("manual") == Some(&Value::Bool(false))
+                && valid_fact_kind
+                && !matches!(kind, Some(Kind::Question | Kind::Deferred))
+        });
+        let revised_answer = (covered_fact || parked)
             && matches!(change["state"].as_str(), Some("answered" | "negative"))
             && current.is_some_and(|i| {
                 state.topics[i].questions.iter().any(|q| {
@@ -919,7 +928,13 @@ pub(super) fn merge(
         }
         if resolved {
             item.fields.insert("manual".into(), json!(false));
-            item.status = if status == "deferred" {
+            // Answering one parked question leaves its siblings parked.
+            let parked = matches!(item.status, TopicStatus::Deferred)
+                && item
+                    .questions
+                    .iter()
+                    .any(|q| q.state == AnswerState::Deferred);
+            item.status = if status == "deferred" || parked {
                 TopicStatus::Deferred
             } else {
                 TopicStatus::Covered
@@ -2578,6 +2593,99 @@ mod tests {
             assert_eq!(open(&board.topics[0]), resumed);
             assert_eq!(board.topics[0].questions.len(), if resumed { 2 } else { 1 });
             assert!(!board.topics[0].questions[0].pending());
+        }
+    }
+
+    #[test]
+    fn a_later_answer_settles_an_automatically_deferred_topic_and_its_follow_up() {
+        let turns = [
+            "Who covers first aid? Who chairs?",
+            "Later. I will ask HR and print the maps.",
+            "Maria covers first aid. Nobody chairs.",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| json!({"turn_id":i + 1,"index":i,"speaker":"Ada","text":text}))
+        .collect::<Vec<_>>();
+        let question = |intent: &str, text: &str| {
+            json!({"id":"item-1","title":"Safety","kind":"question","turn_id":1,
+            "quote":text,"question_text":text,"intent":intent,"question_turn_ids":[1],"state":"open"})
+        };
+        let defer = |intent: &str| {
+            json!({"id":"item-1","kind":"observation","turn_id":2,"quote":"Later.",
+            "intent":intent,"state":"deferred","known":"Later"})
+        };
+        let action = |text: &str, quote: &str| json!({"id":"item-1","kind":"action","turn_id":2,"quote":quote,"text":text});
+        for (sibling, state, quote) in [
+            (false, "answered", "Maria covers first aid."),
+            (false, "negative", "Nobody"),
+            (true, "answered", "Maria covers first aid."),
+        ] {
+            let mut board = MeetingTopics::default();
+            let mut asked = vec![question("first-aid", "Who covers first aid?")];
+            asked[0]["id"] = Value::Null;
+            let mut parked = vec![
+                action("Ask HR", "ask HR"),
+                action("Print maps", "print the maps"),
+                defer("first-aid"),
+            ];
+            if sibling {
+                asked.push(question("chair", "Who chairs?"));
+                parked.push(defer("chair"));
+            }
+            merge(
+                &mut board,
+                &[],
+                &turns,
+                0..1,
+                &json!({"changes":asked}),
+                Some(""),
+            )
+            .unwrap();
+            let before = board.topics.clone();
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                1..2,
+                &json!({"changes":parked}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(matches!(board.topics[0].status, TopicStatus::Deferred));
+            board = serde_json::from_value(json!(board)).unwrap();
+            let before = board.topics.clone();
+            let id = super::super::tasks::context(&board)[0]["id"].clone();
+            let data = json!({"changes":[{"id":"item-1","kind":"observation","turn_id":3,"quote":quote,
+                    "intent":"first-aid","state":state,"known":quote,"gaps":[]}],
+                "action_results":[{"id":id,"outcome":"completed","turn_id":3,"quote":quote}]});
+
+            // A deferral by the user stays in force.
+            let mut manual = board.clone();
+            manual.topics[0].fields.insert("manual".into(), json!(true));
+            let held = manual.topics.clone();
+            merge(&mut manual, &held, &turns, 2..3, &data, Some("")).unwrap();
+            assert_eq!(json!(manual.topics), json!(held));
+
+            // An answer to some other question cannot reopen it either.
+            let mut other = board.clone();
+            let mut unknown = data.clone();
+            unknown["changes"][0]["intent"] = json!("parking");
+            unknown["action_results"] = json!([]);
+            merge(&mut other, &before, &turns, 2..3, &unknown, Some("")).unwrap();
+            assert_eq!(json!(other.topics), json!(before));
+
+            merge(&mut board, &before, &turns, 2..3, &data, Some("")).unwrap();
+            let topic = &board.topics[0];
+            assert_eq!(json!(topic.questions[0].state), state);
+            assert_eq!(topic.questions[0].answer.as_ref().unwrap()["turn_id"], 3);
+            // A question still parked keeps the topic parked.
+            let expected = if sibling { "deferred" } else { "covered" };
+            assert_eq!(json!(topic.status), expected);
+            let tasks = super::super::tasks::context(&board);
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(tasks[0]["outcome"], "completed");
+            assert!(tasks[1]["outcome"].is_null());
         }
     }
 

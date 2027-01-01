@@ -95,7 +95,8 @@ fn board() -> Value {
             "answer":text("The answer as stated by participants."),
             "answer_turn_id":number("Turn containing answer_quote."),
             "answer_quote":text("Short contiguous substring copied from the answering turn's text field."),
-            "speaker_independent":{"type":"boolean","description":"True only if the answer holds regardless of who said it. Needed when the speaker label ends with (?)."}
+            "speaker_independent":{"type":"boolean","description":"True only if the answer holds regardless of who said it. Needed when the speaker label ends with (?)."},
+            "completed_task_ids":list("string", "For answered or negative, task_id values listed under this deferred question that only waited for this answer. Leave out separate commitments and tasks with other work left.")
         }),
     )
 }
@@ -258,7 +259,7 @@ pub(in crate::desktop) fn update() -> Value {
             operation(p, "merge_topics", &["source_topic_ids","target_topic_id"], &["combined_title"]),
             operation(p, "add_fact", &["topic_id","kind","text","turn_id","quote"], &["replaces_entry_id","owner","deadline"]),
             operation(p, "open_question", &["topic_id","text","intent","turn_ids"], &["known","gaps","ref"]),
-            operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent"]),
+            operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent","completed_task_ids"]),
             operation(p, "revise_source", &["topic_id","turn_id","quote"], &["question_id","entry_id","text","reanchor","retract"]),
         ]),
         "hint_ops":list(&hint(), &|p| vec![

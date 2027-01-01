@@ -74,6 +74,7 @@ pub(super) enum BoardOp {
         answer_turn_id: Option<u64>,
         answer_quote: Option<String>,
         speaker_independent: Option<bool>,
+        completed_task_ids: Option<Vec<String>>,
     },
 }
 
@@ -190,6 +191,36 @@ fn question(board: &MeetingTopics, id: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// A follow-up stays completed only while the answer that settled it stands.
+fn sync_follow_ups(board: &mut MeetingTopics, id: &str) {
+    let Some(found) = question(board, id) else {
+        return;
+    };
+    let q = &board.topics[found.0].questions[found.1];
+    let settled = matches!(q.state, AnswerState::Answered | AnswerState::Negative);
+    let answer = q.answer.clone().filter(|_| settled);
+    let linked = board.memory["task_results"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, row)| {
+            row["question_id"]
+                .as_str()
+                .is_some_and(|id| question(board, id) == Some(found))
+        })
+        .map(|(task, _)| task.clone())
+        .collect::<Vec<_>>();
+    for task in linked {
+        if let Some(proof) = &answer {
+            let row = &mut board.memory["task_results"][&task];
+            row["turn_id"] = proof["turn_id"].clone();
+            row["quote"] = proof["quote"].clone();
+        } else {
+            tasks::reopen(board, &task);
+        }
+    }
+}
+
 pub(super) fn topic(board: &MeetingTopics, id: &str) -> Result<usize, Reject> {
     let id = merge::canonical(board, id.trim());
     board
@@ -245,7 +276,7 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
     })
 }
 
-fn closed_by_user(topic: &Topic) -> bool {
+pub(super) fn closed_by_user(topic: &Topic) -> bool {
     !conversation::open(topic) && topic.fields.get("manual") == Some(&json!(true))
 }
 
@@ -799,6 +830,7 @@ pub(super) fn apply(
             answer_turn_id,
             answer_quote,
             speaker_independent,
+            completed_task_ids,
         } => {
             let (at, n) = question(board, &question_id)
                 .ok_or_else(|| Reject::invalid("unknown_question", "Use a current question ID."))?;
@@ -816,7 +848,7 @@ pub(super) fn apply(
             let answer = text(answer, "answer")?;
             let missing = gaps(missing)?;
             let owner = topic_key(&board.topics[at]);
-            let reply = json!({"topic_id":owner,"question_id":id,"state":state});
+            let mut reply = json!({"topic_id":owner,"question_id":id,"state":state});
             if state == AnswerState::Open {
                 // Reopening withdraws the answer. Its evidence stays in history.
                 let item = &mut board.topics[at];
@@ -826,6 +858,7 @@ pub(super) fn apply(
                 q.known = known.unwrap_or_default();
                 q.gaps = missing.unwrap_or_default();
                 conversation::sync_questions(item);
+                sync_follow_ups(board, &id);
                 return Ok(reply);
             }
             let resolved = !matches!(
@@ -898,6 +931,27 @@ pub(super) fn apply(
                 item.fields.insert(PROGRESS.into(), json!(item.status));
             }
             conversation::sync_questions(item);
+            sync_follow_ups(board, &id);
+            let named = completed_task_ids.unwrap_or_default();
+            if matches!(state, AnswerState::Answered | AnswerState::Negative) && !named.is_empty() {
+                let end = m
+                    .rows
+                    .iter()
+                    .position(|r| r.turn_id == turn_id)
+                    .unwrap_or_default();
+                // An unrelated task is left out of the reply. The answer stands.
+                let item = &board.topics[at];
+                let done = tasks::follow_ups(board, item, &item.questions[n], m.rows, end)
+                    .into_iter()
+                    .filter(|(task, _)| named.contains(task))
+                    .map(|(task, h)| (task, h.intent.clone()))
+                    .collect::<Vec<_>>();
+                let proof = conversation::evidence(turn, quote);
+                for (task, intent) in &done {
+                    tasks::answered(board, task, &id, &proof, &owner, intent);
+                }
+                reply["completed_task_ids"] = done.into_iter().map(|(task, _)| task).collect();
+            }
             Ok(reply)
         }
     }
