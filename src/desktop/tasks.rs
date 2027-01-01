@@ -190,11 +190,18 @@ pub(super) fn apply(
 
 /// A linked action is completed exactly while its question has an answer. This
 /// follows the board, so a withdrawal, merge, split or undo needs no bookkeeping.
+/// Only an answer given after the action was recorded can be what it waited for.
 /// Results set by the user or proven by other speech stay as they are.
 pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
     use store::AnswerState::{Answered, Negative};
     let mut done = std::collections::BTreeMap::new();
     for topic in &board.topics {
+        // Evidence positions stay current as captions are added or moved.
+        let said = |turn: u64| {
+            let rows = topic.fields.get("timeline").and_then(Value::as_array);
+            let row = rows.into_iter().flatten().find(|r| r["turn_id"] == turn);
+            row.and_then(|r| r["index"].as_u64())
+        };
         for (i, h) in topic.related.iter().enumerate() {
             if h.kind == store::Kind::Action
                 && !h.follow_up.is_empty()
@@ -203,6 +210,8 @@ pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
                 && matches!(q.state, Answered | Negative)
                 && let Some(proof) = &q.answer
                 && proof["superseded"] != true
+                && let Some((said, answered)) = said(h.turn_id).zip(proof["index"].as_u64())
+                && said < answered
             {
                 let result = json!({"outcome":Outcome::Completed,"turn_id":proof["turn_id"],
                     "quote":proof["quote"],"question_id":h.follow_up});

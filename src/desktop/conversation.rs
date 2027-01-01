@@ -124,6 +124,19 @@ fn answers_earlier_question(item: &Topic, change: &Value, turn: &Value) -> bool 
         })
 }
 
+/// Compare transcript positions. Turn IDs survive edits and need not be
+/// chronological after inserting a missed turn. A verified reading can also
+/// revise what the same turn was taken to say.
+fn supersedes(turn: &Value, previous: &Value) -> bool {
+    previous["index"]
+        .as_u64()
+        .zip(turn["index"].as_u64())
+        .is_some_and(|(previous, next)| next > previous)
+        || ((turn["audio_verified"] == true || turn["user_verified"] == true)
+            && turn["turn_id"].is_u64()
+            && previous["turn_id"] == turn["turn_id"])
+}
+
 fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &str) -> bool {
     let Some(text) = turn["text"].as_str() else {
         return false;
@@ -318,6 +331,14 @@ fn update_question(
                 .as_u64()
                 .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
         }) {
+            return false;
+        }
+        // Words from before the deferral cannot settle what was put off.
+        if q.state == Deferred
+            && status != Deferred
+            && let Some(deferral) = &q.answer
+            && !turns.get(end).is_some_and(|t| supersedes(t, deferral))
+        {
             return false;
         }
         q.answer = Some(proof.clone());
@@ -641,30 +662,21 @@ pub(super) fn merge(
             && current.is_some_and(|i| {
                 state.topics[i].questions.iter().any(|q| {
                     change["intent"] == q.intent
-                        && q.answer.as_ref().is_some_and(|a| {
-                            // Compare transcript positions. Turn IDs survive edits and
-                            // need not be chronological after inserting a missed turn.
-                            a["index"]
-                                .as_u64()
-                                .zip(turn["index"].as_u64())
-                                .is_some_and(|(previous, next)| next > previous)
-                                || ((turn["audio_verified"] == true
-                                    || turn["user_verified"] == true)
-                                    && turn["turn_id"].is_u64()
-                                    && a["turn_id"] == turn["turn_id"])
-                        })
+                        && q.answer.as_ref().is_some_and(|a| supersedes(turn, a))
                 })
             });
-        // An action can follow up a deferred question. Recording it leaves the
-        // question and its parked topic as they are.
-        let follow_up = current.is_some_and(|i| {
-            (parked || open(&state.topics[i]))
-                && kind == Some(Kind::Action)
-                && state.topics[i]
-                    .questions
-                    .iter()
-                    .any(|q| q.state == AnswerState::Deferred && change["follow_up"] == q.intent)
-        });
+        // People still commit to things after parking a topic, including to
+        // follow up its question. Recording that leaves the question as it is.
+        let commitment = kind == Some(Kind::Action)
+            && !text.is_empty()
+            && (parked && !revised_answer && change["state"] != "deferred"
+                || current.is_some_and(|i| {
+                    let item = &state.topics[i];
+                    open(item)
+                        && item.questions.iter().any(|q| {
+                            q.state == AnswerState::Deferred && change["follow_up"] == q.intent
+                        })
+                }));
         let supplement = covered_fact && !revised_answer && !text.is_empty();
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
@@ -699,7 +711,7 @@ pub(super) fn merge(
             let item = &state.topics[i];
             let returning = supplement
                 || revised_answer
-                || follow_up
+                || commitment
                 || change["kind"] == "question"
                     && item.fields.get("manual") != Some(&json!(true))
                     && (matches!(item.status, TopicStatus::Covered)
@@ -722,7 +734,7 @@ pub(super) fn merge(
         }
         // A later fact may update the evidence and summary of an
         // automatically covered topic without changing its settled question.
-        let resolution = if supplement || follow_up {
+        let resolution = if supplement || commitment {
             &Value::Null
         } else {
             change
@@ -864,7 +876,7 @@ pub(super) fn merge(
         // topic intact before attaching evidence or queuing an opportunity.
         if matches!(item.status, TopicStatus::Deferred)
             && !resolved
-            && !follow_up
+            && !commitment
             && !item.questions.iter().any(SpokenQuestion::pending)
         {
             continue;
@@ -2729,6 +2741,12 @@ mod tests {
                 json!({"id":"item-1","kind":"action","turn_id":2,"quote":"ask HR",
                 "text":"Ask HR","intent":"ask-hr","state":"open","follow_up":"first-aid"}),
             );
+            // A separate commitment from the same turn is kept without a link,
+            // whatever it claims about the question.
+            parked.push(
+                json!({"id":"item-1","kind":"action","turn_id":2,"quote":"print the maps",
+                "text":"Print maps","intent":"first-aid","state":"open"}),
+            );
             merge(
                 &mut board,
                 &[],
@@ -2749,12 +2767,12 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(board.topics[0].status, TopicStatus::Deferred));
-            // An unrelated commitment in the same turn has no link.
-            let maps =
-                serde_json::from_value(json!({"kind":"action","turn_id":2,"text":"Print maps",
-                "quote":"print the maps"}))
-                .unwrap();
-            super::super::board::attach(&mut board.topics[0], maps, Value::Null);
+            assert!(
+                board.topics[0]
+                    .questions
+                    .iter()
+                    .all(|q| q.state == AnswerState::Deferred)
+            );
             board = serde_json::from_value(json!(board)).unwrap();
             let before = board.topics.clone();
             let id = super::super::tasks::context(&board)[0]["id"].clone();

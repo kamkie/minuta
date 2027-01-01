@@ -3396,3 +3396,100 @@ fn undoing_a_merge_that_parked_the_target_restores_its_status() {
     merge::undo(&mut p.live.topics).unwrap();
     assert_eq!(json!(p.live.topic(venue).status), "covered");
 }
+
+#[test]
+fn correcting_a_follow_up_into_another_commitment_unlinks_it() {
+    for answered in [false, true] {
+        for (caption, op, linked) in [
+            ("I will ask human resources", json!({"reanchor":true}), true),
+            (
+                "I will print posters",
+                json!({"text":"Print the posters"}),
+                false,
+            ),
+        ] {
+            let mut p = Parked::new();
+            if answered {
+                p.answer("answered");
+                assert!(p.done());
+            }
+            let text = p.live.rows[2].raw_text.replace("I will ask HR", caption);
+            p.live.transcript = p.live.transcript.replace("I will ask HR", caption);
+            p.live.rows[2].display_text = text;
+            let mut op = op;
+            op["op"] = json!("revise_source");
+            op["topic_id"] = json!(p.topic);
+            op["entry_id"] = json!(p.hr.rsplit_once('/').unwrap().1);
+            op["turn_id"] = json!(3);
+            op["quote"] = json!(caption);
+            let reply = p.live.board(json!([op]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            if !answered {
+                assert_eq!(p.answer("answered")["status"], "ok");
+            }
+            assert_eq!(p.done(), linked, "{answered} {caption}");
+        }
+    }
+}
+
+#[test]
+fn a_changed_link_is_a_revision_of_the_task() {
+    let mut p = Parked::new();
+    let revise = |link: Value| {
+        json!([{"op":"add_fact","topic_id":p.topic,"kind":"action","text":"Ask HR about first aid",
+            "turn_id":3,"quote":"I will ask HR","replaces_entry_id":p.hr.rsplit_once('/').unwrap().1,
+            "follow_up_question_id":link}])
+    };
+    let (drop, keep) = (revise(Value::Null), revise(json!("q-1")));
+    let old = p.live.rev("board_rev");
+    assert_eq!(statuses(&p.live.board(drop)), ["ok"]);
+    // An update prepared before that cannot bring the link back.
+    let reply = p
+        .live
+        .call(spec::BOARD, json!({"base_rev":old,"ops":keep.clone()}));
+    assert_eq!(statuses(&reply), ["stale"], "{reply}");
+    assert_eq!(statuses(&p.live.board(keep)), ["ok"]);
+    p.answer("answered");
+    assert!(p.done());
+}
+
+#[test]
+fn only_words_after_the_deferral_settle_it() {
+    let mut live = Live::new(
+        "[00:01] Ada · Who covers first aid?\n\
+[00:05] Ben · Maria might cover it\n\
+[00:09] Ada · Let's park that. I will ask HR\n\
+[00:20] Ben · Maria will cover it\n\
+[00:30] Ada · I will still ask HR",
+    );
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Safety","ref":"new-1"},
+        {"op":"open_question","topic_id":"new-1","text":"Who covers first aid?","intent":"first-aid","turn_ids":[1]},
+        {"op":"update_question","question_id":"q-1","state":"deferred","known":"Later",
+            "answer_turn_id":3,"answer_quote":"park that"},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR","turn_id":3,
+            "quote":"I will ask HR","follow_up_question_id":"q-1"},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR anyway","turn_id":5,
+            "quote":"I will still ask HR","follow_up_question_id":"q-1"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 5], "{reply}");
+    let outcomes = |live: &Live| {
+        let rows = tasks::context(&live.topics);
+        [0, 1].map(|i| rows[i]["outcome"].clone())
+    };
+    let answer = |turn: u64, quote: &str| {
+        json!([{"op":"update_question","question_id":"q-1","state":"answered","answer":"Maria",
+            "answer_turn_id":turn,"answer_quote":quote}])
+    };
+    let reply = live.board(answer(2, "Maria might cover it"));
+    assert_eq!(reply["results"][0]["code"], "not_accepted", "{reply}");
+    assert_eq!(
+        live.topics.topics[0].questions[0].state,
+        AnswerState::Deferred
+    );
+    assert_eq!(outcomes(&live), [Value::Null, Value::Null]);
+    // A task taken on after the answer was not waiting for it.
+    let reply = live.board(answer(4, "Maria will cover it"));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(outcomes(&live), [json!("completed"), Value::Null]);
+}

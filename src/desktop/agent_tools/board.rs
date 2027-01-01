@@ -232,7 +232,15 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
             .map(|h| {
                 (
                     fact_item(&id, &h.entry_id),
-                    fingerprint(&(&h.text, h.kind, &h.owner, &h.deadline, h.turn_id, &h.quote)),
+                    fingerprint(&(
+                        &h.text,
+                        h.kind,
+                        &h.owner,
+                        &h.deadline,
+                        h.turn_id,
+                        &h.quote,
+                        &h.follow_up,
+                    )),
                 )
             });
         // Positions move when a late caption arrives. The cited words do not.
@@ -802,6 +810,10 @@ pub(super) fn apply(
                         if let Some(text) = &text {
                             changed = fact.text != *text;
                             fact.text.clone_from(text);
+                            // Another meaning can be another commitment.
+                            if changed {
+                                fact.follow_up.clear();
+                            }
                         }
                         fact.quote = quote.to_owned();
                     }
@@ -1099,23 +1111,8 @@ fn join(
         return Err(Reject::invalid("nothing_to_merge", ""));
     }
     for id in &from {
-        separate_intents(board, id, &to)?;
-        let source = board.topics[topic(board, id)?].questions.clone();
         merge::combine(board, id, &to)
             .map_err(|_| Reject::new(Status::Stale, "topics_changed", ""))?;
-        // An identical question keeps the better-settled of both accounts.
-        for q in source.iter().filter(|q| !q.pending()) {
-            if let Some((i, j)) = question(board, &q.question_id)
-                && (board.topics[i].questions[j].pending()
-                    || board.topics[i].questions[j].state == AnswerState::Deferred)
-            {
-                let kept = &mut board.topics[i].questions[j];
-                kept.state = q.state;
-                kept.known.clone_from(&q.known);
-                kept.gaps.clone_from(&q.gaps);
-                kept.answer.clone_from(&q.answer);
-            }
-        }
     }
     let at = topic(board, &to)?;
     if let Some(title) = title.filter(|s| !s.trim().is_empty()) {
@@ -1144,37 +1141,4 @@ fn join(
         .map(|q| q.question_id.clone())
         .collect::<Vec<_>>();
     Ok(json!({"topic_id":to,"merged_topic_ids":from,"question_ids":questions}))
-}
-
-// combine() matches questions by intent. Distinct wording under one intent is
-// two questions, and each keeps its own address.
-fn separate_intents(board: &mut MeetingTopics, from: &str, to: &str) -> Result<(), Reject> {
-    let target = board.topics[topic(board, to)?].questions.clone();
-    let at = topic(board, from)?;
-    let mut renamed = Vec::new();
-    for q in &mut board.topics[at].questions {
-        if target
-            .iter()
-            .any(|other| other.intent == q.intent && hint_key(&other.text) != hint_key(&q.text))
-        {
-            let intent = format!("{} · {}", q.intent, q.question_id);
-            renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
-        }
-    }
-    for row in board
-        .memory
-        .get_mut("history")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter(|row| row["id"] == from)
-    {
-        if let Some((_, intent)) = renamed
-            .iter()
-            .find(|(old, _)| row["question_intent"] == *old)
-        {
-            row["question_intent"] = json!(intent);
-        }
-    }
-    Ok(())
 }
