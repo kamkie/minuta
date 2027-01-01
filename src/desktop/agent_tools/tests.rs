@@ -2187,7 +2187,7 @@ fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
 fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
     // Captions, spelling fix, correction that matters, captions it changed.
     type Case<'a> = ([&'a str; 2], Option<[&'a str; 2]>, [&'a str; 2], &'a [u64]);
-    let cases: [Case; 11] = [
+    let cases: [Case; 20] = [
         (
             ["budżeeet", "20 zł"],
             Some(["budżeeet 20", "budżet 20"]),
@@ -2228,6 +2228,43 @@ fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
             &[1, 2],
         ),
         (["not", "20 zł"], None, ["not 20", "20"], &[1]),
+        // The same word follows in the next caption, or comes before.
+        (
+            ["we need seats for", "for four"],
+            None,
+            ["seats for", "seats"],
+            &[1],
+        ),
+        (["ten or", "or so"], None, ["or so", "so"], &[2]),
+        // Words are joined and shortened together.
+        (
+            ["Micro sofft", "bee"],
+            Some(["Micro sofft bee", "Microsoft B"]),
+            ["B", "C"],
+            &[2],
+        ),
+        (
+            ["Micro sofft", "bee"],
+            Some(["Micro sofft bee", "Microsoft B"]),
+            ["Microsoft", "Google"],
+            &[1],
+        ),
+        (
+            ["the bi", "wait here"],
+            Some(["bi wait", "bee await"]),
+            ["await", "stay"],
+            &[2],
+        ),
+        // Only the case, the spaces or the punctuation changes.
+        (["we have 20", "MB left"], None, ["20 MB", "20 Mb"], &[2]),
+        (["we have 20", "MB left"], None, ["20 MB", "12 Mb"], &[1, 2]),
+        (
+            ["it goes a", "part now"],
+            None,
+            ["a part", "apart"],
+            &[1, 2],
+        ),
+        (["we go", "on Friday"], None, ["Friday", "Friday?"], &[2]),
     ];
     for (before, spelling, [heard, likely], expected) in cases {
         let mut live = aligned(&before);
@@ -2258,6 +2295,74 @@ fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
         assert_eq!(statuses(&reply), ["ok"], "{reply}");
     }
     assert_eq!(changed(&live, 0), [2]);
+}
+
+#[test]
+fn a_correction_that_was_taken_back_after_a_join_is_recognized() {
+    // Captions, corrections after joining them, captions that read differently.
+    type Case<'a> = ([&'a str; 2], &'a [[&'a str; 2]], &'a [u64]);
+    let cases: [Case; 9] = [
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["12", "20"]],
+            &[],
+        ),
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["12 March", "20 March"]],
+            &[],
+        ),
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["12", "13"]],
+            &[2],
+        ),
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["launch", "gig"], ["12", "20"]],
+            &[1],
+        ),
+        (
+            ["预算", "20元"],
+            &[["预算20元", "预算12元"], ["预算12元", "预算20元"]],
+            &[],
+        ),
+        // What normalization hides still counts.
+        (["we have 20", "MB left"], &[["MB", "Mb"]], &[2]),
+        (
+            ["we have 20", "MB left"],
+            &[["MB", "Mb"], ["Mb", "MB"]],
+            &[],
+        ),
+        (["we go", "on Friday"], &[["Friday", "Friday?"]], &[2]),
+        // A word between both captions concerns both.
+        (
+            ["the price is", "20 zł"],
+            &[["is 20", "is not 20"]],
+            &[1, 2],
+        ),
+    ];
+    for (before, corrections, expected) in cases {
+        let mut live = aligned(&before);
+        live.engine.separate_editor = true;
+        let sent = live
+            .rows
+            .iter()
+            .map(|r| (r.turn_id, r.visible().to_owned()));
+        let sent = sent.collect::<std::collections::BTreeMap<_, _>>();
+        let read = sent.keys().map(|id| (*id, 0)).collect();
+        let space = if before[0].is_ascii() { " " } else { "" };
+        let mut ops = vec![boundary(&[1, 2], &[&before.join(space)])];
+        ops.extend(corrections.iter().map(|[heard, likely]| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99})));
+        for op in ops {
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(statuses(&reply), ["ok"], "{before:?} {reply}");
+        }
+        let found = live.edits.outdated(&read, &sent, &live.rows);
+        let found = found.into_iter().collect::<Vec<_>>();
+        assert_eq!(found, expected, "{before:?} {corrections:?}");
+    }
 }
 
 #[test]

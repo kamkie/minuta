@@ -29,6 +29,8 @@ pub(super) struct HintRun {
     pub command: bool,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
     pub voice_handled: bool,
+    /// The user pinned or dismissed the preview of a card they asked for.
+    pub answered: bool,
     pub qa_handled: bool,
     pub voice_request: Option<String>,
     pub direct: bool,
@@ -704,6 +706,7 @@ impl HintRun {
     // A user action commits a preview even if the remaining stream fails.
     pub fn accept_preview(&mut self, h: &Hint, state: &mut MeetingTopics) {
         self.preview.retain(|i| *i != h.hint_id);
+        self.answered |= h.requested;
         if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
             // An older Q&A can inform a voice request without being its source.
             let fresh_question = self.explore && h.qa.is_some();

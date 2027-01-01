@@ -324,11 +324,13 @@ fn a_steered_caption_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::Te
 
 #[gpui_kit::test]
 fn a_private_command_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::TestAppContext) {
-    for (own, back) in [(false, true), (false, false), (true, true), (true, false)] {
+    for back in [true, false] {
         let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
         let mut server = attach(&f, &agent, context.path());
         let script =
             f.rt.spawn(async move { while server.receive().await.is_some() {} });
+        // The calls a command makes before and after its turn. Only the audio
+        // lane corrects captions meanwhile.
         start(&f, cx);
         act(&f, cx, |v, _, cx| {
             v.session.voice_pending = true;
@@ -342,14 +344,7 @@ fn a_private_command_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::Te
                 supported_result_format: None,
             };
             let state = v.command_call(&call("command_state", json!({})), cx);
-            if own {
-                let patch = json!({"base_rev":state["state"]["transcript_rev"],
-                    "ops":[correct(4, "20", "12")]});
-                let reply = v.command_call(&call("transcript_patch", patch), cx);
-                assert_eq!(reply["results"][0]["status"], "ok", "{reply}");
-            } else {
-                fix_date(v, cx);
-            }
+            fix_date(v, cx);
             if back {
                 edit(v, "back", correct(4, "12", "20"), cx);
             }
@@ -357,8 +352,7 @@ fn a_private_command_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::Te
                 "ops":[card(STALE, json!([4]), true)]});
             let reply = v.command_call(&call("hint", show), cx);
             let result = &reply["results"][0];
-            // The agent knows its own correction, but not that it was undone.
-            if own != back {
+            if back {
                 assert_eq!(result["status"], "ok", "{reply}");
                 assert_eq!(shown(v), [STALE]);
             } else {
@@ -367,6 +361,106 @@ fn a_private_command_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::Te
             }
             v.session.voice_pending = false;
         });
+        end(&f, cx, agent);
+        script.abort();
+    }
+}
+
+#[gpui_kit::test]
+fn a_correction_taken_back_after_a_join_leaves_the_card_in_flight(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for back in [true, false] {
+        let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+        let mut server = attach(&f, &agent, context.path());
+        let (corrected, wait) = oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("live").await;
+            wait.await.unwrap();
+            server.answer("live", &update(cards(false)), 100).await;
+            while server.receive().await.is_some() {}
+        });
+        spin(&f);
+        act(&f, cx, |v, _, cx| {
+            v.prefs.automatic = true;
+            v.prefs.listen = true;
+            // Only captions of one speaker can be joined.
+            say(v, &DATE.replace("Ben", "Ada"), 40_000, cx);
+            let mut rows = (*v.turns).clone();
+            for (i, r) in rows.iter_mut().enumerate() {
+                let start = i as u64 * 1000;
+                r.audio_file = "audio.wav".into();
+                r.span = Some(crate::store::TurnSpan {
+                    start,
+                    end: start + 800,
+                    source: 1,
+                });
+            }
+            store::save_turns(&store::folder(&v.backend.root, ID).unwrap(), &rows).unwrap();
+            let text = v.transcript.clone();
+            v.update_captions(text, rows, cx);
+        });
+        ask(&f, cx, false);
+        f.until(cx, |_| agent.running());
+        act(&f, cx, |v, _, cx| {
+            let rows = (*v.turns).clone();
+            let (a, b) = (rows[2].visible(), rows[3].visible());
+            let joined = json!([{"turn_id":3,"text":format!("{a} {b}")}]);
+            edit(
+                v,
+                "join",
+                json!({"op":"resegment","turn_ids":[3, 4],"rows":joined}),
+                cx,
+            );
+            assert!(v.turns[3].visible().is_empty());
+            edit(v, "date", correct(3, "20", "12"), cx);
+            if back {
+                edit(v, "back", correct(3, "12", "20"), cx);
+            }
+        });
+        corrected.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            let expected: &[&str] = if back { &[STALE, OTHER] } else { &[OTHER] };
+            assert_eq!(shown(v), expected);
+        });
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn on_demand_a_pinned_preview_already_answers_the_request(cx: &mut gpui_kit::TestAppContext) {
+    for pin in [true, false] {
+        let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+        let mut server = attach(&f, &agent, context.path());
+        let (corrected, wait) = oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("live").await;
+            let mut fields = cards(true);
+            server.stream_cards("live", &fields).await;
+            wait.await.unwrap();
+            fields["note_ops"] = complete_note();
+            server.answer("live", &update(fields), 100).await;
+            while server.receive().await.is_some() {}
+        });
+        start(&f, cx);
+        act(&f, cx, |v, _, _| v.prefs.automatic = false);
+        ask(&f, cx, true);
+        f.until(cx, |v| shown(v).len() == 2);
+        act(&f, cx, |v, _, cx| {
+            if pin {
+                let i = v.hints.iter().position(|h| h.text == STALE).unwrap();
+                v.change_hint(i, true, cx).unwrap();
+            }
+            edit(v, "rice", correct(2, "rice", "pasta"), cx);
+        });
+        corrected.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| assert_eq!(shown(v), [STALE]));
+        assert!(!silence(&f, cx), "the request has its card");
         end(&f, cx, agent);
         script.abort();
     }

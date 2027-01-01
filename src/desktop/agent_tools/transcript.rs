@@ -184,6 +184,26 @@ struct Wording {
     cuts: Vec<usize>,
 }
 
+/// The characters of a caption. Those marked true are its wording, the others
+/// are spaces and sentence punctuation.
+pub(super) fn scan(text: &str) -> Vec<(char, bool)> {
+    let mut chars = text.nfd().peekable();
+    let mut previous: Option<char> = None;
+    let mut out = vec![];
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let numeric = |c: Option<char>| c.is_some_and(char::is_numeric);
+        let token = c == '.'
+            && !previous.is_some_and(Wording::sentence_punctuation)
+            && next.is_some_and(|c| !c.is_whitespace() && !Wording::sentence_punctuation(c));
+        let gap = c.is_whitespace()
+            || Wording::sentence_punctuation(c) && !token && !numeric(previous) && !numeric(next);
+        out.push((c, !gap));
+        previous = Some(c);
+    }
+    out
+}
+
 impl Wording {
     fn sentence_punctuation(c: char) -> bool {
         matches!(
@@ -195,25 +215,12 @@ impl Wording {
     fn from_rows<'a>(rows: impl Iterator<Item = &'a str>) -> Self {
         let mut out = Self::default();
         for text in rows.filter(|s| !s.is_empty()) {
-            let mut chars = text.nfd().flat_map(char::to_lowercase).nfd().peekable();
-            let mut previous: Option<char> = None;
-            while let Some(c) = chars.next() {
-                let next = chars.peek().copied();
-                let numeric = |c: Option<char>| c.is_some_and(char::is_numeric);
-                let token = c == '.'
-                    && !previous.is_some_and(Self::sentence_punctuation)
-                    && next.is_some_and(|c| !c.is_whitespace() && !Self::sentence_punctuation(c));
-                if c.is_whitespace()
-                    || Self::sentence_punctuation(c)
-                        && !token
-                        && !numeric(previous)
-                        && !numeric(next)
-                {
-                    out.gaps.entry(out.body.len()).or_default().push(c);
+            for (c, letter) in scan(text) {
+                if letter {
+                    out.body.extend(c.to_lowercase().nfd());
                 } else {
-                    out.body.push(c);
+                    out.gaps.entry(out.body.len()).or_default().push(c);
                 }
-                previous = Some(c);
             }
             out.cuts.push(out.body.len());
         }
@@ -852,11 +859,10 @@ pub(super) fn apply(
     base: u64,
     edits: &mut Vec<Edit>,
 ) -> Op {
-    let letters = |text: &str| Wording::from_rows(std::iter::once(text)).body.len();
     let lengths = |rows: &[TranscriptTurn], ids: &[u64]| {
         let found = ids.iter().filter_map(|id| {
             let row = rows.iter().find(|r| r.turn_id == *id)?;
-            Some((*id, letters(row.visible())))
+            Some((*id, super::edits::size(&scan(row.visible()))))
         });
         found.collect::<Vec<_>>()
     };
@@ -882,16 +888,9 @@ pub(super) fn apply(
                 let row = rows.iter().find(|r| r.turn_id == id);
                 row.map(|r| r.visible().to_owned()).unwrap_or_default()
             };
-            let words = |text: &str| {
-                let words = text.split_whitespace();
-                let words = words.map(|s| Wording::from_rows(std::iter::once(s)).body);
-                words.filter(|s| !s.is_empty()).collect::<Vec<_>>()
-            };
             let before = text(rows);
             let result = patch(m, rows, op, ledger, base)?;
-            let start = letters(&before[..before.find(&heard).unwrap_or_default()]);
-            let heard = start..start + letters(&heard);
-            let (before, after) = (words(&before), words(&text(rows)));
+            let after = text(rows);
             edits.extend(Edit::corrected(id, &before, &after, &heard, material));
             Ok(result)
         }

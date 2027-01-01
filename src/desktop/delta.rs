@@ -41,27 +41,9 @@ impl Sent {
         }
     }
 
-    /// The agent knows the wording it chose itself, unless it has yet to
-    /// learn about an earlier correction of that caption.
-    fn reword(&mut self, before: &[TranscriptTurn], after: &[TranscriptTurn]) {
-        for (old, new) in before.iter().zip(after) {
-            if let Some(words) = self.words.get_mut(&old.turn_id)
-                && words == old.visible()
-            {
-                new.visible().clone_into(words);
-            }
-        }
-    }
-
-    /// Captions that no longer say what the request was given. A correction
-    /// that was taken back leaves it right.
+    /// Captions whose words no longer say what the request was given.
     fn corrected(&self, rows: &[TranscriptTurn], edits: &Edits) -> std::collections::BTreeSet<u64> {
-        let mut found = edits.corrected(0, &self.at);
-        found.retain(|id| {
-            let now = rows.iter().find(|r| r.turn_id == *id);
-            now.map(TranscriptTurn::visible) != self.words.get(id).map(String::as_str)
-        });
-        found
+        edits.outdated(&self.at, &self.words, rows)
     }
 }
 
@@ -493,15 +475,8 @@ impl Desktop {
                 .iter()
                 .map(|r| r.turn_id)
                 .collect::<std::collections::BTreeSet<_>>();
-            let before = self.turns.clone();
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
-            }
-            if !engine.separate_editor
-                && let Some(delta) = &mut self.session.drafts.delta
-            {
-                delta.update.reword(&before, &self.turns);
-                delta.command.reword(&before, &self.turns);
             }
             self.mark_stale_hints(out.edits, cx);
             if !engine.separate_editor && self.agent().is_some() {
@@ -792,9 +767,14 @@ impl Desktop {
                 }
             }
         }
+        // A card that the user asked for can be there already, for example
+        // because its preview was pinned before the reply was complete.
+        let mut decisions = run.timing.decisions.iter();
+        let answered = run.answered
+            || run.timing.shown > 0
+            || decisions.any(|d| d.requested() && d.handled_request());
         // The user has the answer of a private command and can repeat it.
-        let open =
-            !run.command && run.requested && !run.voice_handled && (asked || run.timing.shown == 0);
+        let open = !run.command && run.requested && !run.voice_handled && (asked || !answered);
         if let Some(delta) = &mut self.session.drafts.delta {
             delta.follow_up(FollowUp {
                 requested: asked,

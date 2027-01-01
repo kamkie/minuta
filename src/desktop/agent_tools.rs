@@ -707,8 +707,8 @@ impl Engine {
         if !self.separate_editor {
             // The agent takes its own corrections into account.
             for edit in &mut out.edits {
-                if let Edit::Corrected { material, .. } = edit {
-                    *material = false;
+                if let Edit::Corrected { changed, .. } = edit {
+                    changed.clear();
                 }
             }
         }
