@@ -206,6 +206,8 @@ pub(super) struct Outcome {
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
     pub transcript_changes: Vec<TranscriptTurn>,
+    /// Captions whose new wording can change what a hint should say.
+    pub corrected: Vec<u64>,
 }
 
 type CallId = (String, String, String);
@@ -692,7 +694,10 @@ impl Engine {
             args,
             self.transcript.rev,
             |engine, base, op: transcript::TranscriptOp| {
-                transcript::apply(m, &mut rows, op, &engine.transcript, base)
+                let corrected = transcript::corrected(&op, &rows);
+                let result = transcript::apply(m, &mut rows, op, &engine.transcript, base)?;
+                out.corrected.extend(corrected);
+                Ok(result)
             },
         );
         let results = match results {

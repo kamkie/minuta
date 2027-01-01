@@ -14,6 +14,8 @@ pub(super) enum Stage {
     Addressed,
     Dismissed,
     Revised,
+    /// A correction changed a caption the card relied on.
+    Withdrawn,
 }
 
 pub(super) fn history(state: &store::MeetingTopics) -> &[Value] {
@@ -38,6 +40,9 @@ pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
         row["state"] = json!(next);
         row["id"] = json!(h.topic);
         row["qa"] = json!(h.qa);
+        if !h.sources.is_empty() {
+            row["source_turn_ids"] = json!(h.sources);
+        }
     }
 }
 

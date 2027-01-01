@@ -2672,6 +2672,8 @@ impl Desktop {
             }
         }
         if let Some(h) = self.hints.get_mut(index) {
+            // A stale preview can outlast its update while the user reads it.
+            preview |= h.stale && h.record.is_none();
             if pin {
                 h.pinned = !h.pinned;
                 if !h.pinned && !hints::subject_open(&self.topics, h) {

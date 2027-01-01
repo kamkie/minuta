@@ -212,6 +212,8 @@ This experimental mode uses the ChatGPT plan signed in to Codex on this PC. It i
 
 Hints can appear while Astra is still writing the rest of an update. You can dismiss or pin them immediately. If you skip the update or it fails, unconfirmed suggestions disappear.
 
+In **2-lane audio**, Astra names the captions each hint relies on. When the audio session corrects what one of them says, Minuta withdraws the hint and asks Astra again, even if nobody is speaking. Astra may have nothing to add. A hint you pinned stays until you unpin it, and one you are reading stays until you move the pointer away. Spelling fixes leave hints alone.
+
 Astra starts the working note with the first useful material and normally reviews it about every 50 seconds of recording. Topics and hints can change between reviews. If a review of new speech times out or Minuta rejects an edit, Astra schedules one more review about 50 seconds later, even during silence. A newer review replaces the scheduled one. **Pause** keeps the review pending until you resume. **Skip** cancels it.
 
 You can request a note edit with **Hold for command** at any time. **Stop** catches up on pending changes before saving the executive summary, overview and timestamped details.

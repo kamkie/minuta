@@ -1142,7 +1142,12 @@ impl Desktop {
                     && (!open && opportunities::waiting(r)
                         || matches!(
                             opportunities::stage(r),
-                            Some(Stage::Revised | Stage::Dismissed | Stage::Addressed)
+                            Some(
+                                Stage::Revised
+                                    | Stage::Dismissed
+                                    | Stage::Addressed
+                                    | Stage::Withdrawn
+                            )
                         ))
             });
             if total > 0 || has_history {

@@ -47,6 +47,7 @@ pub(super) enum HintOp {
         kind: Cue,
         text: String,
         why: String,
+        source_turn_ids: Option<Vec<u64>>,
         topic_id: Option<String>,
         subject: Option<String>,
         intent: String,
@@ -175,6 +176,7 @@ fn show(m: &mut Meeting, item: Value) -> Op {
             "dismissed" => Status::Locked,
             "dismissed_during_reply" => Status::Locked,
             "update_pinned" => Status::Locked,
+            crate::diagnostics::SOURCE_CHANGED => Status::Stale,
             _ => Status::Invalid,
         };
         let mut reject = Reject::new(status, reason, "");
@@ -224,6 +226,7 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
             kind,
             text,
             why,
+            source_turn_ids,
             topic_id,
             subject,
             intent,
@@ -245,7 +248,9 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
                 .map(|id| board::topic(m.topics, id).map(|i| super::topic_key(&m.topics.topics[i])))
                 .transpose()?
                 .unwrap_or_default();
-            let mut item = json!({"kind":kind,"text":checked(&text, 600, "text")?,
+            let mut sources = source_turn_ids.unwrap_or_default();
+            sources.extend(request_turn_id);
+            let mut item = json!({"kind":kind,"source_turn_ids":sources,"text":checked(&text, 600, "text")?,
                 "why":checked(&why, 600, "why")?,"topic":topic,
                 "subject":subject.unwrap_or_default(),"intent":line(&intent, 180, "intent")?,
                 "requested":requested.unwrap_or(false),"request_turn_id":request_turn_id,"qa":qa});

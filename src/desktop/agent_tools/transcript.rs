@@ -18,6 +18,8 @@ pub(super) enum TranscriptOp {
         confidence: f64,
         #[serde(default)]
         vocabulary: Option<bool>,
+        #[serde(default)]
+        spelling_only: bool,
     },
     Attribute {
         turn_id: u64,
@@ -89,6 +91,23 @@ pub(super) fn mark(row: &TranscriptTurn, line: &str) -> Mark {
         )),
         speaker: named.then(|| fingerprint(&speaker)),
     }
+}
+
+/// Captions whose meaning a correction can change. A sentence moved between
+/// captions keeps its words, so a citation may name any caption of the group.
+pub(super) fn corrected(op: &TranscriptOp, rows: &[TranscriptTurn]) -> Vec<u64> {
+    let TranscriptOp::Correct {
+        turn_id,
+        spelling_only: false,
+        ..
+    } = op
+    else {
+        return vec![];
+    };
+    rows.iter()
+        .find(|r| r.turn_id == *turn_id)
+        .and_then(|r| r.resegment.as_ref())
+        .map_or_else(|| vec![*turn_id], |s| s.group.clone())
 }
 
 /// Only the agent's own corrections can be revised by another one.
@@ -869,6 +888,7 @@ pub(super) fn apply(
             reason,
             confidence,
             vocabulary,
+            spelling_only: _,
         } => (turn_id, heard, likely, reason, confidence, vocabulary),
     };
     ledger.fresh(&key(turn_id), base)?;

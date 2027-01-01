@@ -1173,6 +1173,8 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
                 intent: String::new(),
                 experiment: String::new(),
                 merge_targets: vec![],
+                sources: vec![],
+                stale: false,
                 kind: "ask".into(),
                 why: String::new(),
                 hidden: true,

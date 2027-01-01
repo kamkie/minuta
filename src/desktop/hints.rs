@@ -22,6 +22,8 @@ pub(super) struct HintRun {
     pub requested: bool,
     pub local_turns: Vec<u64>,
     pub dismissed_during: HashSet<String>,
+    /// Captions the audio editor corrected after the model read them.
+    pub corrected: std::collections::BTreeSet<u64>,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
     pub voice_handled: bool,
     pub qa_handled: bool,
@@ -305,6 +307,10 @@ impl HintRun {
                 decision.reason = "dismissed_during_reply";
                 continue;
             }
+            if h.sources.iter().any(|id| self.corrected.contains(id)) {
+                decision.reason = crate::diagnostics::SOURCE_CHANGED;
+                continue;
+            }
             // A dictated card can be word-for-word identical to a whole transcript turn.
             let question = self
                 .qa
@@ -541,17 +547,19 @@ impl HintRun {
             }
             if !requested_card
                 && let Some(offset) = recent.iter().rev().position(|p| {
-                    let expired = super::opportunities::stage(p)
-                        == Some(super::opportunities::Stage::Unaddressed);
-                    p["text"].as_str().is_some_and(|s| {
-                        wording(s) == key
-                            && if expired {
-                                !self.requested && !self.reword
-                            } else {
-                                !super::opportunities::waiting(p)
-                                    && !self.prior.iter().any(|(_, v)| v.text == s)
-                            }
-                    })
+                    let stage = super::opportunities::stage(p);
+                    let expired = stage == Some(super::Stage::Unaddressed);
+                    // The same words can still be right after the correction.
+                    stage != Some(super::Stage::Withdrawn)
+                        && p["text"].as_str().is_some_and(|s| {
+                            wording(s) == key
+                                && if expired {
+                                    !self.requested && !self.reword
+                                } else {
+                                    !super::opportunities::waiting(p)
+                                        && !self.prior.iter().any(|(_, v)| v.text == s)
+                                }
+                        })
                 })
             {
                 decision.reason =
@@ -711,6 +719,8 @@ impl HintRun {
         for i in &self.preview {
             if let Some(h) = live.iter_mut().find(|v| v.hint_id == *i)
                 && !h.pinned
+                // Withdrawn separately, once the user has finished reading it.
+                && !h.stale
             {
                 h.hidden = true;
             }

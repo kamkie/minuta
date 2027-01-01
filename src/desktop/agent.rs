@@ -521,6 +521,9 @@ impl Desktop {
         // Dismissals and pins during that wait belong to it too.
         let mut next = std::mem::replace(&mut self.session.hint_run, previous);
         let batch = self.orientation().unwrap_or_default();
+        if let Some(delta) = &mut self.session.drafts.delta {
+            delta.update.extend(&self.turns);
+        }
         self.log_fields(json!({"kind":"agent_steer","request_id":request}));
         if let Some(live) = &mut self.session.drafts.agent {
             live.steering = Some(tokio::sync::watch::Sender::new(()));

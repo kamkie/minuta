@@ -2116,6 +2116,37 @@ fn delta_resegment_checks_every_revision_and_composes_with_correct() {
 }
 
 #[test]
+fn only_changed_words_count_as_corrected_for_every_caption_of_a_moved_sentence() {
+    let fix = json!({"op":"correct","turn_id":1,"heard":"20","likely":"12","reason":"Audio","confidence":0.99});
+    let mut spelling = fix.clone();
+    spelling["spelling_only"] = json!(true);
+    let mut refused = fix.clone();
+    refused["confidence"] = json!(0.5);
+    for (last, expected) in [
+        (None, vec![]),
+        (Some(spelling), vec![]),
+        (Some(refused), vec![]),
+        (Some(fix), vec![1, 2]),
+    ] {
+        let mut live = aligned(&["The launch is on", "20 March"]);
+        let mut ops = vec![boundary(&[1, 2], &["The launch is on 20 March"])];
+        ops.extend(last);
+        let call = ToolCall {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            call_id: "call".into(),
+            namespace: Some(NAMESPACE.into()),
+            tool: spec::TRANSCRIPT.into(),
+            arguments: json!({"base_rev":live.rev("transcript_rev"),"ops":ops}),
+            supported_result_format: None,
+        };
+        let out = live.lend(|engine, m| engine.call(m, &call));
+        assert_eq!(out.reply["results"][0]["status"], "ok", "{}", out.reply);
+        assert_eq!(out.corrected, expected);
+    }
+}
+
+#[test]
 fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
     for (before, after) in [
         (

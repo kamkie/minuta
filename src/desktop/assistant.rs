@@ -15,6 +15,10 @@ pub(super) struct Hint {
     pub intent: String,
     pub experiment: String,
     pub merge_targets: Vec<String>,
+    /// Captions the card relies on.
+    pub sources: Vec<u64>,
+    /// The audio editor corrected one of them after the model wrote the card.
+    pub stale: bool,
     pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
@@ -497,6 +501,13 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .take(120)
             .collect(),
         intent: item["intent"].as_str().unwrap_or_default().into(),
+        sources: item["source_turn_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect(),
+        stale: false,
         hidden: false,
         pinned: false,
         lifetime: lifetime(item),
@@ -517,6 +528,9 @@ pub(super) fn snapshot(h: &Hint) -> Value {
     }
     if !h.subject.is_empty() {
         row["subject"] = json!(h.subject);
+    }
+    if !h.sources.is_empty() {
+        row["source_turn_ids"] = json!(h.sources);
     }
     row
 }
@@ -950,6 +964,7 @@ impl Desktop {
             }
             cx.notify();
         }
+        self.withdraw_stale_hints(cx);
         self.reveal_queued_hints();
         if !self.reading_hints() && !self.paused && self.recording {
             let mut expired = Vec::new();
@@ -1107,6 +1122,8 @@ impl Desktop {
             self.drive_editor(w, cx);
             if self.streams.contains_key("memory") {
                 self.preempt_agent(w, cx);
+            } else {
+                self.follow_up_stale_hint();
             }
             if self.auto_audio_repair()
                 && !self.session.stopping
@@ -3059,6 +3076,7 @@ impl Desktop {
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
+            self.repeat_stale_request(&run);
             self.log_hint(&run, result);
         }
         self.log_fields(

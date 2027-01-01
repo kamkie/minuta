@@ -4,7 +4,9 @@ use super::{
     agent_tools::{self, Engine, Meeting},
     *,
 };
+use crate::diagnostics::HintDecision;
 use crate::quality::{DrainReview, Listener, LiveInterruption, ToolCall, ToolSource};
+use std::collections::BTreeSet;
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -13,6 +15,31 @@ pub(super) mod replay;
 pub(super) mod tests;
 
 const NOTE_INTERVAL_MS: u64 = 50_000;
+
+/// What one request knows about the captions, by turn ID.
+#[derive(Default)]
+pub(super) struct Reading {
+    captions: BTreeSet<u64>,
+    corrected: BTreeSet<u64>,
+}
+
+impl Reading {
+    fn new(rows: &[TranscriptTurn]) -> Self {
+        let mut reading = Self::default();
+        reading.extend(rows);
+        reading
+    }
+
+    /// The running request receives captions that arrived meanwhile.
+    pub fn extend(&mut self, rows: &[TranscriptTurn]) {
+        self.captions.extend(rows.iter().map(|r| r.turn_id));
+    }
+
+    fn correct(&mut self, ids: &[u64]) {
+        let known = ids.iter().filter(|id| self.captions.contains(id));
+        self.corrected.extend(known);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DeltaLive {
@@ -30,6 +57,11 @@ pub(super) struct DeltaLive {
     pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
+    // A private command can run while the next update waits for its turn.
+    pub update: Reading,
+    command: Reading,
+    // Corrected captions cost the user a hint. Ask once more, even in silence.
+    follow_up: bool,
 }
 
 impl DeltaLive {
@@ -167,8 +199,9 @@ impl Desktop {
     /// Orientation for the next batch, taken with the captions it will cover.
     pub(super) fn delta_batch(&mut self) -> Option<Value> {
         let batch = self.orientation()?;
-        self.session.drafts.delta.as_mut()?.covered =
-            Some(((*self.lines).clone(), (*self.turns).clone()));
+        let delta = self.session.drafts.delta.as_mut()?;
+        delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
+        delta.update = Reading::new(&self.turns);
         Some(batch)
     }
 
@@ -256,8 +289,13 @@ impl Desktop {
             let Some(mut delta) = self.orientation() else {
                 return closed();
             };
-            if let Some(live) = &self.session.drafts.delta {
+            if let Some(live) = &mut self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
+                if command {
+                    live.command = Reading::new(&self.turns);
+                } else {
+                    live.update.extend(&self.turns);
+                }
             }
             if call.arguments["background"] == true {
                 let visible = delta["document"]
@@ -312,6 +350,14 @@ impl Desktop {
         } else {
             self.session.hint_run.clone()
         };
+        if let Some(run) = &mut run {
+            let reading = if command {
+                &delta.command
+            } else {
+                &delta.update
+            };
+            run.corrected.clone_from(&reading.corrected);
+        }
         let current = || {
             self.session
                 .active
@@ -367,6 +413,10 @@ impl Desktop {
             return Value::Null;
         }
         let mut out = engine.call(&mut meeting, call);
+        let outdated = call.tool == "hint"
+            && run
+                .as_ref()
+                .is_some_and(|r| r.timing.decisions.iter().any(HintDecision::outdated));
         if out.board {
             let queued = cards
                 .iter()
@@ -397,6 +447,10 @@ impl Desktop {
                 .collect::<std::collections::BTreeSet<_>>();
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
+            }
+            // The agent already took its own corrections into account.
+            if engine.separate_editor && !out.corrected.is_empty() {
+                self.mark_stale_hints(&out.corrected, cx);
             }
             if !engine.separate_editor && self.agent().is_some() {
                 // The session records the wording that its thread chose.
@@ -452,6 +506,7 @@ impl Desktop {
                 }
             }
             delta.engine = engine;
+            delta.follow_up |= outdated;
         }
         cx.notify();
         out.reply
@@ -556,6 +611,97 @@ impl Desktop {
             speech,
             text: note.summary(),
         });
+    }
+
+    fn mark_stale_hints(&mut self, corrected: &[u64], cx: &mut Context<Self>) {
+        if let Some(delta) = &mut self.session.drafts.delta {
+            delta.update.correct(corrected);
+            delta.command.correct(corrected);
+        }
+        for h in &mut self.hints {
+            h.stale |= h.sources.iter().any(|id| corrected.contains(id));
+        }
+        self.withdraw_stale_hints(cx);
+    }
+
+    /// Hide cards that rely on superseded wording. One that is pinned or being
+    /// read stays until the user lets go of it.
+    pub(super) fn withdraw_stale_hints(&mut self, cx: &mut Context<Self>) {
+        let hold = self.hold_presentation();
+        let mut withdrawn = Vec::new();
+        for h in &mut self.hints {
+            if !h.stale || h.pinned || hold && !h.hidden {
+                continue;
+            }
+            if !h.hidden {
+                h.hidden = true;
+                cx.notify();
+            }
+            // A reply in progress can still offer a valid card in its place.
+            if let Some(run) = &mut self.session.hint_run {
+                run.prior.retain(|(id, _)| *id != h.hint_id);
+                run.preview.retain(|id| *id != h.hint_id);
+            }
+            let stage = h
+                .record
+                .and_then(|i| opportunities::history(&self.topics).get(i))
+                .and_then(opportunities::stage);
+            if matches!(stage, Some(Stage::Live | Stage::Unaddressed)) {
+                opportunities::change(&mut self.topics, h, Stage::Withdrawn);
+                withdrawn.push(h.record);
+            }
+            // Expired cards were no longer on offer. The final reply decides
+            // about a preview.
+            if stage == Some(Stage::Live)
+                && let Some(delta) = &mut self.session.drafts.delta
+            {
+                delta.follow_up = true;
+            }
+        }
+        if withdrawn.is_empty() {
+            return;
+        }
+        for history in withdrawn {
+            self.log_fields(json!({"kind":"hint_withdrawn","history":history}));
+        }
+        if let Err(error) = self.save_topics(cx) {
+            self.message = error;
+        }
+    }
+
+    /// Nobody has to speak for the corrected wording to deserve a hint.
+    pub(super) fn follow_up_stale_hint(&mut self) {
+        if self.hold_presentation() {
+            return;
+        }
+        let Some(delta) = &mut self.session.drafts.delta else {
+            return;
+        };
+        if std::mem::take(&mut delta.follow_up) {
+            if self.prefs.automatic {
+                self.session.hint_due = Some(self.ms());
+            } else {
+                // In manual mode the user asked for every card.
+                self.session.hint_requested = true;
+            }
+        }
+    }
+
+    /// An explicit request stays open if its card relied on superseded wording.
+    pub(super) fn repeat_stale_request(&mut self, run: &hints::HintRun) {
+        if run.requested
+            && !run.voice_handled
+            && !self.session.hint_requested
+            && run
+                .timing
+                .decisions
+                .iter()
+                .any(|d| d.outdated() && (d.requested() || run.timing.shown == 0))
+        {
+            self.session.hint_requested = true;
+            self.session.voice_hint.clone_from(&run.voice_request);
+            self.session.priority.clone_from(&run.priority);
+        }
     }
 
     pub(super) fn reveal_queued_hints(&mut self) {
