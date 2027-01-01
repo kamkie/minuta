@@ -473,6 +473,72 @@ fn a_repeated_number_cannot_take_context_from_a_neighboring_edit() {
 }
 
 #[test]
+fn locating_context_stays_outside_the_changed_quote_range() {
+    for (heard, likely, bare) in [
+        ("15 for chairs", "50 for chairs", "60"),
+        ("15 for tables", "60 for tables", "50"),
+    ] {
+        for (quote, raw) in [
+            ("50 for chairs", "15 for chairs"),
+            ("60 for tables", "15 for tables"),
+        ] {
+            let mut live = meeting("Order 15 for chairs and 15 for tables.");
+            assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+            assert_eq!(edit(&mut live, "15", bare)["status"], "ok");
+            check_answer_through_join(&mut live, quote, raw);
+        }
+    }
+}
+
+#[test]
+fn the_end_of_a_sentence_can_bound_a_corrected_quote() {
+    let mut live = meeting("There were 15. Ben asked for 15 chairs.");
+    assert_eq!(edit(&mut live, "15 chairs", "50 chairs")["status"], "ok");
+    assert_eq!(edit(&mut live, "15", "60")["status"], "ok");
+    check_answer_through_join(&mut live, "60.", "15.");
+}
+
+fn check_answer_through_join(live: &mut Live, quote: &str, original: &str) {
+    use crate::{desktop::citations::Citations, store};
+    let reply = live.board(json!([answer(&quote[..2])]));
+    assert_eq!(reply["results"][0]["code"], "quote_not_found", "{reply}");
+    assert!(live.topics.topics[0].questions[0].pending());
+    check_reloaded_answer(live, quote, original);
+    let transcript = live.transcript.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let check = |live: &mut Live, target: usize| {
+        store::save_topics(dir.path(), &live.topics).unwrap();
+        store::save_turns(dir.path(), &live.rows).unwrap();
+        live.topics = store::topics(dir.path()).unwrap();
+        live.rows = store::load_turns(dir.path(), &live.transcript).unwrap();
+        conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+        let question = &live.topics.topics[0].questions[0];
+        assert_eq!(question.state, AnswerState::Answered);
+        let proof = question.answer.as_ref().unwrap();
+        assert_eq!(proof["turn_id"], 2);
+        assert_eq!(proof["quote"], original);
+        assert_eq!(
+            Citations::new(&live.rows).resolution(proof),
+            Some((quote.into(), Some(target)))
+        );
+    };
+    check(live, 1);
+    let joined = format!("{} On Friday", live.rows[1].visible());
+    let op = boundary(&[2, 3], &["", &joined]);
+    let base = live.rev("transcript_rev");
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(live.rows[1].hidden());
+    check(live, 2);
+    // Restore the physical rows and transcript underneath the join.
+    for row in &mut live.rows[1..3] {
+        row.unjoin();
+    }
+    live.transcript = transcript;
+    check(live, 1);
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (

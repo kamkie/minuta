@@ -52,6 +52,33 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
     (raw[original..] == shown[display..]).then_some(spans)
 }
 
+// The words distinguishing a repeated source locate the edit, but stay
+// unchanged. Keep their byte boundaries reversible in both directions.
+// Never split a changed token or treat an insertion as a substitution.
+fn context(edit: &Correction) -> (usize, usize) {
+    fn shared(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        let mut edge = 0;
+        let mut bytes = 0;
+        for (c, d) in a.zip(b) {
+            if c != d {
+                break;
+            }
+            bytes += c.len_utf8();
+            if c.is_whitespace() {
+                edge = bytes;
+            }
+        }
+        edge
+    }
+    let (a, b) = (&edit.heard, &edit.likely);
+    let prefix = shared(a.chars(), b.chars());
+    let suffix = shared(a.chars().rev(), b.chars().rev());
+    if prefix + suffix >= a.len().min(b.len()) {
+        return (0, 0);
+    }
+    (prefix, suffix)
+}
+
 // Only boundaries in unchanged text or at the edges of an edit are reversible.
 fn translate(at: usize, spans: &[Span<'_>], to_raw: bool) -> Option<usize> {
     let (mut from, mut to) = (0, 0);
@@ -65,7 +92,12 @@ fn translate(at: usize, spans: &[Span<'_>], to_raw: bool) -> Option<usize> {
             break;
         }
         if at < source.end {
-            return None;
+            let (prefix, suffix) = context(span.edit);
+            if at - source.start <= prefix {
+                break;
+            }
+            let tail = source.end - at;
+            return (tail <= suffix).then(|| target.end - tail);
         }
         (from, to) = (source.end, target.end);
     }
