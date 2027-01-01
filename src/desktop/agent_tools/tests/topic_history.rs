@@ -513,6 +513,63 @@ fn rephrased_folded_questions_keep_matching_board_entries() {
 }
 
 #[test]
+fn gaps_only_reopen_restores_answered_card() {
+    reopen_gap(false, false);
+}
+
+#[test]
+fn gaps_only_reopen_restores_partial_card() {
+    reopen_gap(true, false);
+}
+
+#[test]
+fn gaps_only_reopen_recovers_mixed_legacy_card() {
+    reopen_gap(false, true);
+    reopen_gap(true, true);
+}
+
+fn reopen_gap(partial: bool, legacy: bool) {
+    let quote = "In the 940s";
+    let mut live = aligned(&["When and where?", quote]);
+    let [a, _] = topics(&mut live);
+    let year = ask(&mut live, &a, "When?", "year", 1);
+    let site = ask(&mut live, &a, "Where?", "site", 1);
+    let mut first = answer(&year, 2, quote);
+    if partial {
+        first["state"] = json!("partial");
+        first["gaps"] = json!(["Exact year"]);
+    }
+    apply(&mut live, first);
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":site,"state":"partial",
+            "gaps":["Exact location"],"answer_turn_id":2,"answer_quote":quote}),
+    );
+    if legacy {
+        live.topics.topics[0]
+            .fields
+            .insert("known".into(), json!(quote));
+    } else {
+        assert_eq!(live.topic(&a).fields["known"], "");
+    }
+    reload_and_export(&mut live);
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":site,"state":"open"}),
+    );
+    let notes = reload_and_export(&mut live);
+    let card = live.topic(&a);
+    let detail = if partial { "Exact year" } else { quote };
+    assert_eq!(card.detail, detail);
+    assert_eq!(card.fields["known"], quote);
+    assert_eq!(card.fields["intent"], "year");
+    assert_eq!(card.fields["gaps"], json!(card.questions[0].gaps));
+    assert_eq!(card.fields["evidence"]["turn_id"], 2);
+    assert!(notes.contains(&format!("  - {detail}")), "{notes}");
+    assert!(!notes.contains("  - Exact location"), "{notes}");
+}
+
+#[test]
 fn shared_answer_quote_survives_withdrawing_either_question_or_asking_again() {
     for i in [0usize, 1] {
         for reask in [false, true] {

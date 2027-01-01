@@ -919,7 +919,9 @@ pub(super) fn merge(
             item.fields.insert("kind".into(), json!(kind));
             item.fields.insert("evidence".into(), proof);
             item.quote = quote;
-            if !known.is_empty() {
+            // A gaps-only answer owns the whole projection, including the
+            // empty known value. A later question must not inherit it.
+            if !known.is_empty() || !gaps.is_empty() {
                 item.fields.insert("known".into(), json!(known));
             }
             if !gaps.is_empty() || resolved || current.is_none() {

@@ -126,11 +126,10 @@ fn projected_answer(topic: &Topic) -> Option<usize> {
         .enumerate()
         .filter(|(_, q)| {
             q.answer.as_ref().is_some_and(|proof| same(proof, evidence))
-                && topic
-                    .fields
-                    .get("known")
-                    .is_none_or(|value| *value == q.known)
                 && topic.detail == detail(q)
+                // Older gaps-only projections retained the previous answer's known value.
+                && ((q.known.is_empty() && !q.gaps.is_empty())
+                    || topic.fields.get("known").is_none_or(|value| *value == q.known))
         })
         .max_by_key(|(_, q)| topic.fields.get("intent").is_some_and(|id| *id == q.intent))
         .map(|(i, _)| i)
@@ -147,6 +146,7 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
     {
         return;
     }
+    let owner = projected_answer(topic);
     if let Some((i, _)) = topic.questions.iter().enumerate().find(|(i, other)| {
         *i != n
             && other
@@ -154,15 +154,16 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
                 .as_ref()
                 .is_some_and(|proof| same(proof, answer))
     }) {
-        if let Some(owner) = projected_answer(topic) {
+        if let Some(owner) = owner {
             project_answer(topic, if owner == n { i } else { owner });
         }
         return;
     }
-    if topic
-        .fields
-        .get("known")
-        .is_some_and(|known| *known == q.known)
+    if owner == Some(n)
+        || topic
+            .fields
+            .get("known")
+            .is_some_and(|known| *known == q.known)
     {
         topic.fields.remove("known");
     }
