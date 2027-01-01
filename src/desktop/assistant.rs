@@ -1112,10 +1112,8 @@ impl Desktop {
             self.drive_editor(w, cx);
             if self.streams.contains_key("memory") {
                 self.preempt_agent(w, cx);
-            } else if let Some(delta) = &mut self.session.drafts.delta {
-                // Steering the old turn would send the request without the
-                // new wording. A fresh request can share the replacement.
-                self.session.hint_requested |= std::mem::take(&mut delta.retry_requested_hint);
+            } else {
+                self.retry_released_hints();
             }
             if self.auto_audio_repair()
                 && !self.session.stopping
@@ -1545,10 +1543,6 @@ impl Desktop {
                 return Ok(());
             }
             let enabled = hints.is_some();
-            let reading = self.hold_presentation();
-            if enabled && let Some(delta) = &mut self.session.drafts.delta {
-                delta.started_hints(reading);
-            }
             guidance =
                 hints.unwrap_or_else(|| json!({"hint_mode":"off","minuta":self.mic_state()}));
             guidance["live_hints"] = json!(enabled);
@@ -3072,6 +3066,13 @@ impl Desktop {
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
+            // Only a saved result from a newer snapshot can satisfy a
+            // pending correction. Empty and user_reading replies cannot.
+            if run.timing.shown > 0
+                && let Some(delta) = &mut self.session.drafts.delta
+            {
+                delta.published_hints(sent.tag.request_id);
+            }
             if run.source_changed {
                 self.retry_corrected_hints(&run);
             }

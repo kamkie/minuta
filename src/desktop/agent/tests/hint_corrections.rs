@@ -725,3 +725,181 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
+
+#[gpui_kit::test]
+fn answered_request_supersedes_a_held_preview_retry(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["voice", "priority", "automatic", "releasing", "before_tick"] {
+        superseding_request(cx, true, case);
+    }
+}
+
+#[gpui_kit::test]
+fn answered_request_supersedes_a_held_recorded_retry(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["voice", "priority", "automatic", "releasing", "before_tick"] {
+        superseding_request(cx, false, case);
+    }
+}
+
+#[gpui_kit::test]
+fn unfulfilled_requests_keep_one_held_retry(cx: &mut gpui_kit::TestAppContext) {
+    for preview in [true, false] {
+        for case in ["reading", "silent", "unsaved"] {
+            superseding_request(cx, preview, case);
+        }
+    }
+}
+
+fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &'static str) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (ready, received) = tokio::sync::watch::channel(false);
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let retry = matches!(case, "reading" | "silent" | "unsaved");
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        let p = server.begin("old").await;
+        assert_eq!(state(&p)["guidance"]["voice_request"], "Old request");
+        let fields = card("Can they deliver 40 trays?", json!([1]));
+        if preview {
+            server.stream_cards("old", &fields).await;
+        }
+        wait.await.unwrap();
+        server.answer("old", &update(fields), 100).await;
+        let p = server.begin("new").await;
+        assert!(message(&p).contains("14 trays"), "{}", message(&p));
+        assert!(!p.to_string().contains("Old request"));
+        let guidance = &state(&p)["guidance"];
+        assert_eq!(guidance["requested"] == true, case != "automatic");
+        if case == "voice" {
+            assert_eq!(guidance["voice_request"], "New request");
+        }
+        let mut new = card("Confirm the rice supplier", json!([2]));
+        new["hint_ops"][0]["subject"] = json!("Rice");
+        new["hint_ops"][0]["intent"] = json!("supplier");
+        if case == "priority" {
+            assert_eq!(guidance["priority_topic_id"], "item-1");
+            new["hint_ops"][0]["topic_id"] = json!("item-1");
+        }
+        if case == "reading" {
+            new = card("Ask about the 14 trays", json!([1]));
+        } else if retry {
+            new["hint_ops"] = json!([]);
+        }
+        new["board_ops"] = json!([]);
+        ready.send(true).unwrap();
+        done.await.unwrap();
+        server.answer("new", &update(new), 200).await;
+        if retry {
+            let p = server.begin("repair").await;
+            let guidance = &state(&p)["guidance"];
+            assert_eq!(guidance["requested"], true);
+            assert_eq!(
+                guidance["voice_request"].as_str(),
+                preview.then_some("Old request")
+            );
+            let mut answer = card("Can they deliver 14 trays?", json!([1]));
+            answer["board_ops"] = json!([]);
+            server.answer("repair", &update(answer), 300).await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        v.prefs.automatic = case == "automatic";
+        v.session.voice_hint = Some("Old request".into());
+        v.command(A::Hint, w, cx).unwrap();
+    });
+    if preview {
+        f.until(cx, |v| !visible(v).is_empty());
+    }
+    let edit = |v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>| {
+        assert_eq!(v.hints[0].record.is_none(), preview);
+        v.hover = true;
+        correct_caption(v, cx, 1, "40", "14", false);
+    };
+    if preview {
+        act(&f, cx, |v, _, cx| edit(v, cx));
+    }
+    release.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        if !preview {
+            edit(v, cx);
+        }
+        assert!(v.hints[0].retiring);
+        if case == "before_tick" {
+            v.hover = false;
+        }
+        match case {
+            "automatic" => v.request_with("memory", None, true, w, cx).unwrap(),
+            "priority" => v.click(A::Bring(0), w, cx),
+            "voice" => {
+                v.session.voice_hint = Some("New request".into());
+                v.command(A::Hint, w, cx).unwrap();
+            }
+            _ => v.click(A::Hint, w, cx),
+        }
+    });
+    f.until(cx, |_| *received.borrow());
+    act(&f, cx, |v, w, cx| {
+        if matches!(case, "before_tick" | "releasing") {
+            v.hover = false;
+            v.automate(Duration::ZERO, w, cx);
+            assert!(!v.session.hint_requested);
+        }
+        if case == "unsaved" {
+            let rev = v.orientation().unwrap()["state"]["hint_rev"].clone();
+            v.topic_error = Some("disk full".into());
+            let receipt=v.delta_call(&crate::quality::ToolCall {
+                thread_id:"a".into(),turn_id:"new".into(),call_id:"failed".into(),namespace:None,
+                tool:"hint".into(),
+                arguments:json!({"base_rev":rev,"ops":[{"op":"show","kind":"suggest","subject":"Rice","intent":"supplier","text":"Confirm the rice supplier","why":"Open","source_turn_ids":[2]}]}),
+                supported_result_format:None,
+            },cx);
+            v.topic_error = None;
+            assert_eq!(receipt["code"], "save_failed", "{receipt}");
+        }
+    });
+    finish.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        if case == "reading" {
+            assert_eq!(
+                v.session
+                    .drafts
+                    .delta
+                    .as_ref()
+                    .unwrap()
+                    .engine
+                    .rejected
+                    .get("user_reading"),
+                Some(&1)
+            );
+        }
+        if v.hover {
+            assert_eq!(visible(v), ["Can they deliver 40 trays?"], "{case}");
+        }
+        v.hover = false;
+        v.automate(Duration::ZERO, w, cx);
+        assert_eq!(
+            v.streams.contains_key("memory"),
+            retry,
+            "preview={preview}, {case}"
+        );
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        let expected = if retry {
+            "Can they deliver 14 trays?"
+        } else {
+            "Confirm the rice supplier"
+        };
+        assert_eq!(visible(v), [expected], "{case}");
+        assert!(!v.topics.memory.to_string().contains("Old request"));
+    });
+    no_repeat(&f, cx);
+    assert_eq!(task(&dir, "memory")["calls"], if retry { 3 } else { 2 });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
