@@ -662,12 +662,19 @@ fn promotion_preserves_whether_the_card_was_requested(cx: &mut gpui_kit::TestApp
     }
 }
 
+#[gpui_kit::test]
+fn requested_pin_survives_switching_to_on_demand_before_release(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["pin_incidental", "pin_requested"] {
+        command_card(cx, case);
+    }
+}
+
 fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     use crate::desktop::talk::Destination;
     const PRIVATE: &str = "Check delivery for my private plan";
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
-    let retry = !matches!(case, "incidental" | "promote_incidental");
+    let retry = !matches!(case, "incidental" | "promote_incidental" | "pin_incidental");
     let existing = matches!(case, "reshow" | "reword");
     let wording = if case == "reword" {
         "Confirm delivery of 40 trays"
@@ -735,7 +742,20 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
             v.click(A::Promote(0), w, cx);
             assert_eq!(visible(v), [wording]);
         }
+        let pinned = matches!(case, "pin_requested" | "pin_incidental");
+        if pinned {
+            v.click(A::HintTime("1".into()), w, cx);
+            assert!(v.prefs.automatic);
+            v.click(A::Pin(0), w, cx);
+        }
         correct_caption(v, cx, 1, "40", "14", false);
+        if pinned {
+            assert!(v.hints[0].pinned && v.hints[0].retiring);
+            v.click(A::HintTime("0".into()), w, cx);
+            assert!(!v.prefs.automatic);
+            v.click(A::Pin(0), w, cx);
+            v.reveal_queued_hints(cx);
+        }
         assert!(visible(v).is_empty());
         v.automate(Duration::ZERO, w, cx);
         assert_eq!(v.streams.contains_key("memory"), retry, "{case}");

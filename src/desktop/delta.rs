@@ -747,13 +747,15 @@ impl Desktop {
                 .and_then(opportunities::stage)
                 == Some(Stage::Live);
             if affected && live && (self.prefs.automatic || h.requested) {
-                let retry = if self.prefs.automatic {
-                    HintRetry::Automatic
-                } else {
+                // Automatic hints can be switched off before the user
+                // releases this card. Preserve the request, not its words.
+                let retry = if h.requested {
                     HintRetry::Requested {
                         voice: None,
                         priority: String::new(),
                     }
+                } else {
+                    HintRetry::Automatic
                 };
                 delta.defer_retry(h.hint_id, self.session.next_request, retry);
             }
