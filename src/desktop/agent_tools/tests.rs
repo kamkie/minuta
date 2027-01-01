@@ -3291,6 +3291,27 @@ fn timeline_citations_abstain_when_insertions_touch_a_join() {
 }
 
 #[test]
+fn timeline_citations_ignore_public_closers_after_a_broken_marker() {
+    let mut live = aligned(&["Private excerpt"]);
+    live.rows[0].private_audio = true;
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for (private, public) in [
+        ("Private excerpt", "\n\n- Keep the literal `]]` here."),
+        ("Hidden", "\n\nPublic one\n\nPublic two a]] end"),
+        ("Hidden", "\n### Header\nPublic a]] end"),
+        ("Hidden", "\n<!-- minuta:details -->\nPublic a]] end"),
+        ("Hidden", "\n<!-- minuta:note -->\nPublic a]] end"),
+        ("Private excerpt", "Keep ``a ` ]]`` here."),
+    ] {
+        let body = format!("Before [[t1:{private} {public}");
+        let mut errors = Vec::new();
+        let rendered = sources.render_generated(&body, &live.transcript, true, &mut errors);
+        assert_eq!(rendered, format!("Before {public}"), "{body}");
+        assert_eq!(errors, [json!({"turn_id":1,"quote":"","malformed":true})]);
+    }
+}
+
+#[test]
 fn timeline_citations_use_measured_parent_for_uneven_speaker_parts() {
     let mut live = aligned(&["A long and rapidly spoken first sentence. Yes."]);
     live.transcript = live.transcript.replace("Ada", "Speaker 1 (?)");
