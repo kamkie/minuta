@@ -771,6 +771,33 @@ fn check_legacy_repetition(likely: &str) {
 }
 
 #[test]
+fn a_shared_suffix_cannot_hide_a_shortened_spaceless_number() {
+    let mut live = meeting("我们需要十五把椅子。");
+    assert_eq!(
+        edit(&mut live, "我们需要十五把椅子", "我们需要五把椅子")["status"],
+        "ok"
+    );
+    check_ambiguous_across_reload(&mut live, "五把椅子");
+    check_reloaded_answer(&mut live, "椅子", "椅子");
+}
+
+#[test]
+fn a_shared_prefix_cannot_hide_a_shortened_spaceless_number() {
+    let mut live = meeting("椅子五十把");
+    assert_eq!(edit(&mut live, "椅子五十把", "椅子五把")["status"], "ok");
+    check_ambiguous_across_reload(&mut live, "椅子五");
+    check_reloaded_answer(&mut live, "椅子", "椅子");
+}
+
+#[test]
+fn a_shortened_digit_sequence_still_requires_a_complete_original_number() {
+    let mut live = meeting("115 chairs");
+    assert_eq!(edit(&mut live, "115 chairs", "15 chairs")["status"], "ok");
+    check_ambiguous_across_reload(&mut live, "15 chairs");
+    check_reloaded_answer(&mut live, "chairs", "chairs");
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (

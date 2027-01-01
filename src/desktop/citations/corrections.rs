@@ -265,18 +265,18 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
         if !unique(&edit.heard, text) || !unique(&edit.likely, text) {
             return false;
         }
-        // A shared edge already fixes the location. For an interior passage
-        // in a spaceless run, check both adjacent letters and both mappings.
+        // Even a shared prefix or suffix can stop inside a longer number
+        // in a spaceless script. Check the attached letters at both ends.
+        let preceding = |s: &str| s.chars().next_back().filter(|c| c.is_alphanumeric());
+        let following = |s: &str| s.chars().next().filter(|c| c.is_alphanumeric());
+        let (prev, next) = (preceding(left), following(right));
+        if preceding(before) != prev || following(after) != next {
+            return false;
+        }
         before == left
             || after == right
-            || (left
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() && before.ends_with(c))
-                && right
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() && after.starts_with(c))
+            || (prev.is_some()
+                && next.is_some()
                 && edit.heard.chars().count() <= 600
                 && edit.likely.chars().count() <= 600
                 // Removing the excerpt prevents a long moved phrase from
