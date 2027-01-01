@@ -748,6 +748,63 @@ fn rephrase_across_different_turns_stays_with_its_question_on_undo_and_split() {
 }
 
 #[test]
+fn legacy_owner_follows_split() {
+    let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Who?"]);
+    live.topics = serde_json::from_str(include_str!("legacy_answer.json")).unwrap();
+    let result = apply(
+        &mut live,
+        json!({"op":"split_topic","source_topic_id":"item-1",
+        "new_title":"Location","move_entry_ids":["q-2"]}),
+    );
+    check_legacy_move(&mut live, result["topic_id"].as_str().unwrap());
+}
+
+#[test]
+fn legacy_owner_follows_undo() {
+    let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Who?"]);
+    live.topics = serde_json::from_str(include_str!("legacy_answer.json")).unwrap();
+    // Recreate a journal in which Site contributed the displayed answer.
+    let timber = &mut live.topics.topics[0];
+    let question = timber.questions.remove(1);
+    let entry = timber.related.remove(1);
+    timber.detail = "941".into();
+    timber.fields.insert("known".into(), json!("941"));
+    timber.fields.insert("intent".into(), json!("year"));
+    let site = &mut live.topics.topics[1];
+    site.questions.push(question);
+    site.related.push(entry);
+    merge::combine(&mut live.topics, "item-2", "item-1").unwrap();
+    let merged = &mut live.topics.topics[0];
+    merged.detail = "Hill Fort".into();
+    merged.fields.insert("known".into(), json!("Hill Fort"));
+    merged.fields.insert("intent".into(), json!("owner"));
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    check_legacy_move(&mut live, "item-2");
+}
+
+fn check_legacy_move(live: &mut Live, moved: &str) {
+    let notes = reload_and_export(live);
+    for (id, intent, detail) in [("item-1", "year", "941"), (moved, "site", "Hill Fort")] {
+        let card = live.topic(id);
+        assert_eq!(card.fields["intent"], intent);
+        assert_eq!(card.detail, detail);
+        assert_eq!(card.fields["known"], detail);
+        assert_eq!(card.fields["evidence"]["turn_id"], 2);
+        assert_eq!(card.quote, "In 941 at Hill Fort");
+        assert_eq!(
+            notes.matches(&format!("  - {detail}")).count(),
+            1,
+            "{notes}"
+        );
+        assert!(
+            notes.contains(&format!("**{}** (Open)\n  - {detail}", card.title)),
+            "{notes}"
+        );
+    }
+}
+
+#[test]
 fn legacy_projected_answer_is_identified_by_its_value_and_shared_citation() {
     // Recorded with 01c6f91. Opening the third question changed the intent,
     // while the card still showed the second answer.

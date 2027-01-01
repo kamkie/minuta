@@ -459,6 +459,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             gone.extend(key[0].as_u64().map(|n| n as usize));
         }
     }
+    let dest_owner = history::card_owner(dest);
     let mut questions = BTreeMap::new();
     for q in entry["questions"].as_array().into_iter().flatten() {
         if let Some(pos) = dest.questions.iter().position(|v| {
@@ -613,6 +614,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 }
             })
     };
+    let source_owner = history::card_owner(&source);
     let (elsewhere, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut source.questions)
         .into_iter()
         .partition(left);
@@ -629,10 +631,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     source.related = kept;
     if !gone.is_empty() || !elsewhere.is_empty() {
         conversation::sync_questions(&mut source);
-        history::discard(&mut source, &facts, &elsewhere);
+        history::discard(&mut source, &facts, &elsewhere, source_owner);
     }
     let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
-    history::restore(&mut source, dest, &entry, &returned, &questions);
+    history::restore(&mut source, dest, &entry, dest_owner, &returned, &questions);
     if entry["reopened"] == true
         && dest.fields.get("manual") != Some(&Value::Bool(true))
         && conversation::open(dest)
