@@ -650,26 +650,41 @@ fn command_reshow_preserves_an_existing_hint_request(cx: &mut gpui_kit::TestAppC
     command_card(cx, "reshow");
 }
 
+#[gpui_kit::test]
+fn private_rewording_preserves_the_original_hint_request(cx: &mut gpui_kit::TestAppContext) {
+    command_card(cx, "reword");
+}
+
+#[gpui_kit::test]
+fn promotion_preserves_whether_the_card_was_requested(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["promote_incidental", "promote_requested"] {
+        command_card(cx, case);
+    }
+}
+
 fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     use crate::desktop::talk::Destination;
     const PRIVATE: &str = "Check delivery for my private plan";
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
-    let retry = case != "incidental";
+    let retry = !matches!(case, "incidental" | "promote_incidental");
+    let existing = matches!(case, "reshow" | "reword");
+    let wording = if case == "reword" {
+        "Confirm delivery of 40 trays"
+    } else {
+        "Can they deliver 40 trays?"
+    };
     let script = f.rt.spawn(async move {
         server.persist().await;
         server.begin("warmup").await;
         let mut fields = card("Can they deliver 40 trays?", json!([1]));
-        let first = if case == "reshow" {
-            fields.clone()
-        } else {
-            json!({})
-        };
+        let first = if existing { fields.clone() } else { json!({}) };
         server.answer("warmup", &update(first), 100).await;
         let p = server.begin("command").await;
         assert!(message(&p).contains(PRIVATE));
         fields["board_ops"] = json!([]);
-        fields["hint_ops"][0]["requested"] = json!(case == "requested");
+        fields["hint_ops"][0]["requested"] = json!(retry && !existing);
+        fields["hint_ops"][0]["text"] = json!(wording);
         fields["hint_ops"][0]["why"] = json!("New explanation");
         fields["answer"] = json!("Done.");
         server.answer("command", &update(fields), 200).await;
@@ -687,7 +702,7 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     });
     spin(&f);
     act(&f, cx, |v, _, _| v.prefs.automatic = false);
-    if case == "reshow" {
+    if existing {
         update_hint(&f, cx);
     } else {
         update_now(&f, cx);
@@ -706,9 +721,20 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     });
     f.until(cx, idle);
     act(&f, cx, |v, w, cx| {
-        assert_eq!(visible(v), ["Can they deliver 40 trays?"], "{case}");
+        assert_eq!(visible(v), [wording], "{case}");
         assert_eq!(v.hints[0].why, "New explanation");
-        assert_eq!(v.topics.memory["history"].as_array().unwrap().len(), 1);
+        let rows = v.topics.memory["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 1 + usize::from(case == "reword"));
+        if case == "reword" {
+            assert_eq!(rows[1]["previous"], 0);
+        }
+        if matches!(case, "promote_requested" | "promote_incidental") {
+            v.hints[0].remaining = Duration::ZERO;
+            v.automate(Duration::ZERO, w, cx);
+            assert!(visible(v).is_empty());
+            v.click(A::Promote(0), w, cx);
+            assert_eq!(visible(v), [wording]);
+        }
         correct_caption(v, cx, 1, "40", "14", false);
         assert!(visible(v).is_empty());
         v.automate(Duration::ZERO, w, cx);
@@ -724,4 +750,246 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     assert_eq!(task(&dir, "memory")["calls"], if retry { 2 } else { 1 });
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn answered_request_supersedes_a_held_preview_retry(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["voice", "priority", "automatic", "releasing", "before_tick"] {
+        superseding_request(cx, true, case);
+    }
+}
+
+#[gpui_kit::test]
+fn answered_request_supersedes_a_held_recorded_retry(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["voice", "priority", "automatic", "releasing", "before_tick"] {
+        superseding_request(cx, false, case);
+    }
+}
+
+#[gpui_kit::test]
+fn unfulfilled_requests_keep_one_held_retry(cx: &mut gpui_kit::TestAppContext) {
+    for preview in [true, false] {
+        for case in ["reading", "silent", "unsaved"] {
+            superseding_request(cx, preview, case);
+        }
+    }
+}
+
+fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &'static str) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (ready, received) = tokio::sync::watch::channel(false);
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let retry = matches!(case, "reading" | "silent" | "unsaved");
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        let p = server.begin("old").await;
+        assert_eq!(state(&p)["guidance"]["voice_request"], "Old request");
+        let fields = card("Can they deliver 40 trays?", json!([1]));
+        if preview {
+            server.stream_cards("old", &fields).await;
+        }
+        wait.await.unwrap();
+        server.answer("old", &update(fields), 100).await;
+        let p = server.begin("new").await;
+        assert!(message(&p).contains("14 trays"), "{}", message(&p));
+        assert!(!p.to_string().contains("Old request"));
+        let guidance = &state(&p)["guidance"];
+        assert_eq!(guidance["requested"] == true, case != "automatic");
+        if case == "voice" {
+            assert_eq!(guidance["voice_request"], "New request");
+        }
+        let mut new = card("Confirm the rice supplier", json!([2]));
+        new["hint_ops"][0]["subject"] = json!("Rice");
+        new["hint_ops"][0]["intent"] = json!("supplier");
+        if case == "priority" {
+            assert_eq!(guidance["priority_topic_id"], "item-1");
+            new["hint_ops"][0]["topic_id"] = json!("item-1");
+        }
+        if case == "reading" {
+            new = card("Ask about the 14 trays", json!([1]));
+        } else if retry {
+            new["hint_ops"] = json!([]);
+        }
+        new["board_ops"] = json!([]);
+        ready.send(true).unwrap();
+        done.await.unwrap();
+        server.answer("new", &update(new), 200).await;
+        if retry {
+            let p = server.begin("repair").await;
+            let guidance = &state(&p)["guidance"];
+            assert_eq!(guidance["requested"], true);
+            assert_eq!(
+                guidance["voice_request"].as_str(),
+                preview.then_some("Old request")
+            );
+            let mut answer = card("Can they deliver 14 trays?", json!([1]));
+            answer["board_ops"] = json!([]);
+            server.answer("repair", &update(answer), 300).await;
+        }
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        v.prefs.automatic = case == "automatic";
+        v.session.voice_hint = Some("Old request".into());
+        v.command(A::Hint, w, cx).unwrap();
+    });
+    if preview {
+        f.until(cx, |v| !visible(v).is_empty());
+    }
+    let edit = |v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>| {
+        assert_eq!(v.hints[0].record.is_none(), preview);
+        v.hover = true;
+        correct_caption(v, cx, 1, "40", "14", false);
+    };
+    if preview {
+        act(&f, cx, |v, _, cx| edit(v, cx));
+    }
+    release.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        if !preview {
+            edit(v, cx);
+        }
+        assert!(v.hints[0].retiring);
+        if case == "before_tick" {
+            v.hover = false;
+        }
+        match case {
+            "automatic" => v.request_with("memory", None, true, w, cx).unwrap(),
+            "priority" => v.click(A::Bring(0), w, cx),
+            "voice" => {
+                v.session.voice_hint = Some("New request".into());
+                v.command(A::Hint, w, cx).unwrap();
+            }
+            _ => v.click(A::Hint, w, cx),
+        }
+    });
+    f.until(cx, |_| *received.borrow());
+    act(&f, cx, |v, w, cx| {
+        if matches!(case, "before_tick" | "releasing") {
+            v.hover = false;
+            v.automate(Duration::ZERO, w, cx);
+            assert!(!v.session.hint_requested);
+        }
+        if case == "unsaved" {
+            let rev = v.orientation().unwrap()["state"]["hint_rev"].clone();
+            v.topic_error = Some("disk full".into());
+            let receipt=v.delta_call(&crate::quality::ToolCall {
+                thread_id:"a".into(),turn_id:"new".into(),call_id:"failed".into(),namespace:None,
+                tool:"hint".into(),
+                arguments:json!({"base_rev":rev,"ops":[{"op":"show","kind":"suggest","subject":"Rice","intent":"supplier","text":"Confirm the rice supplier","why":"Open","source_turn_ids":[2]}]}),
+                supported_result_format:None,
+            },cx);
+            v.topic_error = None;
+            assert_eq!(receipt["code"], "save_failed", "{receipt}");
+        }
+    });
+    finish.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        if case == "reading" {
+            assert_eq!(
+                v.session
+                    .drafts
+                    .delta
+                    .as_ref()
+                    .unwrap()
+                    .engine
+                    .rejected
+                    .get("user_reading"),
+                Some(&1)
+            );
+        }
+        if v.hover {
+            assert_eq!(visible(v), ["Can they deliver 40 trays?"], "{case}");
+        }
+        v.hover = false;
+        v.automate(Duration::ZERO, w, cx);
+        assert_eq!(
+            v.streams.contains_key("memory"),
+            retry,
+            "preview={preview}, {case}"
+        );
+    });
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        let expected = if retry {
+            "Can they deliver 14 trays?"
+        } else {
+            "Confirm the rice supplier"
+        };
+        assert_eq!(visible(v), [expected], "{case}");
+        assert!(!v.topics.memory.to_string().contains("Old request"));
+    });
+    no_repeat(&f, cx);
+    assert_eq!(task(&dir, "memory")["calls"], if retry { 3 } else { 2 });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn corrected_expiry_allows_a_valid_inflight_revision(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["unchanged", "dismissed", "corrected"] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+        let mut server = attach(&f, &agent, context.path());
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("count").await;
+            server
+                .answer(
+                    "count",
+                    &update(card("Can they deliver 40 trays?", json!([1]))),
+                    100,
+                )
+                .await;
+            let turn = server.begin("rewrite").await;
+            assert_eq!(state(&turn)["guidance"]["reword"], true);
+            wait.await.unwrap();
+            let mut answer = card("Confirm the rice delivery", json!([2]));
+            answer["board_ops"] = json!([]);
+            server.answer("rewrite", &update(answer), 200).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, _, _| v.prefs.automatic = false);
+        update_hint(&f, cx);
+        f.until(cx, idle);
+        update_hint(&f, cx);
+        f.until(cx, |_| agent.running());
+        act(&f, cx, |v, w, cx| {
+            assert_eq!(v.session.hint_run.as_ref().unwrap().prior.len(), 1);
+            if case == "dismissed" {
+                v.click(A::Hide(0), w, cx);
+            } else {
+                v.hints[0].remaining = Duration::ZERO;
+                v.automate(Duration::ZERO, w, cx);
+            }
+            assert!(visible(v).is_empty());
+            if case != "unchanged" {
+                correct_caption(v, cx, 1, "40", "14", false);
+                assert_eq!(v.topics.memory["history"][0]["state"], "source_changed");
+            }
+        });
+        finish.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            if case == "dismissed" {
+                assert!(visible(v).is_empty());
+            } else {
+                assert_eq!(visible(v), ["Confirm the rice delivery"], "{case}");
+                let new = v.hints.iter().find(|h| !h.hidden).unwrap();
+                assert_eq!(new.source_turn_ids, [2]);
+                let row = &v.topics.memory["history"][new.record.unwrap()];
+                assert_eq!(row["previous"].as_u64(), (case == "unchanged").then_some(0));
+            }
+        });
+        no_repeat(&f, cx);
+        assert_eq!(task(&dir, "memory")["calls"], 2);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
 }

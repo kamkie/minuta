@@ -193,13 +193,15 @@ fn show(m: &mut Meeting, item: Value) -> Op {
             .hints
             .iter()
             .any(|old| old.hint_id == h.hint_id && !old.hidden);
-        // A command can do several things. Only a show explicitly answering
-        // it needs a replacement. Re-showing the same row keeps its origin.
-        h.requested = m
-            .hints
-            .iter()
-            .any(|old| old.record == Some(at) && old.requested)
-            || if m.private_command {
+        // A rewording gets a new row. Carry the request through the
+        // revision link without copying the command into history.
+        let previous = opportunities::history(&state)[at]["previous"]
+            .as_u64()
+            .map(|n| n as usize);
+        h.requested =
+            m.hints.iter().any(|old| {
+                old.requested && old.record.is_some_and(|i| i == at || Some(i) == previous)
+            }) || if m.private_command {
                 item["requested"] == true
             } else {
                 run.requested
@@ -212,8 +214,8 @@ fn show(m: &mut Meeting, item: Value) -> Op {
         // Later calls in the same turn can revise or answer this card.
         run.prior.retain(|(id, _)| *id != h.hint_id);
         run.prior.push((h.hint_id, h.clone()));
-        if let Some(previous) = opportunities::history(&state)[at]["previous"].as_u64() {
-            reply["replaced_hint_id"] = json!(address(previous as usize));
+        if let Some(previous) = previous {
+            reply["replaced_hint_id"] = json!(address(previous));
         }
     }
     if queued {
@@ -346,6 +348,15 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
                 }
                 item["operation"] = json!("merge_topics");
                 item["targets"] = json!(targets);
+            }
+            // An expired card can lose its source after the request (or a
+            // steer) took its snapshot. Rank a valid new proposal on its
+            // own, keeping a deliberate dismissal as a blocked update.
+            if let Some(run) = m.run.as_deref_mut() {
+                run.prior.retain(|(_, old)| {
+                    !opportunities::outdated(m.topics, old)
+                        || run.dismissed_during.contains(&super::hint_key(&old.text))
+                });
             }
             if preview {
                 // A merge button acts on the board, which is still provisional.
