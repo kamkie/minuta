@@ -547,6 +547,13 @@ impl Desktop {
                             run.discard(&mut v.hints);
                             if let Some(next) = &mut next {
                                 next.prior.retain(|(id, _)| !run.preview.contains(id));
+                                // The reader can still be holding the original preview.
+                                next.preview
+                                    .extend(run.preview.iter().copied().filter(|id| {
+                                        v.hints
+                                            .iter()
+                                            .any(|h| h.hint_id == *id && h.retiring && !h.hidden)
+                                    }));
                                 next.dismissed_during.extend(run.dismissed_during);
                                 next.joined_sources.extend(run.joined_sources);
                             }
