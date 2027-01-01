@@ -327,62 +327,189 @@ pub(in crate::desktop) fn moved_quote(
     before.conserved(after).then_some(target)
 }
 
+/// A word, symbol or character of a script without spaces, with its place in
+/// the text it was read from.
+struct Token {
+    row: usize,
+    range: std::ops::Range<usize>,
+    key: String,
+}
+
+fn tokens(row: usize, text: &str) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    let mut previous = ' ';
+    while let Some((at, c)) = chars.next() {
+        let word = |c: char| c.is_alphanumeric() && !Wording::spaceless(c);
+        let next = chars.peek().map(|(_, c)| *c);
+        let decimal =
+            decimal_mark(c) && previous.is_numeric() && next.is_some_and(char::is_numeric);
+        let separator = c.is_whitespace() || Wording::sentence_punctuation(c);
+        let end = at + c.len_utf8();
+        let joins = decimal || is_combining_mark(c) || word(c);
+        let open = out.last_mut().filter(|t| t.range.end == at && joins);
+        if let Some(token) = open.filter(|_| !word(c) || word(previous) || decimal_mark(previous)) {
+            token.range.end = end;
+        } else if !separator {
+            out.push(Token {
+                row,
+                range: at..end,
+                key: String::new(),
+            });
+        }
+        // A mark belongs to the letter under it.
+        if !is_combining_mark(c) {
+            previous = c;
+        }
+    }
+    for token in &mut out {
+        let text = text[token.range.clone()].nfd();
+        token.key = text.flat_map(char::to_lowercase).nfd().collect();
+    }
+    out
+}
+
+fn decimal_mark(c: char) -> bool {
+    matches!(c, '.' | ',' | ':')
+}
+
+/// Where the tokens of a corrected join can come from. Considers every way to
+/// keep the most words in place, since several can explain the same edit.
+struct Alignment {
+    rows: Vec<usize>,
+    // For each display token, the spoken ones it can be, and the gap among
+    // them that it can stand in if it was changed or added.
+    kept: Vec<Option<(usize, usize)>>,
+    gaps: Vec<Option<(usize, usize)>>,
+}
+
+impl Alignment {
+    // A caption edited into a long text is not worth comparing in full.
+    const LIMIT: usize = 4_000_000;
+
+    fn new(spoken: &[Token], display: &[Token]) -> Option<Self> {
+        let (n, width) = (display.len(), spoken.len() + 1);
+        let size = (n + 1).checked_mul(width).filter(|n| *n <= Self::LIMIT)?;
+        let (mut forward, mut backward) = (vec![0; size], vec![0; size]);
+        for i in 0..n {
+            for j in 0..spoken.len() {
+                forward[(i + 1) * width + j + 1] = if display[i].key == spoken[j].key {
+                    forward[i * width + j] + 1
+                } else {
+                    forward[i * width + j + 1].max(forward[(i + 1) * width + j])
+                };
+            }
+        }
+        for i in (0..n).rev() {
+            for j in (0..spoken.len()).rev() {
+                backward[i * width + j] = if display[i].key == spoken[j].key {
+                    backward[(i + 1) * width + j + 1] + 1
+                } else {
+                    backward[(i + 1) * width + j].max(backward[i * width + j + 1])
+                };
+            }
+        }
+        // Whether a best alignment passes here, using up `step` spoken tokens.
+        let best = |i: usize, j: usize, step: usize| {
+            forward[i * width + j] + backward[(i + 1) * width + j + step] + u32::from(step > 0)
+                == backward[0]
+        };
+        let ends = |places: Vec<usize>| places.first().copied().zip(places.last().copied());
+        let same = |i: usize, j: usize| display[i].key == spoken[j].key;
+        let kept = |i| {
+            ends(
+                (0..spoken.len())
+                    .filter(|&j| same(i, j) && best(i, j, 1))
+                    .collect(),
+            )
+        };
+        let gap = |i| ends((0..width).filter(|&j| best(i, j, 0)).collect());
+        Some(Self {
+            rows: spoken.iter().map(|t| t.row).collect(),
+            kept: (0..n).map(kept).collect(),
+            gaps: (0..n).map(gap).collect(),
+        })
+    }
+
+    /// The first and last caption that display token `i` can come from.
+    fn rows(&self, i: usize) -> Option<(usize, usize)> {
+        let changed = self.gaps[i].map(|(first, end)| {
+            let run = |gaps: &mut dyn Iterator<Item = &Option<_>>| {
+                gaps.take_while(|gap| gap.is_some()).count()
+            };
+            let added = run(&mut self.gaps[..i].iter().rev()) + run(&mut self.gaps[i..].iter());
+            // Words that replace at least as many others take their place.
+            // Added ones can belong to the captions on either side.
+            if end - first >= added {
+                (first, end - 1)
+            } else {
+                (first.saturating_sub(1), end.min(self.rows.len() - 1))
+            }
+        });
+        let all = [self.kept[i], changed].into_iter().flatten();
+        all.map(|(first, last)| (self.rows[first], self.rows[last]))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+}
+
 /// The physical captions, first to last, that the words quoted from one caption
 /// of a join can come from. Joined captions show the same words in the same
-/// order, apart from later corrections. Words around a correction keep their
-/// place, and corrected ones take that of the words they replaced.
+/// order, apart from later corrections.
 pub(in crate::desktop) fn quoted_from(
     physical: &[&str],
     shown: &[&str],
     at: usize,
     quote: &str,
 ) -> (usize, usize) {
-    let body = |texts: &[&str]| Wording::from_rows(texts.iter().copied()).body;
-    let (spoken, display) = (body(physical), Wording::from_rows(shown.iter().copied()));
-    let (len, total) = (body(&[quote]).len(), display.body.len());
-    let text = shown[at];
-    let ahead = body(&shown[..at]).len();
+    let read = |texts: &[&str]| {
+        let rows = texts.iter().enumerate();
+        rows.flat_map(|(row, text)| tokens(row, text))
+            .collect::<Vec<_>>()
+    };
+    let (spoken, display) = (read(physical), read(shown));
+    let whole_join = (0, physical.len().saturating_sub(1));
+    let Some(text) = shown.get(at).filter(|_| !quote.is_empty()) else {
+        return whole_join;
+    };
+    // Each place that shows the quote, and whether it ends at word edges. A
+    // short answer can also be the beginning of a longer word.
     let found = text
         .char_indices()
-        .filter(|(i, _)| text[*i..].starts_with(quote))
-        .map(|(i, _)| ahead + body(&[&text[..i]]).len())
-        .map(|start| (start, (start + len).min(total)))
-        .collect::<Vec<_>>();
-    // A short answer can also be the beginning of a longer word.
-    let edge = |at: usize| display.gaps.contains_key(&at) || display.allows_cut(at);
-    let whole = |&(start, end): &(usize, usize)| edge(start) && edge(end);
-    let partial = !found.iter().any(whole);
-    let same = |(a, b): &(char, char)| a == b;
-    let size = |(c, _): (char, char)| c.len_utf8();
-    let (old, new) = (spoken.chars(), display.body.chars());
-    let prefix: usize = old
-        .clone()
-        .zip(new.clone())
-        .take_while(same)
-        .map(size)
-        .sum();
-    let suffix: usize = old.rev().zip(new.rev()).take_while(same).map(size).sum();
-    let last = physical.len().saturating_sub(1);
-    let row = |offset: usize| {
-        (0..last)
-            .find(|&i| offset < body(&physical[..=i]).len())
-            .unwrap_or(last)
-    };
-    found
-        .into_iter()
-        .filter(|hit| partial || whole(hit))
-        .flat_map(|(start, end)| {
-            let before = (end <= prefix).then_some((start, end));
-            let moved = |at: usize| spoken.len() - (total - at);
-            let after = (total - start <= suffix).then(|| (moved(start), moved(end)));
-            let changed = (before.is_none() && after.is_none())
-                .then(|| (start.min(prefix), spoken.len() - suffix.min(total - end)));
-            [before, after, changed]
+        .filter(|(start, _)| text[*start..].starts_with(quote))
+        .map(|(start, _)| {
+            let end = start + quote.len();
+            let hit = (0..display.len())
+                .filter(|&i| {
+                    let t = &display[i];
+                    t.row == at && t.range.start < end && t.range.end > start
+                })
+                .collect::<Vec<_>>();
+            let whole = hit.iter().all(|&i| {
+                let range = &display[i].range;
+                range.start >= start && range.end <= end
+            });
+            (hit, whole)
         })
+        .filter(|(hit, _)| !hit.is_empty())
+        .collect::<Vec<_>>();
+    let partial = !found.iter().any(|(_, whole)| *whole);
+    let hits = found
+        .iter()
+        .filter(|(_, whole)| partial || *whole)
+        .flat_map(|(hit, _)| hit.iter().copied());
+    let keys = |tokens: &'_ [Token]| tokens.iter().map(|t| t.key.clone()).collect::<Vec<_>>();
+    let rows = if keys(&spoken) == keys(&display) {
+        hits.map(|i| Some((spoken[i].row, spoken[i].row)))
+            .collect::<Option<Vec<_>>>()
+    } else {
+        Alignment::new(&spoken, &display)
+            .filter(|_| !spoken.is_empty())
+            .and_then(|places| hits.map(|i| places.rows(i)).collect())
+    };
+    rows.into_iter()
         .flatten()
-        .map(|(start, end)| (row(start), row(end.saturating_sub(1).max(start))))
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-        .unwrap_or((0, last))
+        .unwrap_or(whole_join)
 }
 
 fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a str) -> &'a str {

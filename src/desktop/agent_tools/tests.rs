@@ -3947,4 +3947,193 @@ fn quotes_map_to_captions_across_scripts_and_edits() {
         (1, 1)
     );
     assert_eq!(from(&["a b", "c d"], &["a x y d", ""], 0, "x y"), (0, 1));
+    // Punctuation next to a number, in and out of ASCII.
+    let price = ["先等等", "好的，50元"];
+    for quote in ["50", "50元", "好的，50", "，50", "的，"] {
+        assert_eq!(
+            from(&price, &["先等等 好的，50元", ""], 0, quote),
+            (1, 1),
+            "{quote}"
+        );
+    }
+    for mark in [
+        "，", "。", "：", "；", "！", "？", "…", "、", "٫", "٬", "·", "’", ".", ",",
+    ] {
+        let last = format!("x{mark}50{mark}7{mark}");
+        let all = format!("wait {last}");
+        assert_eq!(
+            from(&["wait", &last], &["", &all], 1, "50"),
+            (1, 1),
+            "{mark}"
+        );
+    }
+    assert_eq!(
+        from(
+            &["It is 1.5", "later", "5"],
+            &["It is 1.5 later 5", "", ""],
+            0,
+            "5"
+        ),
+        (2, 2)
+    );
+}
+
+#[test]
+fn edits_to_a_join_leave_the_other_words_in_place() {
+    let from = super::transcript::quoted_from;
+    let lines = ["Alix", "Park that. Ask HR", "Maria will", "Jhon"];
+    let all = "Alice Park that. Ask HR Maria will John";
+    for (quote, rows) in [
+        ("Maria will", (2, 2)),
+        ("Ask HR", (1, 1)),
+        ("Alice", (0, 0)),
+        ("John", (3, 3)),
+        ("HR Maria", (1, 2)),
+    ] {
+        assert_eq!(from(&lines, &[all, "", "", ""], 0, quote), rows, "{quote}");
+    }
+    // Added words can belong to either side, also next to a correction.
+    let lines = ["Please", "Park that. Ask HR", "Jhon is next"];
+    for text in [
+        "Please Park that. Ask HR. Maria will Jhon is next",
+        "Please Park that. Ask HR. Maria will John is next",
+        "Please Park that. Ask her. Maria will Jhon is next",
+    ] {
+        assert_eq!(
+            from(&lines, &[text, "", ""], 0, "Maria will"),
+            (1, 2),
+            "{text}"
+        );
+    }
+    assert_eq!(from(&["a", "b"], &["new a b", ""], 0, "new"), (0, 0));
+    assert_eq!(from(&["a", "b"], &["a b new", ""], 0, "new"), (1, 1));
+    assert_eq!(from(&["", ""], &["new", ""], 0, "new"), (0, 1));
+    // A correction at the start of a caption stays there.
+    assert_eq!(
+        from(
+            &["Ask HR", "Mria will"],
+            &["Ask HR Maria will", ""],
+            0,
+            "Maria will"
+        ),
+        (1, 1)
+    );
+    // An added answer may be the later one moved up, or be new.
+    let lines = ["Ask HR", "Maria will not"];
+    let text = "Ask HR Maria will. Maria will not";
+    assert_eq!(from(&lines, &[text, ""], 0, "Maria will."), (0, 1));
+}
+
+#[test]
+fn any_quote_from_any_join_maps_to_valid_captions() {
+    let from = super::transcript::quoted_from;
+    let pool = "aBß ẞİıé e\u{301}\u{5d0}\u{5b0}0 5٣.,:;?!…。，！？、·'’-+#€ 好寿三つがカ\u{3099}ไท\u{e35}한\u{1112}\u{1161}👩\u{200d}🚀\u{fe0f}\u{a0}\u{200b}"
+        .chars()
+        .collect::<Vec<_>>();
+    let mut seed = 7_u64;
+    let mut next = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let mut exact = 0;
+    for round in 0..200 {
+        let lines = (0..2 + next(3))
+            .map(|_| {
+                (0..1 + next(9))
+                    .map(|_| pool[next(pool.len())])
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        let joined = lines.join(" ");
+        let mut text = joined.chars().collect::<Vec<_>>();
+        let edited = round % 2 == 1;
+        for _ in 0..if edited { 1 + next(4) } else { 0 } {
+            let at = next(text.len());
+            match next(3) {
+                0 if text.len() > 1 => drop(text.remove(at)),
+                1 => text.insert(at, pool[next(pool.len())]),
+                _ => text[at] = pool[next(pool.len())],
+            }
+        }
+        let text = text.into_iter().collect::<String>();
+        let at = next(lines.len());
+        let mut shown = vec![""; lines.len()];
+        shown[at] = &text;
+        let edges = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+        let edges = edges.collect::<Vec<_>>();
+        for (k, &start) in edges.iter().enumerate() {
+            for &end in &edges[k + 1..] {
+                let quote = &text[start..end];
+                let (first, last) = from(&lines, &shown, at, quote);
+                assert!(
+                    first <= last && last < lines.len(),
+                    "{lines:?} {text:?} {quote:?}"
+                );
+                // A single place in an unedited join is known exactly.
+                let once = edges
+                    .iter()
+                    .filter(|&&i| text[i..].starts_with(quote))
+                    .count()
+                    == 1;
+                let mut offset = 0;
+                for (row, line) in lines.iter().enumerate() {
+                    let inside = start >= offset && end <= offset + line.len();
+                    if !edited && once && inside && quote.chars().any(char::is_alphanumeric) {
+                        assert_eq!((first, last), (row, row), "{lines:?} {quote:?}");
+                        exact += 1;
+                    }
+                    offset += line.len() + 1;
+                }
+            }
+        }
+    }
+    assert!(exact > 1000, "{exact}");
+}
+
+#[test]
+fn corrections_around_an_answer_keep_its_order() {
+    for (lines, edits, cited, accepted) in [
+        // The user's captions around it changed. The answer did not.
+        (
+            ["Alix", "Park that. Ask HR", "Maria will", "Jhon"],
+            &[("Alix", "Alice"), ("Jhon", "John")][..],
+            "Maria will",
+            true,
+        ),
+        // Words added next to the deferral may belong to it.
+        (
+            ["Please", "Park that. Ask HR", "Next topic", "Fine"],
+            &[("HR", "HR. Maria will")],
+            "Maria will",
+            false,
+        ),
+        (
+            ["先等等", "Park that. Ask HR", "好的，50元", "Fine"],
+            &[],
+            "50",
+            true,
+        ),
+    ] {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{lines:?} {agent} {park}");
+            let mut live = aligned(&["Who covers it?", lines[0], lines[1], lines[2], lines[3]]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 3, park);
+            join(&mut live, &[2, 3, 4, 5], 2);
+            for (heard, likely) in edits {
+                let rev = live.rev("transcript_rev");
+                let op = json!({"op":"correct","turn_id":2,"heard":heard,"likely":likely,
+                    "reason":"Audio","confidence":0.99});
+                let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            }
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+            settle(&mut live, agent, 2, cited);
+            assert_eq!(settled(&live), [accepted; 2], "{case}");
+            stays(live, &original, [accepted; 2], &case);
+        }
+    }
 }
