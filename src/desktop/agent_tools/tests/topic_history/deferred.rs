@@ -117,6 +117,28 @@ fn first_aid_replaces_the_deferral_and_its_action() {
 }
 
 #[test]
+fn answer_only_preserves_manual_completion_and_reopening() {
+    for reopen in [false, true] {
+        let mut live = deferred();
+        let id = "item-1/e13-1";
+        assert!(tasks::toggle(&mut live.topics, id));
+        if reopen {
+            assert!(tasks::toggle(&mut live.topics, id));
+        }
+        let before = live.topics.memory["task_results"][id].clone();
+        let ops = resolution();
+        let reply = live.board(json!([ops[0], ops[2]]));
+        assert_eq!(statuses(&reply), ["ok", "ok"]);
+        reload_and_export(&mut live);
+        assert_eq!(live.topics.memory["task_results"][id], before);
+        let actions = tasks::context(&live.topics);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["text"], FOLLOW_UP);
+        assert_eq!(actions[0]["outcome"].is_null(), reopen);
+    }
+}
+
+#[test]
 fn later_negative_answer_can_settle_the_same_deferred_question() {
     let mut live = deferred();
     live.transcript = live.transcript.replace(LATER, "nobody is available.");

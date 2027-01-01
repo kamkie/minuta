@@ -2,6 +2,71 @@ use super::*;
 use crate::store::AnswerState;
 
 #[gpui_kit::test]
+fn first_aid_action_leaves_to_do_only_on_explicit_replacement(cx: &mut gpui_kit::TestAppContext) {
+    for replace in [false, true] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+        let mut server = attach(&f, &agent, context.path());
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("defer").await;
+            let first = update(json!({"board_ops":[
+                {"op":"create_topic","title":"First aid","ref":"new-1","summary":null},
+                {"op":"open_question","topic_id":"new-1","text":"Who covers first aid?","intent":"cover","turn_ids":[1],"known":null,"gaps":null,"ref":"new-2"},
+                {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Confirm first aid cover.","turn_id":2,"quote":"Let me check.","owner":"Ruth","deadline":null,"replaces_entry_id":null},
+                {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Call the insurer.","turn_id":2,"quote":"I will call the insurer.","owner":"Ruth","deadline":null,"replaces_entry_id":null},
+                {"op":"update_question","question_id":"new-2","state":"deferred","answer":"Ruth will check.","answer_turn_id":2,"answer_quote":"Let me check.","speaker_independent":null,"known":null,"gaps":[]},
+                {"op":"update_topic","topic_id":"new-1","status":"deferred","title":null,"summary":null}
+            ]}));
+            server.answer("defer",&first,100).await;
+            let next=server.begin("answer").await;
+            let results=&state(&next)["last_results"]["board_ops"];
+            assert!(results.as_array().unwrap().iter().all(|op|op["status"]=="ok"),"{results}");
+            let mut ops=vec![json!({"op":"update_question","question_id":"q-1","state":"answered","answer":"Helen is covering first aid.","answer_turn_id":3,"answer_quote":"Helen confirmed.","speaker_independent":null,"known":null,"gaps":[]})];
+            if replace {
+                ops.push(json!({"op":"add_fact","topic_id":"item-1","kind":"observation","text":"Cover confirmed.","turn_id":3,"quote":"Helen confirmed.","replaces_entry_id":"e2-1","owner":null,"deadline":null}));
+            }
+            ops.push(json!({"op":"update_topic","topic_id":"item-1","status":"covered","title":null,"summary":null}));
+            server.answer("answer",&update(json!({"board_ops":ops})),200).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        let first = "[00:01] Maya · Who covers first aid?\n[00:02] Ruth · Let me check. I will call the insurer.";
+        for text in [
+            first.to_string(),
+            format!("{first}\n[00:03] Ruth · Helen confirmed."),
+        ] {
+            act(&f, cx, |v, _, cx| {
+                let rows = TranscriptTurn::legacy(&text);
+                store::recover_transcript(&dir, &text).unwrap();
+                store::save_turns(&dir, &rows).unwrap();
+                v.update_captions(text, rows, cx);
+            });
+            update_now(&f, cx);
+            f.until(cx, idle);
+        }
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+        let board = store::topics(&dir).unwrap();
+        let topic = &board.topics[0];
+        assert_eq!(topic.questions[0].state, AnswerState::Answered);
+        assert!(matches!(topic.status, store::TopicStatus::Covered));
+        let actions = crate::desktop::tasks::context(&board);
+        assert_eq!(actions.len(), if replace { 1 } else { 2 }, "{actions:?}");
+        assert!(
+            actions
+                .iter()
+                .any(|a| a["text"] == "Call the insurer." && a["outcome"].is_null())
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .any(|a| a["text"] == "Confirm first aid cover." && a["outcome"].is_null()),
+            !replace
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn school_chairs_answer_and_correction_share_the_last_update(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
     let mut server = attach(&f, &agent, context.path());
