@@ -373,7 +373,7 @@ fn pinning_a_preview_keeps_it_without_a_second_request(cx: &mut gpui_kit::TestAp
     }
 }
 
-fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &str) {
+fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
     let (release, wait) = tokio::sync::oneshot::channel();
@@ -595,7 +595,7 @@ fn command_reshow_preserves_an_existing_hint_request(cx: &mut gpui_kit::TestAppC
     command_card(cx, "reshow");
 }
 
-fn command_card(cx: &mut gpui_kit::TestAppContext, case: &str) {
+fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     use crate::desktop::talk::Destination;
     const PRIVATE: &str = "Check delivery for my private plan";
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
