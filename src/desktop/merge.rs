@@ -562,6 +562,18 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         history::return_question(&mut source, i, original);
         for (prior, proof) in reanchors {
             if let (Some(old), Some(new)) = (prior["quote"].as_str(), proof["quote"].as_str()) {
+                // A folded entry may still point at an earlier shared turn.
+                // Update it before checking who still cites the old quote.
+                for h in &mut source.related {
+                    if h.kind == store::Kind::Question
+                        && h.text == source.questions[i].text
+                        && prior["turn_id"] == h.turn_id
+                        && h.quote == old
+                    {
+                        h.quote = new.into();
+                        source.fields.remove("summary");
+                    }
+                }
                 conversation::revise_source(&mut source, proof, old, Some(new), false);
             }
         }

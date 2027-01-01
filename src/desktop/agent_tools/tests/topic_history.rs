@@ -910,6 +910,42 @@ fn revise_folded_question(reword: bool, turn: u64) {
 }
 
 #[test]
+fn overlapping_asking_turns_reanchor_the_original_entry_on_undo() {
+    let old = "When was the vally settled?";
+    let corrected = "When was the valley settled?";
+    let mut live = aligned(&[old, "Which year?"]);
+    let [a, b] = topics(&mut live);
+    ask(&mut live, &a, corrected, "year", 1);
+    apply(&mut live, summary(&a, "Old spelling"));
+    let right = apply(
+        &mut live,
+        json!({"op":"open_question","topic_id":b,"text":corrected,
+        "intent":"year","turn_ids":[1,2]}),
+    );
+    merge_topics(&mut live, &a, &b);
+    assert_eq!(live.topic(&b).related[0].turn_id, 2);
+    live.rows[0].edit_wording(corrected.into());
+    apply(
+        &mut live,
+        json!({"op":"revise_source","topic_id":b,"question_id":right["question_id"],
+        "turn_id":1,"quote":corrected,"reanchor":true}),
+    );
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    reload_and_export(&mut live);
+    let card = live.topic(&a);
+    assert_eq!(card.questions[0].sources[0]["quote"], corrected);
+    assert_eq!(card.related[0].quote, corrected);
+    assert_eq!(card.related[0].entry_id, "e1-0");
+    assert_eq!(card.fields["evidence"]["quote"], corrected);
+    assert_eq!(card.quote, corrected);
+    assert!(!card.fields.contains_key("summary"));
+    let rows = card.fields["timeline"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["quote"], corrected);
+}
+
+#[test]
 fn folded_reanchor_replaces_the_quote_on_its_original_turn() {
     revise_folded_question(false, 1);
     revise_folded_question(false, 2);
