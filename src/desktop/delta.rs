@@ -44,6 +44,8 @@ struct PendingRetry {
     changed: std::collections::BTreeSet<u64>,
     released: bool,
     retry: HintRetry,
+    // User actions can accept a sibling even if the stream never finishes.
+    voice_previews: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -69,12 +71,21 @@ pub(super) struct DeltaLive {
 }
 
 impl DeltaLive {
-    pub(super) fn steer_retries(&mut self, run: &hints::HintRun) {
+    pub(super) fn sync_preview_retries(&mut self, run: &hints::HintRun, cards: &[Hint]) {
+        if run.corrected_previews.is_empty() {
+            return;
+        }
+        let answers = cards
+            .iter()
+            .filter(|h| run.preview.contains(&h.hint_id) && run.voice_preview(h))
+            .map(|h| h.hint_id)
+            .collect::<Vec<_>>();
         // A steer keeps the same request ID and the original source snapshot.
         // Replace the guidance even for cards already released by the reader.
         for id in &run.corrected_previews {
             if let Some(pending) = self.retries.get_mut(id) {
                 pending.retry = HintRetry::for_run(run);
+                pending.voice_previews.clone_from(&answers);
             }
         }
     }
@@ -90,6 +101,7 @@ impl DeltaLive {
             after_request,
             released: false,
             retry: HintRetry::Automatic,
+            voice_previews: vec![],
             changed: Default::default(),
         });
         if matches!(retry, HintRetry::Requested { .. }) {
@@ -106,6 +118,12 @@ impl DeltaLive {
 
     pub(super) fn cancel_retry(&mut self, id: usize) {
         self.retries.remove(&id);
+        for pending in self.retries.values_mut() {
+            if pending.voice_previews.contains(&id) {
+                pending.retry = HintRetry::Automatic;
+                pending.voice_previews.clear();
+            }
+        }
     }
 
     fn published_hints(
@@ -514,6 +532,9 @@ impl Desktop {
                 }
                 self.hints.push(card);
             }
+            if let (Some(delta), Some(run)) = (&mut self.session.drafts.delta, &run) {
+                delta.sync_preview_retries(run, &self.hints);
+            }
             self.session.hint_run = run;
             cx.notify();
             return Value::Null;
@@ -536,8 +557,12 @@ impl Desktop {
                 if source == ToolSource::Update
                     && !out.shown_hints.is_empty()
                     && let Some(tag) = self.session.active.get("memory")
-                    && let Some(run) = &run
+                    && let Some(run) = &mut run
                 {
+                    if run.saved_voice_answer(&call.arguments["ops"], &out.reply["results"]) {
+                        run.voice_handled = true;
+                        delta.sync_preview_retries(run, &self.hints);
+                    }
                     delta.published_hints(
                         tag.request_id,
                         run.requested && !run.repair,
@@ -895,6 +920,9 @@ impl Desktop {
                 withdrew_live = true;
             }
             cx.notify();
+        }
+        if let Some(run) = &self.session.hint_run {
+            delta.sync_preview_retries(run, &self.hints);
         }
         if let Some(A::Hide(i) | A::Pin(i)) = &self.session.undone
             && self

@@ -558,7 +558,7 @@ impl Desktop {
                                 next.dismissed_during.extend(run.dismissed_during);
                                 next.corrected_previews.extend(run.corrected_previews);
                                 if let Some(delta) = &mut v.session.drafts.delta {
-                                    delta.steer_retries(next);
+                                    delta.sync_preview_retries(next, &v.hints);
                                 }
                                 next.joined_sources.extend(run.joined_sources);
                             }
