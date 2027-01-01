@@ -1777,12 +1777,14 @@ impl Agent {
             ("transcript_ops", "transcript_patch", "transcript_rev"),
         ];
         // A physical caption keeps its raw evidence through a wording edit.
-        // Joined captions and speaker changes still need the original snapshot.
+        // Source revisions, joined captions and speaker changes still need
+        // the original snapshot.
         let ops = |field: &str| update[field].as_array().into_iter().flatten();
         let cited = |id: &Value| ops("transcript_ops").any(|edit| edit["turn_id"] == *id);
         if ops("transcript_ops").all(|edit| edit["op"] == "correct")
             && (ops("board_ops").any(|op| cited(&op["answer_turn_id"]))
                 || ops("hint_ops").any(|op| cited(&op["turn_id"])))
+            && !ops("board_ops").any(|op| op["op"] == "revise_source" && cited(&op["turn_id"]))
             && !spoken(delta.get("document"))
                 .iter()
                 .any(|row| row["resegmented"] == true && cited(&row["turn_id"]))

@@ -6280,7 +6280,7 @@ mod tests {
             ("150", 1, "150 trays", Some("15 trays")),
             ("150", 1, "Zamów 150 trays", Some("Order 15 trays")),
             ("150", 1, "20 cups", Some("20 cups")),
-            ("150", 1, "15", None),
+            ("150", 1, "15", Some("15")),
             ("150", 1, "50 trays", None),
             ("20", 1, "20", None),
             ("20", 1, "20 trays", Some("15 trays")),

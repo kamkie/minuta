@@ -16,13 +16,9 @@ fn unique(text: &str, quote: &str) -> bool {
 
 // Map a displayed excerpt back through the same edits used to render history.
 // Only the unchanged gaps (including their endpoints) identify quote boundaries.
-fn original_quote<'a>(row: &'a TranscriptTurn, quote: &str) -> Option<&'a str> {
+fn original_quote<'a>(row: &'a TranscriptTurn, quote: &'a str) -> Option<&'a str> {
     let raw = &row.raw_text;
     let shown = &row.display_text;
-    let start = shown.find(quote)?;
-    if !unique(shown, quote) {
-        return None;
-    }
     let edits = if row.memory_edits.is_empty() {
         std::slice::from_ref(row.correction.as_ref()?)
     } else {
@@ -41,10 +37,20 @@ fn original_quote<'a>(row: &'a TranscriptTurn, quote: &str) -> Option<&'a str> {
         }
         Some(old + offset.checked_sub(new)?)
     };
-    let original = raw.get(original_offset(start)?..original_offset(start + quote.len())?)?;
+    let original_at =
+        |start| raw.get(original_offset(start)?..original_offset(start + quote.len())?);
+    // The model can still quote the original, even when it is a prefix of
+    // the replacement. Reject it if a complete edit created a competing hit.
     if raw.contains(quote) {
-        return (original == quote && unique(raw, quote)).then_some(original);
+        let conflict = shown
+            .match_indices(quote)
+            .any(|(at, _)| original_at(at).is_some_and(|s| s != quote));
+        return (!conflict).then_some(quote);
     }
+    if !unique(shown, quote) {
+        return None;
+    }
+    let original = original_at(shown.find(quote)?)?;
     (corrected_quote(row, original).as_deref() == Some(quote)).then_some(original)
 }
 
@@ -52,7 +58,8 @@ pub(super) fn anchor_answer(row: &TranscriptTurn, value: &mut Value) {
     let Some(quote) = value.as_str().map(str::trim) else {
         return;
     };
-    if quote.chars().count() <= 600
+    if !quote.is_empty()
+        && quote.chars().count() <= 600
         && row.manual_edit.is_none()
         && row.resegment.is_none()
         && row
@@ -70,7 +77,7 @@ pub(super) fn anchor_answer(row: &TranscriptTurn, value: &mut Value) {
 
 // The reversible correction can span several edits, only some of which
 // fall inside the quote. All offsets refer to the original physical turn.
-fn corrected_quote(source: &TranscriptTurn, quote: &str) -> Option<String> {
+pub(super) fn corrected_quote(source: &TranscriptTurn, quote: &str) -> Option<String> {
     let edit = source.correction.as_ref()?;
     let raw = &source.raw_text;
     if edit.likely.trim().is_empty()

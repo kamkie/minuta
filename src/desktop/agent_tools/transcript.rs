@@ -105,7 +105,6 @@ pub(in crate::desktop) fn revisable(row: &TranscriptTurn) -> bool {
 fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> TranscriptTurn {
     let mut next = row.clone();
     next.remember_evidence();
-    next.memory_edits.clear();
     next.correction_terms = edit
         .vocabulary
         .then(|| edit.likely.clone())
@@ -113,6 +112,7 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
         .collect();
     if display == row.raw_text {
         next.correction = None;
+        next.memory_edits.clear();
         next.display_text = display;
         return next;
     }
@@ -156,6 +156,17 @@ fn compose(row: &TranscriptTurn, display: String, edit: &Correction) -> Transcri
         source: "memory".into(),
     });
     next.display_text = display;
+    // Keep independently reversible spans for quotes covering only part of
+    // this batch. A revision of a replacement may require the combined span.
+    if next.memory_edits.is_empty() {
+        next.memory_edits.extend(row.correction.iter().cloned());
+    }
+    next.memory_edits.push(edit.clone());
+    next.memory_edits
+        .sort_by_key(|part| row.raw_text.find(&part.heard));
+    if crate::desktop::citations::corrected_quote(&next, &next.raw_text).is_none() {
+        next.memory_edits.clear();
+    }
     next
 }
 
