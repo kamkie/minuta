@@ -897,19 +897,25 @@ pub(super) fn merge(
             item.fields.insert("intent".into(), json!(intent));
         }
         let mut proof = evidence(turn, &quote);
-        // Repeating an answer after a join does not blur where it was said.
-        let same = item
-            .questions
-            .iter()
-            .filter(|q| change["intent"] == q.intent);
-        if let Some(known) = same
-            .filter_map(|q| q.answer.as_ref())
-            .find(|a| a["turn_id"] == proof["turn_id"] && a["quote"] == quote)
-            && let Some(fields) = proof.as_object_mut()
+        // Repeating an answer after a join does not blur where it was said,
+        // whichever caption shows it now.
+        if let Some((first, last)) = said(&proof).filter(|_| proof["said"].is_object())
+            && let Some(known) = item
+                .questions
+                .iter()
+                .filter(|q| change["intent"] == q.intent)
+                .filter_map(|q| q.answer.as_ref())
+                .find(|a| {
+                    a["quote"]
+                        .as_str()
+                        .is_some_and(|s| hint_key(s) == hint_key(&quote))
+                        && said(a).is_some_and(|(a, b)| first <= a && b <= last)
+                })
         {
-            match known.get("said") {
-                Some(said) => fields.insert("said".into(), said.clone()),
-                None => fields.remove("said"),
+            proof["said"] = if known["said"].is_object() {
+                known["said"].clone()
+            } else {
+                json!({"ids":[known["turn_id"], known["turn_id"]],"at":[known["index"], known["index"]]})
             };
         }
         if !update_question(

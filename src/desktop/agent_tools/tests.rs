@@ -3817,12 +3817,134 @@ fn joining_captions_later_keeps_a_recorded_answer_in_place() {
             words[shown] = all;
             resegment(&mut live, &[2, 3, 4], &words);
             assert_eq!(settled(&live), [true; 2], "{case}");
-            if shown == 2 {
-                // Citing the same words again adds no doubt.
-                settle(&mut live, agent, 4, "Maria will");
-                assert_eq!(settled(&live), [true; 2], "{case}");
-            }
+            // Citing the same words again adds no doubt, whichever caption
+            // shows them now.
+            settle(&mut live, agent, shown as u64 + 2, "Maria will");
+            assert_eq!(settled(&live), [true; 2], "{case}");
             stays(live, &original, [true; 2], &case);
         }
     }
+}
+
+#[test]
+fn a_corrected_join_keeps_each_quote_in_its_place() {
+    let all = "Maira will Park that. Ask HR Maria will not";
+    for (words, corrected, cited, quote, accepted) in [
+        // The corrected words replace earlier ones. They are no repetition.
+        (
+            ["Maira will", "", "Park that. Ask HR", "Maria will not"],
+            2,
+            2,
+            "Maria will",
+            false,
+        ),
+        (
+            ["Maira will", "", "Park that. Ask HR", "Maria will not"],
+            2,
+            5,
+            "Maria will",
+            true,
+        ),
+        ([all, "", "", ""], 2, 2, "Maria will", false),
+        ([all, "", "", ""], 2, 2, "Maria will not", true),
+        (["", "", "", all], 5, 5, "Maria will", false),
+        (["", "", "", all], 5, 5, "will not", true),
+    ] {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{words:?} {cited} {quote} {agent} {park}");
+            let mut live = aligned(&[
+                "Who covers it?",
+                "Maira",
+                "will",
+                "Park that. Ask HR",
+                "Maria will not",
+            ]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 4, park);
+            resegment(&mut live, &[2, 3, 4, 5], &words);
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(
+                spec::TRANSCRIPT,
+                json!({"base_rev":rev,"ops":[{"op":"correct","turn_id":corrected,
+                    "heard":"Maira","likely":"Maria","reason":"Audio","confidence":0.99}]}),
+            );
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+            settle(&mut live, agent, cited, quote);
+            assert_eq!(settled(&live), [accepted; 2], "{case}");
+            stays(live, &original, [accepted; 2], &case);
+        }
+    }
+}
+
+#[test]
+fn a_short_answer_is_not_part_of_an_earlier_word() {
+    for (first, quote, accepted) in [
+        ("Yesterday", "Yes", true),
+        ("Yesterday", "Yes.", true),
+        // A real repetition leaves it open, also without a space after it.
+        ("Yes", "Yes", false),
+        ("Yes,but", "Yes", false),
+    ] {
+        for shown in 0..3 {
+            for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("{first} {quote} {shown} {agent} {park}");
+                let mut live = aligned(&["Who covers it?", first, "Park that. Ask HR", "Yes."]);
+                let original = live.transcript.clone();
+                put_off(&mut live, 1, 3, park);
+                let all = format!("{first} Park that. Ask HR Yes.");
+                let mut words = [""; 3];
+                words[shown] = &all;
+                resegment(&mut live, &[2, 3, 4], &words);
+                settle(&mut live, agent, shown as u64 + 2, quote);
+                assert_eq!(settled(&live), [accepted; 2], "{case}");
+                stays(live, &original, [accepted; 2], &case);
+            }
+        }
+    }
+}
+
+#[test]
+fn quotes_map_to_captions_across_scripts_and_edits() {
+    let from = super::transcript::quoted_from;
+    // Scripts without spaces have no word edges to look for.
+    assert_eq!(
+        from(
+            &["寿司三", "つください"],
+            &["寿司三つください", ""],
+            0,
+            "三つ"
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        from(
+            &["はい", "後で", "はい"],
+            &["はい後ではい", "", ""],
+            0,
+            "はい"
+        ),
+        (0, 2)
+    );
+    // Marks split off by normalization stay with their letter.
+    assert_eq!(
+        from(&["Žluťoučký", "kůň"], &["", "Žluťoučký kůň"], 1, "kůň"),
+        (1, 1)
+    );
+    // The remaining one of two equal parts can be either.
+    assert_eq!(
+        from(&["Yes", "later", "Yes"], &["Yes", "", ""], 0, "Yes"),
+        (0, 2)
+    );
+    // Words that replaced others cover all of them.
+    assert_eq!(
+        from(
+            &["one", "two", "three"],
+            &["one four three", "", ""],
+            0,
+            "four"
+        ),
+        (1, 1)
+    );
+    assert_eq!(from(&["a b", "c d"], &["a x y d", ""], 0, "x y"), (0, 1));
 }

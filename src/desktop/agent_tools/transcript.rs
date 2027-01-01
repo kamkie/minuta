@@ -328,9 +328,9 @@ pub(in crate::desktop) fn moved_quote(
 }
 
 /// The physical captions, first to last, that the words quoted from one caption
-/// of a join can come from. The joined captions show the same words in the same
-/// order, so a quote is looked for only in the stretch that its caption shows.
-/// Once corrections changed the words, it can be anywhere in the join.
+/// of a join can come from. Joined captions show the same words in the same
+/// order, apart from later corrections. Words around a correction keep their
+/// place, and corrected ones take that of the words they replaced.
 pub(in crate::desktop) fn quoted_from(
     physical: &[&str],
     shown: &[&str],
@@ -338,24 +338,50 @@ pub(in crate::desktop) fn quoted_from(
     quote: &str,
 ) -> (usize, usize) {
     let body = |texts: &[&str]| Wording::from_rows(texts.iter().copied()).body;
-    let (spoken, words) = (body(physical), body(&[quote]));
-    let window = if body(shown) == spoken {
-        body(&shown[..at]).len()..body(&shown[..=at]).len()
-    } else {
-        0..spoken.len()
-    };
+    let (spoken, display) = (body(physical), Wording::from_rows(shown.iter().copied()));
+    let (len, total) = (body(&[quote]).len(), display.body.len());
+    let text = shown[at];
+    let ahead = body(&shown[..at]).len();
+    let found = text
+        .char_indices()
+        .filter(|(i, _)| text[*i..].starts_with(quote))
+        .map(|(i, _)| ahead + body(&[&text[..i]]).len())
+        .map(|start| (start, (start + len).min(total)))
+        .collect::<Vec<_>>();
+    // A short answer can also be the beginning of a longer word.
+    let edge = |at: usize| display.gaps.contains_key(&at) || display.allows_cut(at);
+    let whole = |&(start, end): &(usize, usize)| edge(start) && edge(end);
+    let partial = !found.iter().any(whole);
+    let same = |(a, b): &(char, char)| a == b;
+    let size = |(c, _): (char, char)| c.len_utf8();
+    let (old, new) = (spoken.chars(), display.body.chars());
+    let prefix: usize = old
+        .clone()
+        .zip(new.clone())
+        .take_while(same)
+        .map(size)
+        .sum();
+    let suffix: usize = old.rev().zip(new.rev()).take_while(same).map(size).sum();
     let last = physical.len().saturating_sub(1);
     let row = |offset: usize| {
         (0..last)
             .find(|&i| offset < body(&physical[..=i]).len())
             .unwrap_or(last)
     };
-    window
-        .clone()
-        .filter(|&i| !words.is_empty() && i + words.len() <= window.end)
-        .filter(|&i| spoken.get(i..).is_some_and(|s| s.starts_with(&words)))
-        .map(|i| (row(i), row(i + words.len() - 1)))
-        .reduce(|(first, _), (_, end)| (first, end))
+    found
+        .into_iter()
+        .filter(|hit| partial || whole(hit))
+        .flat_map(|(start, end)| {
+            let before = (end <= prefix).then_some((start, end));
+            let moved = |at: usize| spoken.len() - (total - at);
+            let after = (total - start <= suffix).then(|| (moved(start), moved(end)));
+            let changed = (before.is_none() && after.is_none())
+                .then(|| (start.min(prefix), spoken.len() - suffix.min(total - end)));
+            [before, after, changed]
+        })
+        .flatten()
+        .map(|(start, end)| (row(start), row(end.saturating_sub(1).max(start))))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
         .unwrap_or((0, last))
 }
 
