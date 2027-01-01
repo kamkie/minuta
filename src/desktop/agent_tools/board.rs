@@ -813,6 +813,7 @@ pub(super) fn apply(
                             h.entry_id == *key && h.turn_id == turn_id && h.kind != Kind::Question
                         })
                         .ok_or_else(rejected)?;
+                    conversation::deferral::forget(item, n);
                     let fact = &mut item.related[n];
                     revised(&fact.quote)?;
                     let old = fact.quote.clone();
@@ -1009,6 +1010,7 @@ fn split(
     let new = create(board, title, summary)?;
     let mut target = board.topics.remove(new);
     let item = &mut board.topics[at];
+    conversation::deferral::clear_candidates(item);
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut item.questions)
         .into_iter()
         .partition(|q| ids.contains(&q.question_id));
@@ -1042,6 +1044,8 @@ fn split(
         target.fields.insert("next_entry".into(), next.clone());
     }
     merge::history::split(item, &mut target);
+    conversation::deferral::prune(item);
+    conversation::deferral::prune(&mut target);
     conversation::sync_questions(&mut target);
     let to = topic_key(&target);
     let (count, left) = (fact_count(&target), fact_count(item));
@@ -1117,6 +1121,7 @@ fn join(
                 kept.known.clone_from(&q.known);
                 kept.gaps.clone_from(&q.gaps);
                 kept.answer.clone_from(&q.answer);
+                kept.follow_up.clone_from(&q.follow_up);
             }
         }
     }

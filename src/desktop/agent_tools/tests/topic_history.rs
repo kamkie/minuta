@@ -1,5 +1,6 @@
 use super::*;
 
+mod deferral_ownership;
 mod deferred;
 
 fn topics(live: &mut Live) -> [String; 2] {

@@ -96,7 +96,8 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         *next = json!(slot.saturating_add(1));
     }
     if let Some(index) = target {
-        let old = &mut rows[index];
+        conversation::deferral::forget(topic, index);
+        let old = &mut topic.related[index];
         if (old.text != h.text || old.turn_id != h.turn_id || old.quote != h.quote)
             && let Some(previous) = topic
                 .fields

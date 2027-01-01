@@ -7,6 +7,8 @@ use super::{
 use serde_json::{Value, json};
 use std::ops::Range;
 
+pub(super) mod deferral;
+
 fn field(v: &Value, key: &str, limit: usize) -> String {
     v[key]
         .as_str()
@@ -272,6 +274,7 @@ fn update_question(
             known: String::new(),
             gaps: vec![],
             answer: None,
+            follow_up: None,
             withdrawal_rev: None,
         }
     };
@@ -321,6 +324,9 @@ fn update_question(
                 .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
         }) {
             return false;
+        }
+        if status == Deferred {
+            q.follow_up = None;
         }
         q.answer = Some(proof.clone());
         q.known = field(change, "known", 600);
@@ -424,43 +430,6 @@ pub(super) fn sync_questions(item: &mut Topic) {
             json!(if partial { "partial" } else { "open" }),
         );
     }
-}
-
-// update_question leaves topic status to update_topic. In between, the
-// follow-up action can be replaced using the answer that superseded its source.
-fn replaces_follow_up(item: &Topic, memory: &Value, change: &Value) -> bool {
-    let Some(action) = item.related.iter().find(|h| {
-        h.kind == Kind::Action && !h.entry_id.is_empty() && change["replaces_id"] == h.entry_id
-    }) else {
-        return false;
-    };
-    // The target ID selects an entry, but a shared citation alone cannot
-    // establish which of two actions belonged to the deferred question.
-    if item.related.iter().any(|h| {
-        h.kind == Kind::Action
-            && h.entry_id != action.entry_id
-            && h.turn_id == action.turn_id
-            && h.quote == action.quote
-    }) {
-        return false;
-    }
-    let Some(rows) = item.fields.get("timeline").and_then(Value::as_array) else {
-        return false;
-    };
-    rows.iter()
-        .filter(|row| row["turn_id"] == action.turn_id && row["quote"] == action.quote)
-        .filter_map(|row| row["revisions"].as_array())
-        .flatten()
-        .any(|revision| {
-            item.questions.iter().any(|q| {
-                revision["question_id"] == q.question_id
-                    && matches!(q.state, AnswerState::Answered | AnswerState::Negative)
-                    && q.answer
-                        .as_ref()
-                        .is_some_and(|proof| history::same(proof, change))
-                    && history::same_origin(memory, item, action, q)
-            })
-        })
 }
 
 pub(super) fn merge(
@@ -613,24 +582,26 @@ pub(super) fn merge(
                 && !matches!(kind, Some(Kind::Question | Kind::Deferred))
                 && change["state"] != "deferred"
         });
-        let covered_fact =
-            automatic.is_some_and(|item| matches!(item.status, TopicStatus::Covered));
         let deferred = automatic.filter(|item| matches!(item.status, TopicStatus::Deferred));
         let revised_answer = matches!(change["state"].as_str(), Some("answered" | "negative"))
             && automatic.is_some_and(|item| {
                 item.questions.iter().any(|q| {
                     change["intent"] == q.intent
                         && q.answer.as_ref().is_some_and(|a| {
-                            if deferred.is_some() {
+                            if deferred.is_some() && q.state == AnswerState::Deferred {
                                 // The return must follow the actual deferral, even
                                 // if the transcript has since been reindexed.
-                                return q.state == AnswerState::Deferred
-                                    && turn["turn_id"].is_u64()
+                                return turn["turn_id"].is_u64()
                                     && a["turn_id"].is_u64()
                                     && turns
                                         .iter()
                                         .take_while(|t| t["turn_id"] != turn["turn_id"])
                                         .any(|t| t["turn_id"] == a["turn_id"]);
+                            }
+                            if deferred.is_some()
+                                && !matches!(q.state, AnswerState::Answered | AnswerState::Negative)
+                            {
+                                return false;
                             }
                             // Compare transcript positions. Turn IDs survive edits and
                             // need not be chronological after inserting a missed turn.
@@ -645,10 +616,9 @@ pub(super) fn merge(
                         })
                 })
             });
-        let supplement = !revised_answer
-            && !text.is_empty()
-            && (covered_fact
-                || deferred.is_some_and(|item| replaces_follow_up(item, memory, change)));
+        let supplement = !revised_answer && !text.is_empty() && automatic.is_some();
+        let parked =
+            deferred.is_some() || old.is_some_and(|t| matches!(t.status, TopicStatus::Deferred));
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
         if let Some(i) = current {
@@ -844,6 +814,25 @@ pub(super) fn merge(
         {
             continue;
         }
+        // A combined answer and fact, and two separate changes in this delta,
+        // must agree on the follow-up even after the first change covers the topic.
+        let replacement = parked
+            && fact
+            && (kind != Kind::Question || resolved)
+            && (supplement
+                || !field(change, "replaces_id", 64).is_empty()
+                || !field(change, "replaces", 480).is_empty()
+                || item
+                    .related
+                    .iter()
+                    .any(|h| hint_key(&h.text) == hint_key(&text)));
+        let follow_up = replacement
+            .then(|| deferral::replacement(&item, change, &proof))
+            .flatten();
+        let attach = fact && (!replacement || follow_up.is_some());
+        if parked && supplement && !attach {
+            continue;
+        }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
         if let Some(rows) = timeline.as_array_mut() {
             if rows.is_empty()
@@ -897,7 +886,8 @@ pub(super) fn merge(
                 question,
             ));
         }
-        if fact && let Some(turn_id) = turn["turn_id"].as_u64() {
+        let previous_count = item.related.len();
+        if attach && let Some(turn_id) = turn["turn_id"].as_u64() {
             let detail = |key| {
                 if kind == Kind::Action {
                     field(change, key, 120)
@@ -931,6 +921,7 @@ pub(super) fn merge(
                     })
                 })
                 .map(|h| h.entry_id.clone())
+                .or(follow_up)
                 .unwrap_or_default();
             super::board::attach(
                 &mut item,
@@ -959,6 +950,13 @@ pub(super) fn merge(
                 },
                 proof.clone(),
             );
+        }
+        let new_action = kind == Kind::Action && item.related.len() > previous_count;
+        if status == "deferred" || new_action {
+            deferral::record(&mut item, &proof, new_action);
+        }
+        if !item.questions.iter().any(SpokenQuestion::pending) {
+            deferral::clear_candidates(&mut item);
         }
         item.fields.remove("standalone");
         // Opening another question leaves the current answer and its owner intact.
@@ -998,7 +996,14 @@ pub(super) fn merge(
         }
         if resolved {
             item.fields.insert("manual".into(), json!(false));
-            item.status = if status == "deferred" {
+            item.status = if status == "deferred"
+                || parked
+                    && item
+                        .questions
+                        .iter()
+                        .any(|q| q.state == AnswerState::Deferred)
+            {
+                item.fields.insert("progress".into(), json!("deferred"));
                 TopicStatus::Deferred
             } else {
                 TopicStatus::Covered
@@ -1162,6 +1167,7 @@ pub(super) fn reconcile_turns(
             }
             if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
                 q.answer = None;
+                q.follow_up = None;
                 q.known.clear();
                 q.gaps.clear();
                 q.state = AnswerState::Open;
@@ -1179,6 +1185,7 @@ pub(super) fn reconcile_turns(
                     && (r.supports(&h.quote) || r.visible().contains(&h.quote))
             })
         });
+        deferral::prune(topic);
         if let Some(rows_history) = topic
             .fields
             .get_mut("timeline")

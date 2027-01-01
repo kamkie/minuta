@@ -141,6 +141,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let source = board.topics.remove(pos);
     let at = index(board, to).ok_or_else(unavailable)?;
     let dest = &mut board.topics[at];
+    conversation::deferral::clear_candidates(dest);
     let answer_fields = history::answer_fields(dest);
     let mut folded_questions = Vec::new();
     let mut paired = BTreeMap::new();
@@ -174,7 +175,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             asking_turns.push((h, other.entry_id.clone()));
             continue;
         }
-        if let Some(other) = dest.related.iter().find(|other| {
+        if let Some((index, other)) = dest.related.iter().enumerate().find(|(_, other)| {
             other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text
         }) {
             renamed.insert(h.entry_id.clone(), other.entry_id.clone());
@@ -184,6 +185,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
                 facts.push(json!([i, other.entry_id, true, other]));
                 folded.push(other.entry_id.clone());
             }
+            conversation::deferral::forget(dest, index);
             continue;
         }
         let mut copy = h.clone();
@@ -408,6 +410,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         return Err(unavailable());
     }
     let dest = &mut board.topics[at];
+    conversation::deferral::clear_candidates(dest);
     if entry["new_title"] == dest.title
         && let Some(previous) = entry["previous_title"].as_str()
     {
@@ -557,6 +560,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             original.state = current.state;
             original.known.clone_from(&current.known);
             original.answer.clone_from(&current.answer);
+            original.follow_up.clone_from(&current.follow_up);
             original.gaps.clone_from(&current.gaps);
         }
         history::return_question(&mut source, i, original);
@@ -611,6 +615,8 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     }
     let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
     history::restore(&mut source, dest, &entry, &returned, &questions);
+    conversation::deferral::prune(&mut source);
+    conversation::deferral::prune(dest);
     if entry["reopened"] == true
         && dest.fields.get("manual") != Some(&Value::Bool(true))
         && conversation::open(dest)

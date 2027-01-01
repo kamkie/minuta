@@ -1649,8 +1649,10 @@ impl Desktop {
         for topic in &mut extra.topics {
             topic.fields.remove("timeline");
             topic.fields.remove("task_origins");
+            conversation::deferral::clear_candidates(topic);
             // The request needs question identities and state. Full source excerpts stay local.
             for q in &mut topic.questions {
+                q.follow_up = None;
                 for proof in q.sources.iter_mut().chain(q.answer.iter_mut()) {
                     *proof = json!({"turn_id":proof["turn_id"]});
                 }
