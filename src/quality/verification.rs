@@ -851,12 +851,16 @@ mod tests {
             ),
         ] {
             let mut v = reading.to_string();
-            check.preserve_wording(&mut v, std::slice::from_ref(&edit));
+            check.preserve_wording(
+                &mut v,
+                std::slice::from_ref(&edit),
+                "We use Project X here at 15 volts",
+            );
             assert_eq!(v, expected);
         }
         check.quotes.insert("projectx".into());
         let mut v = "We use project here at 50 volts".to_string();
-        check.preserve_wording(&mut v, &[edit]);
+        check.preserve_wording(&mut v, &[edit], "We use Project X here at 15 volts");
         assert_eq!(v, "We use project here at 50 volts");
     }
 
