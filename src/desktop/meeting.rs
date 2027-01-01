@@ -645,6 +645,7 @@ impl Desktop {
         }
         let generation = self.generation;
         let selected = self.session.correction;
+        let cited = self.session.cited_span;
         let open_turn = self.session.turn_menu;
         // Drafts and final rows share the same columns, even as corrections arrive.
         let speaker_width = px(if width < 420. { 88. } else { 96. });
@@ -893,6 +894,19 @@ impl Desktop {
             }
             let (stamp, speaker, text) = actions::split_line(line);
             let turn = turns.get(i);
+            let focus = cited.and_then(|(id, span)| {
+                let row = turn.filter(|r| r.turn_id == id && r.resegment.is_some())?;
+                let mut offset = 0;
+                let mut range = None;
+                for (part, at) in row.timed_parts(&turns) {
+                    if at.start >= span.start && at.end <= span.end {
+                        let start = range.get_or_insert(offset..offset);
+                        start.end = offset + part.trim_end().len();
+                    }
+                    offset += part.len();
+                }
+                Some((span, range?))
+            });
             let parts = turn.map(|row| row.parts(line)).unwrap_or_default();
             let split = !parts.is_empty();
             let mut group = column().px_1p5().pb_2().line_height(px(22.)).w_full().when(
@@ -908,6 +922,7 @@ impl Desktop {
             let time_cell = || div().w(px(48.)).flex_shrink_0();
             let timestamp = |stamp: String, part: usize| {
                 if part == 0
+                    && focus.is_none()
                     && let Some(turn) = turn
                     && let Some(span) = turn.span
                     && let Some(range) = overlaps.get(i).copied().flatten()
@@ -944,10 +959,23 @@ impl Desktop {
                 } else {
                     ("caption-body", i)
                 };
-                div().id(id).test_support().min_w_0().flex_1().child(
-                    SelectableText::new("caption", lang.caption(words).into_owned())
-                        .in_paint_order(),
-                )
+                let displayed = lang.caption(words);
+                let unchanged = displayed == words;
+                let mut body =
+                    SelectableText::new("caption", displayed.into_owned()).in_paint_order();
+                if let Some((_, range)) = &focus
+                    && unchanged
+                    && !split
+                {
+                    body = body.reveal_range(range.clone()).highlights([(
+                        range.clone(),
+                        HighlightStyle {
+                            background_color: Some(c.primary.opacity(0.2)),
+                            ..Default::default()
+                        },
+                    )]);
+                }
+                div().id(id).test_support().min_w_0().flex_1().child(body)
             };
             let mut r = caption_row();
             if split {
@@ -975,7 +1003,10 @@ impl Desktop {
                 // Both controls apply to the entire turn, never to an individual speaker.
                 r = r.child(time_cell()).child(speaker_cell());
             } else if !stamp.is_empty() {
-                r = r.child(timestamp(stamp.to_owned(), 0));
+                let stamp = focus
+                    .as_ref()
+                    .map_or_else(|| stamp.to_owned(), |(s, _)| short_time(s.start));
+                r = r.child(timestamp(stamp, 0));
             }
             let mut edit_whole = None;
             if !speaker.is_empty() && (!split || editable) {

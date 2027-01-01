@@ -1,6 +1,9 @@
 //! Project stored citations onto the current captions. The board keeps its
 //! original IDs, indices, timestamps and quotes for reconciliation and Undo.
-use super::{agent_tools, store::TranscriptTurn};
+use super::{
+    agent_tools,
+    store::{TranscriptTurn, TurnSpan},
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -92,6 +95,60 @@ impl<'a> Citations<'a> {
     pub fn proof(&self, value: &Value) -> Option<usize> {
         let quote = value["quote"].as_str().or_else(|| value["text"].as_str());
         self.resolve(value["turn_id"].as_u64()?, quote.unwrap_or_default())
+    }
+
+    pub fn proof_span(&self, i: usize, value: &Value) -> Option<TurnSpan> {
+        let quote = value["quote"].as_str().or_else(|| value["text"].as_str());
+        self.span(i, value["turn_id"].as_u64()?, quote.unwrap_or_default())
+    }
+
+    // The destination is a visible row. Its cited words may belong to a
+    // different physical caption, or extend across several of them.
+    pub fn span(&self, i: usize, id: u64, quote: &str) -> Option<TurnSpan> {
+        let source = &self.rows[*self.positions.get(&id)?];
+        let target = &self.rows[i];
+        let parts = target.timed_parts(self.rows);
+        if !quote.is_empty() && unique(target.visible(), quote) {
+            let start = target.visible().find(quote)?;
+            let mut offset = 0;
+            return parts
+                .iter()
+                .filter_map(|(text, span)| {
+                    let at = offset;
+                    offset += text.len();
+                    (at < start + quote.len() && offset > start).then_some(*span)
+                })
+                .reduce(TurnSpan::cover);
+        }
+        // A quote captured before a cut moved still belongs to its source.
+        if !quote.is_empty()
+            && (source.display_text.contains(quote) || source.raw_text.contains(quote))
+        {
+            return source.span.filter(|s| s.start < s.end);
+        }
+        // Undo can spread a joined quote over several restored rows.
+        for (&k, ids) in &source.prior_groups {
+            if quote.is_empty() || !source.prior_evidence.get(k)?.contains(quote) {
+                continue;
+            }
+            let mut text = String::new();
+            let mut span = None;
+            for row in ids
+                .iter()
+                .filter_map(|id| self.positions.get(id))
+                .skip_while(|&&j| j != i)
+            {
+                let row = &self.rows[*row];
+                text.push_str(row.visible());
+                let next = row.span?;
+                span = Some(span.map_or(next, |s: TurnSpan| s.cover(next)));
+                if text.contains(quote) {
+                    return span;
+                }
+                text.push(' ');
+            }
+        }
+        parts.iter().map(|(_, s)| *s).reduce(TurnSpan::cover)
     }
 
     // Keep the hint's excerpt and jump tied to the same visible caption.

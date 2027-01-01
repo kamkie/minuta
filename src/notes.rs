@@ -78,6 +78,48 @@ pub fn speech(text: &str, turns: &[crate::store::TranscriptTurn]) -> String {
         .replace("\r\n", "\n")
 }
 
+/// Time the public lines after matching the draft. The archive can recover
+/// spans at Stop without changing which lines the draft already covered.
+pub fn timed_speech(text: &str, turns: &[crate::store::TranscriptTurn], mut skip: usize) -> String {
+    let mut lines = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let row = turns.get(i);
+        if crate::live::muted_line(line) || row.is_some_and(|r| r.hidden()) {
+            continue;
+        }
+        let count = row.map_or(1, |r| r.parts(line).len().max(1));
+        if skip >= count || row.is_some_and(|r| r.private_audio) {
+            skip = skip.saturating_sub(count);
+            continue;
+        }
+        let Some(row) = row else {
+            lines.push(line.to_owned());
+            continue;
+        };
+        if let Some(dialogue) = row.dialogue_text(line, "\n") {
+            lines.extend(dialogue.lines().skip(skip).map(str::to_owned));
+            skip = 0;
+            continue;
+        }
+        let label = line
+            .split_once("] ")
+            .and_then(|(_, s)| crate::store::TranscriptTurn::split_body(s));
+        if let Some((speaker, words)) = label
+            && words == row.visible()
+        {
+            let parts = row.timed_parts(turns);
+            if !parts.is_empty() {
+                lines.extend(parts.into_iter().map(|(words, span)| {
+                    format!("[{}] {speaker} · {}", span.range(), words.trim())
+                }));
+                continue;
+            }
+        }
+        lines.push(line.to_owned());
+    }
+    lines.join("\n")
+}
+
 impl Draft {
     pub fn tail<'a>(&self, speech: &'a str) -> Option<&'a str> {
         let rest = speech.strip_prefix(&self.speech)?;
@@ -486,7 +528,7 @@ For discoveries, give only high-confidence reusable technical terms or spoken la
         }
         "final" | "digest" => {
             let stage = if mode == "final" {
-                "Przygotuj notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów). Ułóż notatkę w trzech warstwach. Zacznij dokładnie od nagłówka ## TL;DR. W jednym akapicie na 30 sekund (około 55–75 słów) podaj najważniejszy wynik i jego znaczenie. W osobnym wierszu wstaw dokładnie <!-- minuta:note -->. Pod nim napisz zwięzłą, samodzielnie użyteczną notatkę dla osoby wracającej do sprawy jutro. Wybierz 3–5 najważniejszych konkretów pod krótkimi nagłówkami tematycznymi ###. Połącz ustalenie z powodem lub skutkiem, pokaż co się zmieniło, co zadziałało, co pozostaje otwarte i jaki jest następny krok. Dodaj liczby, przykłady, uzgodnionych właścicieli i terminy tam, gdzie padły. Odróżnij propozycje od ustaleń. Dla typowego spotkania celuj w 120–200 słów, dla krótkiego odpowiednio mniej. Każdy punkt ma wnosić coś ponad TL;DR. Następnie w osobnym wierszu wstaw dokładnie <!-- minuta:details --> i rozwiń tematy pod nagłówkami ### z istotnym uzasadnieniem, rozbieżnościami, mówcami i czasami. Każdy punkt opisz w jednym miejscu. Szczegóły mają wnosić nowe informacje i zależeć od długości rozmowy. Rozróżnij wykonanie testu od jego wyniku. Ja to znacznik lokalnego mówcy. Użyj context.self_name lub formy bezosobowej. Minuta dodaje obliczone koszty, diagnostykę i transkrypcję po wygenerowaniu notatki."
+                "Przygotuj notatkę ze spotkania w Markdown. Przed nią wypisz jeden wiersz TITLE: i po spacji konkretny tytuł (3–8 słów). Ułóż notatkę w trzech warstwach. Zacznij dokładnie od nagłówka ## TL;DR. W jednym akapicie na 30 sekund (około 55–75 słów) podaj najważniejszy wynik i jego znaczenie. W osobnym wierszu wstaw dokładnie <!-- minuta:note -->. Pod nim napisz zwięzłą, samodzielnie użyteczną notatkę dla osoby wracającej do sprawy jutro. Wybierz 3–5 najważniejszych konkretów pod krótkimi nagłówkami tematycznymi ###. Połącz ustalenie z powodem lub skutkiem, pokaż co się zmieniło, co zadziałało, co pozostaje otwarte i jaki jest następny krok. Dodaj liczby, przykłady, uzgodnionych właścicieli i terminy tam, gdzie padły. Odróżnij propozycje od ustaleń. Dla typowego spotkania celuj w 120–200 słów, dla krótkiego odpowiednio mniej. Każdy punkt ma wnosić coś ponad TL;DR. Następnie w osobnym wierszu wstaw dokładnie <!-- minuta:details --> i rozwiń tematy pod nagłówkami ### z istotnym uzasadnieniem, rozbieżnościami, mówcami i czasami. Cytuj czas nagrania od początku pierwszego do końca ostatniego fragmentu zawierającego dany szczegół. Każdy punkt opisz w jednym miejscu. Szczegóły mają wnosić nowe informacje i zależeć od długości rozmowy. Rozróżnij wykonanie testu od jego wyniku. Ja to znacznik lokalnego mówcy. Użyj context.self_name lub formy bezosobowej. Minuta dodaje obliczone koszty, diagnostykę i transkrypcję po wygenerowaniu notatki."
             } else {
                 "Opracowujesz fragment długiego spotkania. Zaktualizuj roboczy skrót previous, zachowując kluczowe szczegóły wszystkich części, mówców, czasy, liczby i korekty potrzebne do wykonania instrukcji końcowej. Zwróć sam skrót do dalszej syntezy."
             };
@@ -1564,6 +1606,10 @@ mod tests {
         )
         .unwrap();
         let instructions = body["instructions"].as_str().unwrap();
+        assert!(instructions.contains("do końca ostatniego fragmentu"));
+        for guide in crate::quality::LIVE_NOTE_GUIDES {
+            assert!(guide.contains("recording_parts") && guide.contains("last contributing end"));
+        }
         for guide in std::iter::once(instructions).chain(crate::quality::LIVE_NOTE_GUIDES) {
             let (_, rest) = guide.split_once("## TL;DR").unwrap();
             let (_, rest) = rest.split_once(crate::store::NOTE_MARKER).unwrap();

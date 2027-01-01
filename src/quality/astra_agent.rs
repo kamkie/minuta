@@ -575,6 +575,13 @@ fn refused(message: &str) -> notes::Failure {
     notes::Failure::Other(message.into())
 }
 
+fn recording_time(turn: &Value) -> &str {
+    turn["range"]
+        .as_str()
+        .or(turn["time"].as_str())
+        .unwrap_or_default()
+}
+
 // Captions as people read them. The state maps each line to its turn.
 fn lines(turns: &[&Value]) -> String {
     turns
@@ -583,7 +590,7 @@ fn lines(turns: &[&Value]) -> String {
             let words = t["display_text"].as_str().or(t["text"].as_str());
             format!(
                 "[{}] {} · {}\n",
-                t["time"].as_str().unwrap_or_default(),
+                recording_time(t),
                 t["speaker"].as_str().unwrap_or_default(),
                 words.unwrap_or_default()
             )
@@ -592,10 +599,18 @@ fn lines(turns: &[&Value]) -> String {
 }
 
 fn span(turns: &[&Value]) -> String {
-    fn time<'a>(turn: Option<&&'a Value>) -> &'a str {
-        turn.and_then(|t| t["time"].as_str()).unwrap_or_default()
-    }
-    format!("{}–{}", time(turns.first()), time(turns.last()))
+    let first = turns.first().map_or("", |t| recording_time(t));
+    let start = first.split_once('–').map_or(first, |(start, _)| start);
+    // Overlapping speakers can finish out of order. Minutes may exceed 99.
+    let end = turns
+        .iter()
+        .map(|t| {
+            let time = recording_time(t);
+            time.split_once('–').map_or(time, |(_, end)| end)
+        })
+        .max_by_key(|s| (s.len(), *s))
+        .unwrap_or_default();
+    format!("{start}–{end}")
 }
 
 fn section(message: &mut String, title: &str, body: &str) {
@@ -619,6 +634,8 @@ fn version(turn: &Value) -> u64 {
     turn["speaker"].as_str().hash(&mut hash);
     turn["text"].as_str().hash(&mut hash);
     turn["display_text"].as_str().hash(&mut hash);
+    turn["range"].hash(&mut hash);
+    turn["recording_parts"].hash(&mut hash);
     hash.finish()
 }
 
@@ -729,8 +746,17 @@ fn state_context(
     if !state.is_object() {
         state = json!({});
     }
-    let captions = turns.iter().map(|t| json!([t["turn_id"], t["time"]]));
+    let captions = turns
+        .iter()
+        .map(|t| json!([t["turn_id"], recording_time(t)]));
     state["captions"] = captions.collect();
+    let parts = turns
+        .iter()
+        .filter_map(|t| Some((t["turn_id"].to_string(), t.get("recording_parts")?.clone())))
+        .collect::<Map<_, _>>();
+    if !parts.is_empty() {
+        state["recording_parts"] = Value::Object(parts);
+    }
     let quotes = turns
         .iter()
         .filter(|t| !t["display_text"].is_null() && t["display_text"] != t["text"])
@@ -3031,6 +3057,18 @@ fn meeting_files(dir: &Path, generated: Option<&str>) -> String {
     .filter_map(|(path, label)| Some((path.filter(|p| p.is_file())?, label)))
     .map(|(path, label)| format!("- `{}`{label}\n", path.display()))
     .collect::<String>()
+}
+
+#[test]
+fn details_recording_ranges_include_the_final_caption() {
+    let first = json!({"time":"00:48","range":"00:48–00:58","speaker":"Ada","text":"Plan."});
+    let last = json!({"time":"00:58","range":"00:58–01:04","speaker":"Ada","text":"Grobowiec."});
+    let legacy = json!({"time":"01:51","speaker":"Ada","text":"Pomiar."});
+    assert_eq!(lines(&[&legacy]), "[01:51] Ada · Pomiar.\n");
+    assert_eq!(span(&[&first, &last]), "00:48–01:04");
+    let overlap = json!({"time":"00:59","range":"00:59–01:00"});
+    assert_eq!(span(&[&first, &last, &overlap]), "00:48–01:04");
+    assert_eq!(lines(&[&last]), "[00:58–01:04] Ada · Grobowiec.\n");
 }
 
 #[test]

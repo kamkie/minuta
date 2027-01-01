@@ -724,11 +724,33 @@ pub struct Correction {
     pub source: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TurnSpan {
     pub start: u64,
     pub end: u64,
     pub source: usize,
+}
+
+impl TurnSpan {
+    pub fn cover(self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+            source: self.source,
+        }
+    }
+
+    fn clock(seconds: u64) -> String {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+
+    pub fn end_time(self) -> String {
+        Self::clock(self.end.div_ceil(1000))
+    }
+
+    pub fn range(self) -> String {
+        format!("{}–{}", Self::clock(self.start / 1000), self.end_time())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1014,6 +1036,77 @@ impl TranscriptTurn {
 
     pub fn hidden(&self) -> bool {
         self.resegment.is_some() && self.visible().is_empty()
+    }
+
+    /// Partition only the displayed words, never the underlying private or
+    /// superseded text. A later edit can leave just the group interval known.
+    pub fn timed_parts(&self, rows: &[Self]) -> Vec<(&str, TurnSpan)> {
+        let valid = |row: &Self| row.span.filter(|s| s.start < s.end);
+        let Some(join) = &self.resegment else {
+            return valid(self)
+                .map(|s| (self.visible(), s))
+                .into_iter()
+                .collect();
+        };
+        let mut group = Vec::new();
+        for id in &join.group {
+            let Some(row) = rows.iter().find(|r| r.turn_id == *id) else {
+                return vec![];
+            };
+            let Some(span) = valid(row) else {
+                return vec![];
+            };
+            if row.private_audio || row.resegment.as_ref().is_none_or(|s| s.group != join.group) {
+                return vec![];
+            }
+            group.push((row, span));
+        }
+        // A resegment preserves the character sequence across moved cuts.
+        // Match by position so repeated words keep their own recording times.
+        let words =
+            |c: &char| !c.is_whitespace() && !matches!(c, '.' | ',' | ':' | ';' | '?' | '!' | '…');
+        let mut physical = group.iter().flat_map(|(row, span)| {
+            row.display_text
+                .chars()
+                .filter(words)
+                .map(move |c| (c, *span))
+        });
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut current = None;
+        let fallback = || {
+            group
+                .iter()
+                .map(|(_, s)| *s)
+                .reduce(TurnSpan::cover)
+                .map(|s| (self.visible(), s))
+                .into_iter()
+                .collect()
+        };
+        for (row, _) in &group {
+            for (at, c) in row.visible().char_indices().filter(|(_, c)| words(c)) {
+                let Some((original, span)) = physical.next() else {
+                    return fallback();
+                };
+                if !original.to_lowercase().eq(c.to_lowercase()) {
+                    return fallback();
+                }
+                if row.turn_id == self.turn_id
+                    && let Some(previous) = current.replace(span)
+                    && previous != span
+                {
+                    parts.push((&self.visible()[start..at], previous));
+                    start = at;
+                }
+            }
+        }
+        if physical.next().is_some() {
+            return fallback();
+        }
+        if let Some(span) = current {
+            parts.push((&self.visible()[start..], span));
+        }
+        parts
     }
 
     /// Keep word ownership across a correction confined to one speaker.
@@ -1338,10 +1431,7 @@ pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result
         }
     }
     material.push_str("\nTranskrypcja spotkania:\n");
-    material.push_str(&crate::live::meeting_speech(&dialogue(
-        &doc.transcript,
-        &doc.turns,
-    )));
+    material.push_str(&crate::notes::timed_speech(&doc.transcript, &doc.turns, 0));
     Ok(material)
 }
 

@@ -2277,6 +2277,10 @@ fn resegment_live_stop_export_audio_and_atomic_undo() {
     let projected = text.lines().nth(1).unwrap();
     assert_eq!(store::dialogue(&text, &rows), projected);
     assert_eq!(crate::notes::speech(&text, &rows), projected);
+    assert_eq!(
+        crate::notes::timed_speech(&text, &rows, 0),
+        "[00:00–00:01] Ada · dalsza\n[00:00–00:01] Ada · krawędź,\n[00:01–00:02] Ada · ta od nas"
+    );
     let md = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
     assert_eq!(md.matches("[00:00]").count(), 1, "{md}");
     assert!(md.contains("dalsza krawędź, ta od nas"));

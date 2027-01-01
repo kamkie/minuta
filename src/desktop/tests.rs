@@ -2593,6 +2593,62 @@ fn timeline_citations_project_only_complete_verified_edits_from_a_batch() {
 }
 
 #[gpui_kit::test]
+fn details_recording_ranges_jump_inside_a_join(cx: &mut TestAppContext) {
+    use crate::store::{Resegmentation, TranscriptTurn, TurnSpan};
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 960.);
+    f.run(cx, |entity, w, cx| {
+        let last = TurnSpan {
+            start: 20_100,
+            end: 25_700,
+            source: 1,
+        };
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            let mut rows = TranscriptTurn::legacy("Plan.\nPomiar.");
+            rows[0].span = Some(TurnSpan {
+                start: 0,
+                end: 19_900,
+                source: 1,
+            });
+            rows[1].span = Some(last);
+            for (row, text) in rows.iter_mut().zip(["Plan. Pomiar.", ""]) {
+                row.resegment = Some(Resegmentation {
+                    group: vec![1, 2],
+                    text: text.into(),
+                });
+            }
+            v.update_captions(
+                "[00:00] Ada · Plan. Pomiar.\n[00:20] Ada · ".into(),
+                rows,
+                cx,
+            );
+            v.topics = serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Plan","id":"plan","status":"open",
+                "timeline":[{"turn_id":1,"quote":"Plan."},{"turn_id":1,"quote":"Pomiar."}]
+            }]}))
+            .unwrap();
+            v.session.topic_history.insert("plan".into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let action = format!("topic-0/proof-2/{:?}", A::TimedEvidence(1, last));
+        assert_eq!(
+            w.find(action.clone()).label(),
+            Some("Show in transcript 00:20–00:26")
+        );
+        w.click(action, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("caption-time", 0usize)).label(), Some("00:20"));
+        assert!(w.find_all(("caption-body", 1usize)).is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn timeline_citations_split_one_source_and_combine_visible_history(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 960.);

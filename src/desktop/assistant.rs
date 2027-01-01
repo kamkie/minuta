@@ -46,7 +46,7 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
             let (time, speaker, _) = actions::split_line(line);
             // Keep physical indices for cursors and revision checks. The
             // outgoing batch omits these slots.
-            if row.hidden() {
+            if row.hidden() || row.private_audio {
                 return json!({"turn_id":row.turn_id,"index":index,"hidden":true,"text":""});
             }
             if matches!(speaker, live::MUTED | live::COMMAND) {
@@ -55,6 +55,14 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
             let mut turn = json!({
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
+            let parts = row.timed_parts(rows);
+            if let Some(span) = parts.iter().map(|(_, s)| *s).reduce(store::TurnSpan::cover) {
+                turn["range"] = json!(span.range());
+                if parts.len() > 1 {
+                    turn["recording_parts"] = parts.iter()
+                        .map(|(text, span)| json!([span.range(), text.trim()])).collect();
+                }
+            }
             if speaker=="Ja" {turn["role"]=json!("self");}
             if !row.parts(line).is_empty(){turn["dialogue"]=json!(row.parts(line));}
             if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="memory") {
@@ -78,13 +86,7 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
 /// Live questions and updates must use the same visible transcript. Keep
 /// physical slots for cursor comparisons when a mute covers part of a row.
 pub(super) fn agent_turns(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
-    let mut document = turns(text, rows, 0);
-    for (turn, row) in document.iter_mut().zip(rows) {
-        if row.private_audio {
-            *turn = json!({"hidden":true,"turn_id":row.turn_id,"index":turn["index"]});
-        }
-    }
-    document
+    turns(text, rows, 0)
 }
 
 fn corrected_guidance(
