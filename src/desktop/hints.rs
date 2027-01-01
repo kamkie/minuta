@@ -49,7 +49,7 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .map(wording)
         .collect()
 }
-fn same(x: &Hint, y: &Hint) -> bool {
+pub(super) fn same(x: &Hint, y: &Hint) -> bool {
     (!x.experiment.is_empty() && x.experiment == y.experiment)
         || wording(&x.text) == wording(&y.text)
         || x.topic == y.topic

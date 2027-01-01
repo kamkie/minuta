@@ -70,9 +70,39 @@ impl DeltaLive {
         self.retries.remove(&id);
     }
 
-    pub(super) fn published_hints(&mut self, request: u64) {
-        self.retries
-            .retain(|_, pending| pending.after_request >= request);
+    fn published_hints(
+        &mut self,
+        request: u64,
+        requested: bool,
+        out: &agent_tools::Outcome,
+        cards: &[Hint],
+    ) {
+        // A newer explicit request takes precedence unless the reply tried
+        // to replace this card and the reader blocked it. In that case, as
+        // for passive suggestions, check what the whole batch actually saved.
+        self.retries.retain(|id, pending| {
+            if pending.after_request >= request {
+                return true;
+            }
+            if !out.blocked_hints.contains(id)
+                && (requested || matches!(pending.retry, HintRetry::Automatic))
+            {
+                return false;
+            }
+            let Some(old) = cards.iter().find(|h| h.hint_id == *id) else {
+                return true;
+            };
+            !cards
+                .iter()
+                .filter(|h| out.shown_hints.contains(&h.hint_id))
+                .any(|h| {
+                    hints::same(old, h)
+                        || old
+                            .source_turn_ids
+                            .iter()
+                            .any(|id| h.source_turn_ids.contains(id))
+                })
+        });
     }
 
     // One fresh batch can cover several withdrawals. Prefer the original
@@ -454,11 +484,19 @@ impl Desktop {
                 self.hints = previous;
                 return self.unsaved(error, cx);
             }
-            if !out.undo_status.is_empty() {
-                self.session.undo_topic = Some(TopicUndo::Status(out.undo_status));
-            }
             if let Some(delta) = &mut self.session.drafts.delta {
                 delta.queued.extend(queued);
+                // This save is durable even if the rest of the turn fails.
+                if source == ToolSource::Update
+                    && !out.shown_hints.is_empty()
+                    && let Some(tag) = self.session.active.get("memory")
+                    && let Some(run) = &run
+                {
+                    delta.published_hints(tag.request_id, run.requested, &out, &self.hints);
+                }
+            }
+            if !out.undo_status.is_empty() {
+                self.session.undo_topic = Some(TopicUndo::Status(out.undo_status));
             }
         }
         // Ranking state follows the cards, so a failed save can be retried.
@@ -755,13 +793,15 @@ impl Desktop {
                 .and_then(opportunities::stage)
                 == Some(Stage::Live);
             if affected && live && (self.prefs.automatic || h.requested) {
-                let retry = if self.prefs.automatic {
-                    HintRetry::Automatic
-                } else {
+                // Automatic hints can be switched off before the user
+                // releases this card. Preserve the request, not its words.
+                let retry = if h.requested {
                     HintRetry::Requested {
                         voice: None,
                         priority: String::new(),
                     }
+                } else {
+                    HintRetry::Automatic
                 };
                 delta.defer_retry(h.hint_id, self.session.next_request, retry);
             }
