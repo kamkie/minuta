@@ -549,7 +549,8 @@ impl Engine {
     }
 
     fn board_apply(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
-        let turns = turns(m.transcript, m.rows, 0);
+        let mut turns = turns(m.transcript, m.rows, 0);
+        conversation::trace_joins(&mut turns, m.rows);
         let mut current = m.topics.clone();
         // A structured update cannot wait for new IDs. It names a new item with
         // ref and uses that name in later operations.

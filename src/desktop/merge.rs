@@ -134,7 +134,7 @@ fn separate_intents(board: &mut MeetingTopics, from: usize, to: usize) {
     for q in &mut board.topics[from].questions {
         if target
             .iter()
-            .any(|other| other.intent == q.intent && hint_key(&other.text) != hint_key(&q.text))
+            .any(|other| other.intent == q.intent && !same_wording(&other.text, &q.text))
         {
             let intent = format!("{} · {}", q.intent, q.question_id);
             renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
@@ -157,10 +157,41 @@ fn separate_intents(board: &mut MeetingTopics, from: usize, to: usize) {
     }
 }
 
+/// Whether two questions ask the same thing. Symbols can carry the meaning.
+fn same_wording(a: &str, b: &str) -> bool {
+    let key = |s: &str| {
+        let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        words.trim_end_matches(['?', '.', ' ']).to_lowercase()
+    };
+    key(a) == key(b)
+}
+
+/// Whether one account of a question replaces another. A conclusion replaces a
+/// pending question, and later words replace earlier ones. A deferral stands
+/// unless the answer came after it.
+fn replaces(new: &store::SpokenQuestion, old: &store::SpokenQuestion) -> bool {
+    let deferred = |q: &store::SpokenQuestion| q.state == store::AnswerState::Deferred;
+    let at = |q: &store::SpokenQuestion| {
+        let said = q.answer.as_ref().and_then(|proof| {
+            if deferred(q) {
+                proof["index"].as_u64()
+            } else {
+                conversation::said(proof)
+            }
+        });
+        (said, deferred(q))
+    };
+    !new.pending() && (old.pending() || at(new) > at(old))
+}
+
 /// What a question holds, apart from positions that move with the transcript.
 fn account(q: &store::SpokenQuestion) -> Value {
     let proof = q.answer.as_ref().map(|a| json!([a["turn_id"], a["quote"]]));
     json!([q.state, q.known, q.gaps, proof])
+}
+fn parked(topic: &Topic) -> bool {
+    let mut questions = topic.questions.iter();
+    questions.any(|q| q.state == store::AnswerState::Deferred)
 }
 fn copy_account(from: &store::SpokenQuestion, to: &mut store::SpokenQuestion) {
     to.state = from.state;
@@ -224,13 +255,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             if q.question_id != same.question_id {
                 aliases.push((q.question_id.clone(), same.question_id.clone()));
             }
-            // The better-settled of both accounts stands for the two.
-            let settled = |q: &store::SpokenQuestion| match q.state {
-                _ if q.pending() => 0,
-                store::AnswerState::Deferred => 1,
-                _ => 2,
-            };
-            if settled(q) > settled(same) {
+            if replaces(q, same) {
                 let before = json!(same);
                 copy_account(q, same);
                 imported.push(json!({"before":before,"account":account(same)}));
@@ -274,6 +299,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         && imported
             .iter()
             .any(|row| row["before"]["state"] == "deferred")
+        && !parked(dest)
     {
         dest.status = store::TopicStatus::Covered;
         dest.fields.insert("progress".into(), json!(dest.status));
@@ -376,7 +402,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         return Err(unavailable());
     }
     // Take back the accounts that came with the source, unless they changed.
+    let mut revised = false;
     for row in entry["imported"].as_array().into_iter().flatten() {
+        let mut restored = false;
         let before: store::SpokenQuestion =
             serde_json::from_value(row["before"].clone()).map_err(|e| e.to_string())?;
         for (i, topic) in board.topics.iter_mut().enumerate() {
@@ -388,11 +416,13 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 continue;
             };
             copy_account(&before, q);
+            restored = true;
             // The target gets its own status back below.
             if i != at {
                 conversation::sync_questions(topic);
             }
         }
+        revised |= !restored;
     }
     let dest = &mut board.topics[at];
     if entry["new_title"] == dest.title
@@ -401,6 +431,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         dest.title = previous.to_owned();
     }
     let mut gone = Vec::new();
+    let mut carried = Vec::new();
     for key in entry["facts"].as_array().into_iter().flatten() {
         if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
             gone.extend(key[0].as_u64().map(|n| n as usize));
@@ -418,9 +449,32 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 .and_then(|n| source.related.get_mut(n as usize))
             {
                 fact.entry_id.clone_from(&original.entry_id);
+                // A revision made since the merge brings its evidence along.
+                let history = dest.fields.get("timeline").and_then(Value::as_array);
+                let rows = history.into_iter().flatten();
+                carried.extend(
+                    rows.filter(|v| v["turn_id"] == fact.turn_id && v["quote"] == fact.quote)
+                        .cloned(),
+                );
                 *original = fact;
             }
         }
+    }
+    if let Some(rows) = source
+        .fields
+        .entry("timeline")
+        .or_insert(json!([]))
+        .as_array_mut()
+    {
+        for row in carried {
+            if !rows
+                .iter()
+                .any(|v| v["turn_id"] == row["turn_id"] && v["quote"] == row["quote"])
+            {
+                rows.push(row);
+            }
+        }
+        rows.sort_by_key(|v| v["index"].as_u64());
     }
     for q in entry["questions"].as_array().into_iter().flatten() {
         if let Some(pos) = dest.questions.iter().position(|v| {
@@ -492,6 +546,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         } else {
             dest.fields
                 .insert("progress".into(), entry["progress"].clone());
+        }
+        // The topic was parked for a question whose later answer stays here.
+        if revised && matches!(dest.status, store::TopicStatus::Deferred) && !parked(dest) {
+            dest.status = store::TopicStatus::Covered;
+            dest.fields.insert("progress".into(), json!(dest.status));
         }
     }
     conversation::sync_questions(dest);
@@ -934,7 +993,7 @@ mod tests {
 
     /// Two topics, each with a question deferred at turn 2 and its follow-up.
     /// An answer comes at turn 3.
-    fn parked(questions: [(&str, bool); 2]) -> store::MeetingTopics {
+    fn pair(questions: [(&str, bool); 2]) -> store::MeetingTopics {
         let topics = questions.iter().zip(["a", "b"]).map(|((text, answered), id)| {
             let proof = |turn: u64, quote: &str| json!({"turn_id":turn,"index":turn - 1,"quote":quote});
             let (state, known, answer) = if *answered {
@@ -965,7 +1024,7 @@ mod tests {
     #[test]
     fn a_shared_intent_cannot_settle_a_different_question() {
         for (from, to) in DIRECTIONS {
-            let mut board = parked([("Who owns catering?", false), ("Who owns transport?", true)]);
+            let mut board = pair([("Who owns catering?", false), ("Who owns transport?", true)]);
             assert_eq!(done(&board), [false, true]);
             combine(&mut board, from, to).unwrap();
             assert_eq!(board.topics[0].questions.len(), 2);
@@ -987,7 +1046,7 @@ mod tests {
     fn undo_takes_back_an_answer_that_came_with_the_merge() {
         for (from, to) in DIRECTIONS {
             for revised in [false, true] {
-                let mut board = parked([("Who owns it?", false), ("Who owns it?", true)]);
+                let mut board = pair([("Who owns it?", false), ("Who owns it?", true)]);
                 let before = json!(board.topics);
                 combine(&mut board, from, to).unwrap();
                 // One question, answered for both follow-ups.
@@ -1000,6 +1059,7 @@ mod tests {
                 assert_eq!(done(&board), [true, true]);
                 board = serde_json::from_value(json!(board)).unwrap();
                 if revised {
+                    // Only an answer that the merge brought can stay behind.
                     board.topics[0].questions[0].known = "Maria and Ben".into();
                 }
                 undo(&mut board).unwrap();
@@ -1007,6 +1067,15 @@ mod tests {
                 if revised {
                     // A later account belongs to the target.
                     assert_eq!(board.topics[at].questions[0].known, "Maria and Ben");
+                    assert_eq!(json!(board.topics[at].status), "covered");
+                    assert_eq!(
+                        done(&board),
+                        if to == "a" {
+                            [true, true]
+                        } else {
+                            [false, true]
+                        }
+                    );
                     continue;
                 }
                 assert_eq!(done(&board), [false, true]);
@@ -1021,6 +1090,50 @@ mod tests {
                     assert_eq!(now["questions"], old["questions"]);
                     assert_eq!(now["status"], old["status"]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_deferral_outlives_an_earlier_answer_in_a_merge() {
+        for (from, to) in DIRECTIONS {
+            // B was answered at turn 3. A puts the question off at turn 5.
+            let mut board = pair([("Who owns it?", false), ("Who owns it?", true)]);
+            let late = json!({"turn_id":5,"index":4,"quote":"Later"});
+            board.topics[0].questions[0].answer = Some(late.clone());
+            board.topics[0].related[0].turn_id = 5;
+            board.topics[0].fields["timeline"][1] = late;
+            let before = json!(board.topics);
+            combine(&mut board, from, to).unwrap();
+            let topic = &board.topics[0];
+            assert_eq!(topic.questions.len(), 1);
+            assert_eq!(topic.questions[0].state, store::AnswerState::Deferred);
+            assert_eq!(json!(topic.status), "deferred");
+            assert_eq!(done(&board), [false, false]);
+            board = serde_json::from_value(json!(board)).unwrap();
+            undo(&mut board).unwrap();
+            assert_eq!(done(&board), [false, true]);
+            for old in before.as_array().unwrap() {
+                let at = super::index(&board, old["id"].as_str().unwrap()).unwrap();
+                let now = json!(board.topics[at]);
+                assert_eq!(now["questions"], old["questions"]);
+                assert_eq!(now["status"], old["status"]);
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_keep_questions_apart_in_a_merge() {
+        for (from, to) in DIRECTIONS {
+            for (a, b, count) in [
+                ("Who owns C++?", "Who owns C#?", 2),
+                ("Is it 1.5?", "Is it 15?", 2),
+                ("Who owns  C#?", "who owns C#", 1),
+            ] {
+                let mut board = pair([(a, false), (b, true)]);
+                combine(&mut board, from, to).unwrap();
+                assert_eq!(board.topics[0].questions.len(), count, "{a} {b}");
+                assert_eq!(done(&board), [count == 1, true], "{a} {b}");
             }
         }
     }

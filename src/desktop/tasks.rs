@@ -210,7 +210,7 @@ pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
                 && matches!(q.state, Answered | Negative)
                 && let Some(proof) = &q.answer
                 && proof["superseded"] != true
-                && let Some((said, answered)) = said(h.turn_id).zip(proof["index"].as_u64())
+                && let Some((said, answered)) = said(h.turn_id).zip(conversation::said(proof))
                 && said < answered
             {
                 let result = json!({"outcome":Outcome::Completed,"turn_id":proof["turn_id"],

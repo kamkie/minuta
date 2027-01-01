@@ -340,7 +340,8 @@ fn merge_targeted(
     if let Some(live) = context.live {
         live.resolve_before_drafting(topics, &addressed);
     }
-    let turns = turns(transcript, &rows[..new.end], 0);
+    let mut turns = turns(transcript, &rows[..new.end], 0);
+    conversation::trace_joins(&mut turns, rows);
     conversation::merge(
         topics,
         context.before,
