@@ -70,9 +70,30 @@ impl DeltaLive {
         self.retries.remove(&id);
     }
 
-    pub(super) fn published_hints(&mut self, request: u64) {
-        self.retries
-            .retain(|_, pending| pending.after_request >= request);
+    fn published_hints(&mut self, request: u64, requested: bool, shown: &[usize], cards: &[Hint]) {
+        // A newer explicit request takes precedence. Passive suggestions
+        // can only answer an explicit request for the same card or caption.
+        self.retries.retain(|id, pending| {
+            if pending.after_request >= request {
+                return true;
+            }
+            if requested || matches!(pending.retry, HintRetry::Automatic) {
+                return false;
+            }
+            let Some(old) = cards.iter().find(|h| h.hint_id == *id) else {
+                return true;
+            };
+            !cards
+                .iter()
+                .filter(|h| shown.contains(&h.hint_id))
+                .any(|h| {
+                    hints::same(old, h)
+                        || old
+                            .source_turn_ids
+                            .iter()
+                            .any(|id| h.source_turn_ids.contains(id))
+                })
+        });
     }
 
     // One fresh batch can cover several withdrawals. Prefer the original
@@ -451,6 +472,19 @@ impl Desktop {
             }
             if let Some(delta) = &mut self.session.drafts.delta {
                 delta.queued.extend(queued);
+                // This save is durable even if the rest of the turn fails.
+                if source == ToolSource::Update
+                    && !out.shown_hints.is_empty()
+                    && let Some(tag) = self.session.active.get("memory")
+                    && let Some(run) = &run
+                {
+                    delta.published_hints(
+                        tag.request_id,
+                        run.requested,
+                        &out.shown_hints,
+                        &self.hints,
+                    );
+                }
             }
         }
         // Ranking state follows the cards, so a failed save can be retried.

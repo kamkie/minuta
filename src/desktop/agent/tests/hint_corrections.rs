@@ -795,13 +795,43 @@ fn unfulfilled_requests_keep_one_held_retry(cx: &mut gpui_kit::TestAppContext) {
     }
 }
 
+#[gpui_kit::test]
+fn unrelated_passive_card_leaves_the_preview_request_pending(cx: &mut gpui_kit::TestAppContext) {
+    superseding_request(cx, true, "unrelated");
+}
+
+#[gpui_kit::test]
+fn unrelated_passive_card_leaves_the_saved_request_pending(cx: &mut gpui_kit::TestAppContext) {
+    superseding_request(cx, false, "unrelated");
+}
+
+#[gpui_kit::test]
+fn interrupted_new_request_leaves_the_earlier_request_pending(cx: &mut gpui_kit::TestAppContext) {
+    for preview in [true, false] {
+        superseding_request(cx, preview, "interrupted");
+    }
+}
+
+#[gpui_kit::test]
+fn saved_hint_satisfies_a_request_even_when_the_turn_later_fails(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for preview in [true, false] {
+        superseding_request(cx, preview, "failed_after_save");
+    }
+}
+
 fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &'static str) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
     let (release, wait) = tokio::sync::oneshot::channel();
     let (ready, received) = tokio::sync::watch::channel(false);
     let (finish, done) = tokio::sync::oneshot::channel();
-    let retry = matches!(case, "reading" | "silent" | "unsaved");
+    let passive = matches!(case, "automatic" | "unrelated");
+    let retry = matches!(
+        case,
+        "reading" | "silent" | "unsaved" | "unrelated" | "interrupted"
+    );
     let script = f.rt.spawn(async move {
         server.persist().await;
         let p = server.begin("old").await;
@@ -816,7 +846,7 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
         assert!(message(&p).contains("14 trays"), "{}", message(&p));
         assert!(!p.to_string().contains("Old request"));
         let guidance = &state(&p)["guidance"];
-        assert_eq!(guidance["requested"] == true, case != "automatic");
+        assert_eq!(guidance["requested"] == true, !passive);
         if case == "voice" {
             assert_eq!(guidance["voice_request"], "New request");
         }
@@ -827,15 +857,30 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
             assert_eq!(guidance["priority_topic_id"], "item-1");
             new["hint_ops"][0]["topic_id"] = json!("item-1");
         }
-        if case == "reading" {
+        if case == "automatic" {
+            new = card("Confirm space for 14 trays", json!([1]));
+            new["hint_ops"][0]["intent"] = json!("capacity");
+        } else if case == "reading" {
             new = card("Ask about the 14 trays", json!([1]));
-        } else if retry {
+        } else if matches!(case,"silent"|"unsaved") {
             new["hint_ops"] = json!([]);
         }
         new["board_ops"] = json!([]);
         ready.send(true).unwrap();
         done.await.unwrap();
-        server.answer("new", &update(new), 200).await;
+        match case {
+            "interrupted" => {
+                server.respond("turn/interrupt",json!({})).await;
+                server.usage("new", [200,0,10], [100,0,10]).await;
+                server.finish("new","interrupted").await;
+            }
+            "failed_after_save" => {
+                server.send(json!({"method":"turn/completed","params":{"threadId":"a","turn":{
+                    "id":"new","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"limit"}
+                }}})).await;
+            }
+            _ => server.answer("new", &update(new), 200).await,
+        }
         if retry {
             let p = server.begin("repair").await;
             let guidance = &state(&p)["guidance"];
@@ -852,7 +897,7 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
     });
     spin(&f);
     act(&f, cx, |v, w, cx| {
-        v.prefs.automatic = case == "automatic";
+        v.prefs.automatic = passive;
         v.session.voice_hint = Some("Old request".into());
         v.command(A::Hint, w, cx).unwrap();
     });
@@ -878,7 +923,7 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
             v.hover = false;
         }
         match case {
-            "automatic" => v.request_with("memory", None, true, w, cx).unwrap(),
+            "automatic" | "unrelated" => v.request_with("memory", None, true, w, cx).unwrap(),
             "priority" => v.click(A::Bring(0), w, cx),
             "voice" => {
                 v.session.voice_hint = Some("New request".into());
@@ -894,9 +939,12 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
             v.automate(Duration::ZERO, w, cx);
             assert!(!v.session.hint_requested);
         }
-        if case == "unsaved" {
+        if case == "interrupted" {
+            v.click(A::SkipTurn, w, cx);
+        }
+        if matches!(case, "unsaved" | "failed_after_save") {
             let rev = v.orientation().unwrap()["state"]["hint_rev"].clone();
-            v.topic_error = Some("disk full".into());
+            v.topic_error = (case == "unsaved").then(|| "disk full".into());
             let receipt=v.delta_call(&crate::quality::ToolCall {
                 thread_id:"a".into(),turn_id:"new".into(),call_id:"failed".into(),namespace:None,
                 tool:"hint".into(),
@@ -904,12 +952,20 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
                 supported_result_format:None,
             },cx);
             v.topic_error = None;
-            assert_eq!(receipt["code"], "save_failed", "{receipt}");
+            if case == "unsaved" {
+                assert_eq!(receipt["code"], "save_failed", "{receipt}");
+            } else {
+                assert_eq!(receipt["status"], "ok", "{receipt}");
+                assert_eq!(receipt["results"][0]["queued"], true, "{receipt}");
+            }
         }
     });
     finish.send(()).unwrap();
     f.until(cx, idle);
     act(&f, cx, |v, w, cx| {
+        if case == "failed_after_save" {
+            assert!(v.session.failed.contains(&"memory"));
+        }
         if case == "reading" {
             assert_eq!(
                 v.session
@@ -936,16 +992,22 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
     });
     f.until(cx, idle);
     act(&f, cx, |v, _, _| {
-        let expected = if retry {
-            "Can they deliver 14 trays?"
+        let expected: &[&str] = if case == "unrelated" {
+            &["Confirm the rice supplier", "Can they deliver 14 trays?"]
+        } else if case == "automatic" {
+            &["Confirm space for 14 trays"]
+        } else if retry {
+            &["Can they deliver 14 trays?"]
         } else {
-            "Confirm the rice supplier"
+            &["Confirm the rice supplier"]
         };
-        assert_eq!(visible(v), [expected], "{case}");
+        assert_eq!(visible(v), expected, "{case}");
         assert!(!v.topics.memory.to_string().contains("Old request"));
     });
     no_repeat(&f, cx);
-    assert_eq!(task(&dir, "memory")["calls"], if retry { 3 } else { 2 });
+    if case != "failed_after_save" {
+        assert_eq!(task(&dir, "memory")["calls"], if retry { 3 } else { 2 });
+    }
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }

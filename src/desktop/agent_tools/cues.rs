@@ -133,7 +133,7 @@ pub(super) fn items(state: &MeetingTopics, hints: &[Hint]) -> impl Iterator<Item
     })
 }
 
-fn show(m: &mut Meeting, item: Value) -> Op {
+fn show(m: &mut Meeting, item: Value, out: &mut super::Outcome) -> Op {
     let Some(run) = m.run.as_deref_mut() else {
         return Err(Reject::locked(
             "hints_off",
@@ -210,6 +210,7 @@ fn show(m: &mut Meeting, item: Value) -> Op {
             h.hidden = true;
             queued = true;
         }
+        out.shown_hints.push(h.hint_id);
         run.preview.retain(|id| *id != h.hint_id);
         // Later calls in the same turn can revise or answer this card.
         run.prior.retain(|(id, _)| *id != h.hint_id);
@@ -272,7 +273,13 @@ fn check_sources(m: &Meeting, sources: &[u64]) -> Result<(), Reject> {
     Ok(())
 }
 
-pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, preview: bool) -> Op {
+pub(super) fn apply(
+    m: &mut Meeting,
+    ledger: &Ledger,
+    base: u64,
+    op: HintOp,
+    out: Option<&mut super::Outcome>,
+) -> Op {
     match op {
         HintOp::Show {
             kind,
@@ -309,7 +316,9 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
             source_turn_ids.dedup();
             item["source_turn_ids"] = json!(source_turn_ids);
             if let Err(error) = check_sources(m, &source_turn_ids) {
-                if !preview && let Some(run) = m.run.as_deref_mut() {
+                if out.is_some()
+                    && let Some(run) = m.run.as_deref_mut()
+                {
                     // Report stale sources even when the user has already
                     // dealt with this preview. Only unresolved cards retry.
                     if error.status == Status::Stale {
@@ -358,16 +367,17 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
                         || run.dismissed_during.contains(&super::hint_key(&old.text))
                 });
             }
-            if preview {
+            if let Some(out) = out {
+                show(m, item, out)
+            } else {
                 // A merge button acts on the board, which is still provisional.
                 if item["operation"].is_null()
                     && let Some(run) = m.run.as_deref_mut()
                 {
                     run.preview_items(&[item], m.topics, m.hints, m.ms);
                 }
-                return Ok(Value::Null);
+                Ok(Value::Null)
             }
-            show(m, item)
         }
         HintOp::Resolve {
             hint_id,
