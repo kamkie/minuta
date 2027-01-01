@@ -20,6 +20,8 @@ use std::{
 };
 use tokio::io::{BufReader, duplex, split};
 
+mod audio_budget;
+
 pub(super) const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
 [00:09] Ada · Ben brings the rice on Friday";
@@ -189,6 +191,16 @@ fn record_with_options(
     persist: bool,
     adaptive: bool,
 ) -> (Recording, Agent) {
+    record_with_context(cx, audio, persist, adaptive, true)
+}
+
+fn record_with_context(
+    cx: &mut gpui_kit::TestAppContext,
+    audio: AgentAudio,
+    persist: bool,
+    adaptive: bool,
+    folder: bool,
+) -> (Recording, Agent) {
     let f = Fixture::new(cx, false);
     let mut dir = PathBuf::new();
     f.run(cx, |entity, _, cx| {
@@ -205,7 +217,7 @@ fn record_with_options(
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
             v.prefs.account = "personal".into();
-            v.prefs.agent_context_dir = Some(context.path().to_owned());
+            v.prefs.agent_context_dir = folder.then(|| context.path().to_owned());
             v.prefs.agent_audio = audio;
             v.prefs.agent_persist = persist;
             v.session.mode = Some(Mode::Device);
@@ -6410,6 +6422,28 @@ fn stop_repairs_an_incomplete_note_even_when_all_captions_are_covered(
         let summary = store::document(&dir).unwrap().summary;
         let (overview, details) = store::note_parts(&summary);
         assert!(overview.contains("Salmon ordered.") && details.contains("00:01"));
+        let events = agent.replay_events();
+        let before = events
+            .iter()
+            .find(|(_, e)| e["event"] == "pre_final_note")
+            .unwrap();
+        let draft = before.1["markdown"].as_str().unwrap();
+        assert_eq!(draft.contains("Salmon ordered."), missing != "note");
+        assert_eq!(draft.contains("00:01 · Ada"), missing != "details");
+        let edits = events
+            .iter()
+            .filter(|(_, e)| e["event"] == "operation" && e["task"] == "final")
+            .map(|(_, e)| e)
+            .collect::<Vec<_>>();
+        assert_eq!(edits.len(), 3);
+        for (edit, layer) in edits.iter().zip(["tldr", "note", "details"]) {
+            assert_eq!(edit["layer"], layer);
+            assert_eq!(edit["accepted"], true);
+            assert!(
+                edit["json_bytes"].as_u64().unwrap() > edit["markdown_bytes"].as_u64().unwrap()
+            );
+            assert!(edit.get("markdown").is_none());
+        }
     }
 }
 

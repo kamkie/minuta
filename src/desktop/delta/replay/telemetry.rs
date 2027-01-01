@@ -281,7 +281,61 @@ impl NoteReviews {
     }
 }
 
+/// A temporary single session can have successive threads. A replacement
+/// after a fault has no successful release/start pair and stays visible.
+#[derive(Default)]
+struct Threads {
+    current: Option<String>,
+    rotated: usize,
+    unexpected: usize,
+}
+
+impl Threads {
+    fn observe(&mut self, e: &Value) {
+        let Some(thread) = e["thread"].as_str() else {
+            return;
+        };
+        match e["event"].as_str() {
+            Some("rotated")
+                if self.current.as_deref() == e["previous_thread"].as_str()
+                    && e["previous_thread"] != thread
+                    && matches!(
+                        e["reason"].as_str(),
+                        Some("audio_budget" | "audio_hard_limit")
+                    ) =>
+            {
+                self.rotated += 1;
+            }
+            Some("rotated") => self.unexpected += 1,
+            Some("start" | "started" | "inject") => {
+                if self.current.as_deref().is_some_and(|id| id != thread) {
+                    self.unexpected += 1;
+                }
+            }
+            _ => return,
+        }
+        self.current = Some(thread.to_owned());
+    }
+}
+
+#[test]
+fn audio_budget_distinguishes_planned_and_unexpected_threads() {
+    let mut threads = Threads::default();
+    threads.observe(&json!({"event":"start","thread":"a"}));
+    threads.observe(
+        &json!({"event":"rotated","previous_thread":"a","thread":"b","reason":"audio_budget"}),
+    );
+    threads.observe(&json!({"event":"start","thread":"b"}));
+    assert_eq!((threads.rotated, threads.unexpected), (1, 0));
+    threads.observe(&json!({"event":"start","thread":"c"}));
+    threads.observe(
+        &json!({"event":"rotated","previous_thread":"b","thread":"d","reason":"audio_budget"}),
+    );
+    assert_eq!((threads.rotated, threads.unexpected), (1, 2));
+}
+
 pub(super) struct Trace {
+    threads: Threads,
     pub(super) activity: Activity,
     injections: usize,
     refused: usize,
@@ -313,7 +367,13 @@ fn ids(value: &Value) -> impl Iterator<Item = u64> + '_ {
 }
 
 impl Trace {
-    pub(super) fn new(output: &Path, dir: &Path, talk: &Source, lane: &Lane) -> Self {
+    pub(super) fn new(
+        output: &Path,
+        dir: &Path,
+        talk: &Source,
+        lane: &Lane,
+        agent: &Agent,
+    ) -> Self {
         let Lane::Agent {
             audio,
             persist,
@@ -333,11 +393,14 @@ impl Trace {
             && std::env::var("MINUTA_AGENT_ADAPTIVE").as_deref() == Ok("1");
         let mode = std::env::var("MINUTA_REPLAY_ACTIVITY").unwrap_or_else(|_| "absent".into());
         let activity = Activity::load(dir, talk, &mode, adaptive);
+        let (budget, hard, overridden) = agent.replay_budget();
         let config = json!({"event":"config","meeting":meeting,"duration_ms":talk.duration,
+            "audio_budget_bytes":budget,"audio_hard_limit_bytes":hard,"audio_budget_overridden":overridden,
             "audio":audio,"web_search":search,"persist":persist,"model":"gpt-6.3-astra","eligible":eligible.len(),
             "adaptive":adaptive,"activity":mode,"activity_packets":activity.packets.len(),
             "speech_packets":activity.packets.iter().filter(|(end,last)|Some(*end)==*last).count()});
         let mut trace = Self {
+            threads: Default::default(),
             activity,
             injections: 0,
             refused: 0,
@@ -395,6 +458,9 @@ impl Trace {
     }
 
     fn event(&mut self, at: u64, event: Value) {
+        if self.config["audio"] == "single" {
+            self.threads.observe(&event);
+        }
         self.billing.record(&event);
         match event["event"].as_str() {
             Some("start") if event["ack"] == true => {
@@ -504,6 +570,10 @@ impl Trace {
         result["early_note_patches"] = json!(self.reviews.early);
         result["injections_accepted"] = json!(self.injections);
         result["injections_refused"] = json!(self.refused);
+        if result["config"]["audio"] == "single" {
+            result["audio_rotations"] = json!(self.threads.rotated);
+            result["unexpected_thread_changes"] = json!(self.threads.unexpected);
+        }
         result["missing_clips"] = json!(
             self.eligible
                 .iter()

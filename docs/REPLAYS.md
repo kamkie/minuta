@@ -102,10 +102,17 @@ In the app, set `MINUTA_AGENT_ADAPTIVE=1` for the process and start a recording 
 
 Read `summary.json` alongside `events.jsonl`. Times are milliseconds from recording start. `meeting` is relative to the run directory.
 
+Temporary single-session threads and the separate audio editor renew between turns before the next batch would exceed 57,600,000 decoded WAV bytes (about 1,200 seconds). Priority work can defer renewal up to 62,400,000 bytes. A saved meeting thread keeps its ID and audio history. For a short rehearsal set `MINUTA_REPLAY_AUDIO_BUDGET_SECONDS=60` in the ignored replay test. Leave it unset for normal measurements.
+
+Check `audio_budget_bytes`, `audio_hard_limit_bytes` and `audio_budget_overridden` in the initial `config` event and in `summary.json` under `config`. A 60-second rehearsal reports 2,880,000 and 3,120,000 bytes with the override set, even if the run has no renewal.
+
+The `rotated` event links `previous_thread` to `thread` after a successful renewal. Compare `audio_bytes` plus `next_bytes` with `budget_bytes` and `hard_bytes`. Check the reason, renewal time (`elapsed_ms`) and time to the next accepted update. For single-session runs, `audio_rotations` and `unexpected_thread_changes` separate planned renewals from other changes such as outage recovery.
+
 - Compare `live_ms` with `config.duration_ms`, and inspect `max_arrival_delay_ms`. `stop_ms` ends at note save. `handover_ms` follows it.
 - Each second, `sample` reports pending count and oldest age since actual caption arrival. Compare the live p50, p95 and maximum for `board`, `audio` and `note` across `quarters[0]` through `quarters[3]`. Empty queues count as zero. The Stop drain is separate. A note review can leave sections unchanged. Partial and rejected note updates stay outstanding.
 - Match `caption.id` and `end_ms` to acknowledged `start.batch.audio` or `inject.audio`, then to `accepted.audio`. Check `missing_clips`, `unexpected_clips`, `duplicate_clips`, `recovered_clips` and each queue's `remaining` and `retired` IDs. Hiding a caption retires pending work without erasing missing delivery. Acknowledgment records receipt by Codex. Only a later valid update counts as acceptance. An ambiguous transport failure can leave delivery uncertain.
 - Match the first relevant visible `hint` and each `edit` against independently marked speech timestamps. `first_hint_ms` measures visibility only. Check accuracy, unsupported suggestions, decisions, owners, timestamps and all three note layers in the copy.
+- When a final turn is needed, `pre_final_note` captures the private working Markdown after the audio drain. Compare it with the saved note. Group `operation` events by task, turn, field and layer to see the applied edit sizes and receipt statuses. `json_bytes` measures compact JSON for the parsed operation, including its keys. `markdown_bytes` measures only the UTF-8 body. Neither is a token count.
 - Sum costs across tasks including orientation, corrections, retries and final updates. `api_equivalent_usd` estimates the reported usage at API rates. `missing_costs_by_task` counts unmetered or unpriced turns. `cost_partial` also flags possible gaps in interrupted or unfinished turns and compaction charges that Codex does not report separately. Check `interrupted_by_task`, `compactions_by_task`, failed starts and ends before calculating savings. Per-response `usage` records include cached input, output, reasoning and estimated context size. Codex reports no separate cache-write charge here.
 
 ## Providers and live analysis
