@@ -1077,10 +1077,13 @@ impl TranscriptTurn {
         let visible: Vec<_> = group
             .iter()
             .flat_map(|(row, _)| {
-                row.visible()
-                    .char_indices()
-                    .filter(|(_, c)| words(c))
-                    .map(move |(at, c)| (c, row.turn_id, at))
+                let mut token_start = 0;
+                row.visible().char_indices().filter_map(move |(at, c)| {
+                    if c.is_whitespace() {
+                        token_start = at + c.len_utf8();
+                    }
+                    words(&c).then_some((c, row.turn_id, token_start))
+                })
             })
             .collect();
         // A later correction can change the length. Keep the matching ends
@@ -1107,9 +1110,9 @@ impl TranscriptTurn {
                     .get(common.saturating_sub(1))
                     .map(|(_, span)| *span)
             });
-        let mut parts = Vec::new();
-        let mut start = 0;
-        let mut current = None;
+        // A correction can cross a physical cut inside a word or number.
+        // Give the whole token the interval of all its characters.
+        let mut tokens = Vec::<(usize, TurnSpan)>::new();
         for (i, &(_, id, at)) in visible.iter().enumerate() {
             if id != self.turn_id {
                 continue;
@@ -1125,6 +1128,18 @@ impl TranscriptTurn {
                     None => return vec![],
                 },
             };
+            if let Some((token_start, interval)) = tokens.last_mut()
+                && *token_start == at
+            {
+                *interval = interval.cover(span);
+            } else {
+                tokens.push((at, span));
+            }
+        }
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut current = None;
+        for (at, span) in tokens {
             if let Some(previous) = current.replace(span)
                 && previous != span
             {

@@ -2454,6 +2454,73 @@ fn details_recording_ranges_keep_unchanged_words_after_a_join_edit() {
 }
 
 #[test]
+fn details_recording_ranges_keep_corrected_tokens_whole() {
+    let both = "00:00–00:02";
+    let second = "00:01–00:02";
+    for (before, edited, token, range) in [
+        (
+            ["Kowalksi", "Cena 120 euro"],
+            "Kowalski Cena 150 euro",
+            "150",
+            both,
+        ),
+        (["grobo", "wiec"], "grobowiec", "grobowiec", both),
+        (["1.", "5"], "1.5", "1.5", both),
+        // The inserted word overlaps both possible alignments at the cut.
+        (["Plan.", "Pomiar."], "Plan. Pan Pomiar.", "Pan", both),
+        (["Żółć", "120 zł"], "Żółw 150 zł", "Żółw", both),
+        (
+            ["Plan.", "Pomiar."],
+            "Plan. \u{2003}…Pomiar.",
+            "…Pomiar.",
+            second,
+        ),
+        (["東京", "駅"], "東京駅", "東京駅", both),
+    ] {
+        let mut live = aligned(&before);
+        let rev = live.rev("transcript_rev");
+        let join = boundary(&[1, 2], &[&before.join(" ")]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[join]}));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        live.rows[0].edit_wording(edited.into());
+        let row = &live.rows[0];
+        let parts = row.timed_parts(&live.rows);
+        assert_eq!(
+            parts.iter().map(|(s, _)| *s).collect::<String>(),
+            row.visible()
+        );
+        for pair in parts.windows(2) {
+            assert!(
+                pair[0].0.ends_with(char::is_whitespace)
+                    || pair[1].0.starts_with(char::is_whitespace),
+                "{parts:?}"
+            );
+            assert_ne!(pair[0].1, pair[1].1);
+        }
+        let line = format!("[00:00] Ada · {edited}");
+        let timed = crate::notes::timed_speech(&line, &live.rows, 0);
+        assert!(
+            timed
+                .lines()
+                .any(|line| line.starts_with(&format!("[{range}]")) && line.contains(token)),
+            "{timed}"
+        );
+        let batch = turns(&line, &live.rows, 0);
+        if parts.len() == 1 {
+            assert_eq!(batch[0]["range"], range);
+        } else {
+            assert!(
+                batch[0]["recording_parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p[0] == range && p[1].as_str().unwrap().contains(token))
+            );
+        }
+    }
+}
+
+#[test]
 fn details_recording_ranges_cover_repeated_words_in_a_join() {
     let mut live = aligned(&["Yes.", "No.", "Yes.", "Next."]);
     let rev = live.rev("transcript_rev");
