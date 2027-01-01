@@ -200,6 +200,36 @@ fn alternate(live: &mut Live, id: &str) {
         json!({"op":"add_fact","topic_id":id,"kind":"action","text":OTHER,"turn_id":4,"quote":"Nobody is available."}),
     );
 }
+
+#[test]
+fn nested_reanchor_keeps_the_folded_task_link_through_both_undos() {
+    let (mut live, a, b) = folded(true);
+    let task = live.topic(&b).questions[0].follow_up.clone().unwrap();
+    assert!(
+        live.topic(&b)
+            .related
+            .iter()
+            .any(|h| h.folded_tasks.contains(&task))
+    );
+    let c = apply(&mut live, json!({"op":"create_topic","title":"Third"}))["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let peer = ask(&mut live, &c, "Who is covering?", "cover", 1);
+    different_defer(&mut live, &peer);
+    park(&mut live, &c);
+    merge_topics(&mut live, &b, &c);
+    let key = entry(&live, &c, AID);
+    live.rows[2].edit_wording("Let me check again.".into());
+    apply(
+        &mut live,
+        json!({"op":"revise_source","topic_id":c,"entry_id":key,"turn_id":3,"quote":"Let me check","reanchor":true}),
+    );
+    undo(&mut live, true);
+    assert_eq!(live.topic(&b).questions[0].follow_up.as_ref(), Some(&task));
+    undo(&mut live, true);
+    check_owner(&mut live, &a);
+}
 #[test]
 fn a_destination_never_linked_to_the_folded_action_cannot_revoke_the_source() {
     for case in ["different quote", "answered", "other follow-up"] {

@@ -549,17 +549,24 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 && let Some(original) = source.related.get(n)
             {
                 let task = tasks::task_id(&source, original, n);
-                let reanchor = &entry["reanchors"][&task];
-                if fact.text != original.text
+                let changed = fact.text != original.text
                     || fact.turn_id != original.turn_id
-                    || fact.quote != original.quote
-                        && !(reanchor[0] == original.quote && reanchor[1] == fact.quote)
-                    || fact.kind != original.kind
-                {
-                    if original.kind == store::Kind::Action {
-                        changed_tasks.insert(task);
-                        changed_tasks.extend(original.folded_tasks.iter().cloned());
-                    }
+                    || fact.kind != original.kind;
+                let revised = |id: &String| {
+                    let reanchor = &entry["reanchors"][id];
+                    changed
+                        || fact.quote != original.quote
+                            && !(reanchor[0] == original.quote && reanchor[1] == fact.quote)
+                };
+                if original.kind == store::Kind::Action {
+                    changed_tasks.extend(
+                        std::iter::once(&task)
+                            .chain(&original.folded_tasks)
+                            .filter(|id| revised(id))
+                            .cloned(),
+                    );
+                }
+                if revised(&task) {
                     source.fields.remove("summary");
                 }
                 returned.insert(fact.entry_id.clone(), original.entry_id.clone());
