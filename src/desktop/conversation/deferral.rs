@@ -21,7 +21,10 @@ pub(in crate::desktop) fn forget(topic: &mut Topic, index: usize) {
     }
     let id = tasks::task_id(topic, action, index);
     for q in &mut topic.questions {
-        if q.follow_up.as_ref() == Some(&id) {
+        if q.follow_up
+            .as_ref()
+            .is_some_and(|task| *task == id || action.folded_tasks.contains(task))
+        {
             q.follow_up = None;
         }
     }
@@ -37,11 +40,10 @@ pub(in crate::desktop) fn forget(topic: &mut Topic, index: usize) {
 pub(in crate::desktop) fn prune(topic: &mut Topic) {
     for n in 0..topic.questions.len() {
         if let Some(task) = &topic.questions[n].follow_up
-            && !topic
-                .related
-                .iter()
-                .enumerate()
-                .any(|(i, h)| h.kind == Kind::Action && tasks::task_id(topic, h, i) == *task)
+            && !topic.related.iter().enumerate().any(|(i, h)| {
+                h.kind == Kind::Action
+                    && (tasks::task_id(topic, h, i) == *task || h.folded_tasks.contains(task))
+            })
         {
             topic.questions[n].follow_up = None;
         }
@@ -76,7 +78,7 @@ fn other_revision(topic: &Topic, turn_id: u64, quote: &str, owner: &str) -> bool
         .any(|v| v["question_id"].as_str().is_some_and(|id| id != owner))
 }
 
-pub(super) fn record(topic: &mut Topic, proof: &Value, added: bool) {
+pub(in crate::desktop) fn record(topic: &mut Topic, proof: &Value, added: bool) {
     let mut actions = topic
         .related
         .iter()
@@ -85,11 +87,13 @@ pub(super) fn record(topic: &mut Topic, proof: &Value, added: bool) {
     let Some((index, action)) = actions.next() else {
         return;
     };
-    let mut questions = topic
-        .questions
-        .iter()
-        .enumerate()
-        .filter(|(_, q)| q.answer.as_ref().is_some_and(|p| history::same(p, proof)));
+    // A later answer moves the deferral into history. Metadata edits still
+    // belong to the same question and must not count it as a second owner.
+    let task = tasks::task_id(topic, action, index);
+    let mut questions = topic.questions.iter().enumerate().filter(|(_, q)| {
+        q.follow_up.as_ref() == Some(&task)
+            || q.answer.as_ref().is_some_and(|p| history::same(p, proof))
+    });
     let owner = questions.next();
     let shared = actions.next().is_some()
         || questions.next().is_some()
@@ -129,8 +133,34 @@ pub(super) fn record(topic: &mut Topic, proof: &Value, added: bool) {
                 .is_some_and(|intents| intents.iter().any(|intent| *intent == q.intent))
         });
     if q.state == AnswerState::Deferred && (added || paired) {
-        topic.questions[n].follow_up = Some(tasks::task_id(topic, action, index));
+        topic.questions[n].follow_up = Some(task);
     }
+}
+
+// The destination may be open or covered even though the moved follow-up
+// is still shared. Settling one question cannot consume the other task.
+pub(super) fn shared_target(topic: &Topic, change: &Value, text: &str, proof: &Value) -> bool {
+    if !topic.related.iter().any(|h| !h.folded_tasks.is_empty()) {
+        return false;
+    }
+    let Some(i) = crate::desktop::board::target(
+        &topic.related,
+        &field(change, "replaces_id", 64),
+        &field(change, "replaces", 480),
+        text,
+    ) else {
+        return false;
+    };
+    let h = &topic.related[i];
+    !h.folded_tasks.is_empty()
+        && topic.questions.iter().any(|q| {
+            q.follow_up
+                .as_ref()
+                .is_some_and(|id| h.folded_tasks.contains(id) || *id == tasks::task_id(topic, h, i))
+                && (change["kind"] != "action"
+                    || matches!(q.state, AnswerState::Answered | AnswerState::Negative)
+                        && q.answer.as_ref().is_some_and(|a| history::same(a, proof)))
+        })
 }
 
 // Resolve both modern IDs and the older exact-text reference to one entry.
@@ -148,6 +178,7 @@ pub(super) fn replacement(topic: &Topic, change: &Value, proof: &Value) -> Optio
     let (index, action) = targets.next()?;
     if targets.next().is_some()
         || action.kind != Kind::Action
+        || !action.folded_tasks.is_empty()
         || action.entry_id.is_empty()
         || topic.related.iter().any(|h| {
             h.kind == Kind::Action

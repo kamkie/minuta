@@ -325,7 +325,9 @@ fn update_question(
         }) {
             return false;
         }
-        if status == Deferred {
+        if status == Deferred
+            && !(q.state == Deferred && q.answer.as_ref().is_some_and(|a| history::same(a, proof)))
+        {
             q.follow_up = None;
         }
         q.answer = Some(proof.clone());
@@ -522,6 +524,7 @@ pub(super) fn merge(
     let mut proposals = vec![];
     let prior_len = state.topics.len();
     let mut updated = std::collections::BTreeSet::new();
+    let mut answered = std::collections::BTreeSet::new();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
@@ -819,8 +822,7 @@ pub(super) fn merge(
         let replacement = parked
             && fact
             && (kind != Kind::Question || resolved)
-            && (supplement
-                || !field(change, "replaces_id", 64).is_empty()
+            && (!field(change, "replaces_id", 64).is_empty()
                 || !field(change, "replaces", 480).is_empty()
                 || item
                     .related
@@ -829,8 +831,15 @@ pub(super) fn merge(
         let follow_up = replacement
             .then(|| deferral::replacement(&item, change, &proof))
             .flatten();
-        let attach = fact && (!replacement || follow_up.is_some());
-        if parked && supplement && !attach {
+        let attach = fact
+            && (!replacement || follow_up.is_some())
+            && (parked || !deferral::shared_target(&item, change, &text, &proof));
+        // A later commitment can stand on its own once this delta has answered
+        // a question, even when another question keeps the topic deferred.
+        if parked
+            && supplement
+            && (!attach || !replacement && !current.is_some_and(|i| answered.contains(&i)))
+        {
             continue;
         }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
@@ -940,6 +949,7 @@ pub(super) fn merge(
                     subject: String::new(),
                     topic: String::new(),
                     entry_id,
+                    folded_tasks: vec![],
                     replaces: field(change, "replaces", 480),
                     kind,
                     text,
@@ -952,7 +962,7 @@ pub(super) fn merge(
             );
         }
         let new_action = kind == Kind::Action && item.related.len() > previous_count;
-        if status == "deferred" || new_action {
+        if status == "deferred" || kind == Kind::Action && attach {
             deferral::record(&mut item, &proof, new_action);
         }
         if !item.questions.iter().any(SpokenQuestion::pending) {
@@ -1011,6 +1021,9 @@ pub(super) fn merge(
         }
         sync_questions(&mut item);
         if let Some(i) = current {
+            if revised_answer {
+                answered.insert(i);
+            }
             // The first accepted change checked the in-flight snapshot.
             // Further changes see our own closure or reopening in this batch.
             updated.insert(i);

@@ -185,7 +185,13 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
                 facts.push(json!([i, other.entry_id, true, other]));
                 folded.push(other.entry_id.clone());
             }
-            conversation::deferral::forget(dest, index);
+            // Keep each question's original task ID. The shared row can
+            // sustain both links, but neither owner may replace it alone.
+            if h.kind == store::Kind::Action {
+                let owners = &mut dest.related[index].folded_tasks;
+                owners.push(tasks::task_id(&source, h, i));
+                owners.extend_from_slice(&h.folded_tasks);
+            }
             continue;
         }
         let mut copy = h.clone();
@@ -432,7 +438,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 else {
                     continue;
                 };
-                history::folded_fact(original, &dest.related[i], &key[3])
+                let fact = history::folded_fact(original, &dest.related[i], &key[3]);
+                dest.related[i].folded_tasks =
+                    serde_json::from_value(key[3]["folded_tasks"].clone()).unwrap_or_default();
+                fact
             } else {
                 let fact = dest.related.remove(i);
                 if let Some(map) = dest

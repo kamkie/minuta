@@ -1658,6 +1658,9 @@ impl Desktop {
             if topic.related.len() > limit {
                 topic.related.drain(..topic.related.len() - limit);
             }
+            for fact in &mut topic.related {
+                fact.folded_tasks.clear();
+            }
             if mode == "memory" {
                 topic.quote.clear();
                 topic.fields.remove("next_entry");

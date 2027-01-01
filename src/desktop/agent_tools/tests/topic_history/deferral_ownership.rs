@@ -1,5 +1,7 @@
 use super::*;
 
+mod lifecycle;
+
 const PARK: &str = "Let me check both.";
 const RESULT: &str = "Helen confirmed.";
 const AID: &str = "Arrange cover.";

@@ -813,7 +813,9 @@ pub(super) fn apply(
                             h.entry_id == *key && h.turn_id == turn_id && h.kind != Kind::Question
                         })
                         .ok_or_else(rejected)?;
-                    conversation::deferral::forget(item, n);
+                    if !reanchor {
+                        conversation::deferral::forget(item, n);
+                    }
                     let fact = &mut item.related[n];
                     revised(&fact.quote)?;
                     let old = fact.quote.clone();
@@ -825,6 +827,13 @@ pub(super) fn apply(
                             fact.text.clone_from(text);
                         }
                         fact.quote = quote.to_owned();
+                        if reanchor && fact.kind == Kind::Action {
+                            conversation::deferral::record(
+                                item,
+                                &conversation::evidence(turn, quote),
+                                false,
+                            );
+                        }
                     }
                     old
                 }

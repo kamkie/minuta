@@ -191,6 +191,9 @@ pub struct Highlight {
     pub intent: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub entry_id: String,
+    // IDs of the other tasks represented by this row until Undo separates them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_tasks: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

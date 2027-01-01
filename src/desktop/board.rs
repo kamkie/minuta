@@ -70,19 +70,22 @@ fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     0
 }
 
+pub(super) fn target(rows: &[Highlight], id: &str, replaces: &str, text: &str) -> Option<usize> {
+    rows.iter()
+        .position(|old| !id.is_empty() && old.entry_id == id)
+        .or_else(|| rows.iter().position(|old| old.text == replaces))
+        .or_else(|| {
+            rows.iter()
+                .position(|old| hint_key(&old.text) == hint_key(text))
+        })
+}
+
 pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     let replaces = std::mem::take(&mut h.replaces);
     h.topic.clear();
     h.subject.clear();
     let rows = &mut topic.related;
-    let target = rows
-        .iter()
-        .position(|old| !h.entry_id.is_empty() && old.entry_id == h.entry_id)
-        .or_else(|| rows.iter().position(|old| old.text == replaces))
-        .or_else(|| {
-            rows.iter()
-                .position(|old| hint_key(&old.text) == hint_key(&h.text))
-        });
+    let target = target(rows, &h.entry_id, &replaces, &h.text);
     if let Some(i) = target {
         h.entry_id.clone_from(&rows[i].entry_id);
         if h.kind == super::store::Kind::Action && h.intent.is_empty() {
@@ -96,9 +99,16 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         *next = json!(slot.saturating_add(1));
     }
     if let Some(index) = target {
-        conversation::deferral::forget(topic, index);
+        let prior = &topic.related[index];
+        let changed = prior.text != h.text || prior.turn_id != h.turn_id || prior.quote != h.quote;
+        if changed || prior.kind != h.kind {
+            conversation::deferral::forget(topic, index);
+        }
         let old = &mut topic.related[index];
-        if (old.text != h.text || old.turn_id != h.turn_id || old.quote != h.quote)
+        if h.kind == super::store::Kind::Action {
+            h.folded_tasks = std::mem::take(&mut old.folded_tasks);
+        }
+        if changed
             && let Some(previous) = topic
                 .fields
                 .get_mut("timeline")
