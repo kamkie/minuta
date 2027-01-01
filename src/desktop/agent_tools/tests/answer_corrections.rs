@@ -88,6 +88,61 @@ fn shared_context_keeps_its_original_anchor_when_the_replacement_changes_length(
 }
 
 #[test]
+fn shared_words_inside_one_correction_keep_their_anchors() {
+    for (heard, likely, shared) in [
+        ("115 chairs to Ben", "150 chairs to Bob", "chairs to"),
+        ("fifteen chairs to Ben", "fifty chairs to Beth", "chairs to"),
+        (
+            "piętnaście krzeseł dla Łucji",
+            "pięćdziesiąt krzeseł dla Anny",
+            "krzeseł dla",
+        ),
+        (
+            "fifteen blue chairs for Ben",
+            "fifty blue chairs for Beth",
+            "chairs",
+        ),
+        (
+            "one hundred blue chairs",
+            "fifty blue chairs",
+            "blue chairs",
+        ),
+    ] {
+        let mut live = meeting(&format!("Ada: {heard}."));
+        let receipt = edit(&mut live, heard, likely);
+        assert_eq!(receipt["status"], "ok", "{receipt}");
+        let reply = live.board(json!([answer(shared)]));
+        assert_eq!(statuses(&reply), ["ok"], "{heard} {reply}");
+        let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+        assert_eq!(proof["quote"], shared);
+        let citation = crate::desktop::citations::Citations::new(&live.rows);
+        assert_eq!(citation.resolution(proof), Some((shared.into(), Some(1))));
+    }
+}
+
+#[test]
+fn shared_fragments_and_moved_numbers_do_not_acquire_an_anchor() {
+    for (heard, likely, quote) in [
+        ("110 chairs", "119 chairs", "11"),
+        ("110 chairs", "011 chairs", "11"),
+        ("110 chairs", "111 chairs", "11"),
+        ("15 chairs and 60 tables", "60 chairs and 15 tables", "60"),
+        ("15 chairs for Ben", "50 wheelchairs for Beth", "chairs"),
+        ("15 boxes to Ben", "50 boxes to Beth", "oxe"),
+        ("15 blue and 20 red", "15 blue and 15 red", "15"),
+    ] {
+        let mut live = meeting(&format!("We lend {heard}."));
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok", "{heard}");
+        let reply = live.board(json!([answer(quote)]));
+        assert_eq!(
+            reply["results"][0]["code"], "ambiguous_quote",
+            "{heard} {quote} {reply}"
+        );
+        assert!(live.topics.topics[0].questions[0].pending());
+    }
+}
+
+#[test]
 fn disjoint_replacements_keep_their_own_boundaries() {
     for together in [true, false] {
         for reverse in [true, false] {
