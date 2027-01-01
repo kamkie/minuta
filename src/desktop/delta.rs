@@ -28,6 +28,7 @@ enum HintRetry {
 struct PendingRetry {
     // A turn already underway when the edit landed has the old caption.
     after_request: u64,
+    changed: std::collections::BTreeSet<u64>,
     released: bool,
     retry: HintRetry,
 }
@@ -55,14 +56,25 @@ pub(super) struct DeltaLive {
 }
 
 impl DeltaLive {
-    fn defer_retry(&mut self, id: usize, after_request: u64, retry: HintRetry) {
-        self.retries.insert(
-            id,
-            PendingRetry {
-                after_request,
-                released: false,
-                retry,
-            },
+    fn defer_retry(
+        &mut self,
+        h: &Hint,
+        after_request: u64,
+        retry: HintRetry,
+        changed: &std::collections::BTreeSet<u64>,
+    ) {
+        let pending = self.retries.entry(h.hint_id).or_insert(PendingRetry {
+            after_request,
+            released: false,
+            retry,
+            changed: Default::default(),
+        });
+        pending.after_request = after_request;
+        pending.changed.extend(
+            h.source_turn_ids
+                .iter()
+                .copied()
+                .filter(|id| changed.contains(id)),
         );
     }
 
@@ -73,10 +85,27 @@ impl DeltaLive {
     fn published_hints(
         &mut self,
         request: u64,
-        requested: bool,
+        deliberate: bool,
         out: &agent_tools::Outcome,
         cards: &[Hint],
+        topics: &store::MeetingTopics,
     ) {
+        // A later operation can revise or resolve a show in the same
+        // commit. A queued card is hidden until release but still Live.
+        let shown = cards
+            .iter()
+            .filter(|h| {
+                out.shown_hints.contains(&h.hint_id)
+                    && (!h.hidden || self.queued.contains(&h.hint_id))
+                    && h.record
+                        .and_then(|i| opportunities::history(topics).get(i))
+                        .and_then(opportunities::stage)
+                        == Some(Stage::Live)
+            })
+            .collect::<Vec<_>>();
+        if shown.is_empty() {
+            return;
+        }
         // A newer explicit request takes precedence unless the reply tried
         // to replace this card and the reader blocked it. In that case, as
         // for passive suggestions, check what the whole batch actually saved.
@@ -85,23 +114,22 @@ impl DeltaLive {
                 return true;
             }
             if !out.blocked_hints.contains(id)
-                && (requested || matches!(pending.retry, HintRetry::Automatic))
+                && (deliberate || matches!(pending.retry, HintRetry::Automatic))
             {
                 return false;
             }
             let Some(old) = cards.iter().find(|h| h.hint_id == *id) else {
                 return true;
             };
-            !cards
-                .iter()
-                .filter(|h| out.shown_hints.contains(&h.hint_id))
-                .any(|h| {
-                    hints::same(old, h)
-                        || old
-                            .source_turn_ids
+            !shown.iter().any(|h| {
+                // A shared background caption is insufficient. A passive
+                // result must address this subject and the edited evidence.
+                h.hint_id == *id
+                    || hints::same_topic(topics, old, h)
+                        && h.source_turn_ids
                             .iter()
-                            .any(|id| h.source_turn_ids.contains(id))
-                })
+                            .any(|turn| pending.changed.contains(turn))
+            })
         });
     }
 
@@ -492,7 +520,13 @@ impl Desktop {
                     && let Some(tag) = self.session.active.get("memory")
                     && let Some(run) = &run
                 {
-                    delta.published_hints(tag.request_id, run.requested, &out, &self.hints);
+                    delta.published_hints(
+                        tag.request_id,
+                        run.requested && !run.repair,
+                        &out,
+                        &self.hints,
+                        &self.topics,
+                    );
                 }
             }
             if !out.undo_status.is_empty() {
@@ -703,6 +737,10 @@ impl Desktop {
         if !self.recording || self.session.finishing || self.session.stopping {
             return;
         }
+        if !run.corrected_previews.is_empty() {
+            self.retry_released_hints();
+            return;
+        }
         let retry = if run.requested && run.timing.shown == 0 && !run.voice_handled {
             HintRetry::Requested {
                 voice: run.voice_request.clone(),
@@ -713,19 +751,7 @@ impl Desktop {
         } else {
             return;
         };
-        let mut held = false;
-        if let Some(delta) = &mut self.session.drafts.delta {
-            for h in &self.hints {
-                if h.retiring && !h.hidden && h.record.is_none() && run.preview.contains(&h.hint_id)
-                {
-                    delta.defer_retry(h.hint_id, self.session.next_request, retry.clone());
-                    held = true;
-                }
-            }
-        }
-        if !held {
-            self.schedule_hint_retry(retry);
-        }
+        self.schedule_hint_retry(retry);
     }
 
     pub(super) fn retry_released_hints(&mut self) {
@@ -751,6 +777,7 @@ impl Desktop {
         }
         if let HintRetry::Requested { voice, priority } = retry {
             self.session.hint_requested = true;
+            self.session.hint_repair = true;
             self.session.voice_hint = voice;
             self.session.priority = priority;
         } else if self.prefs.automatic {
@@ -792,10 +819,27 @@ impl Desktop {
                 .and_then(|i| opportunities::history(&self.topics).get(i))
                 .and_then(opportunities::stage)
                 == Some(Stage::Live);
-            if affected && live && (self.prefs.automatic || h.requested) {
-                // Automatic hints can be switched off before the user
-                // releases this card. Preserve the request, not its words.
-                let retry = if h.requested {
+            if affected {
+                // Capture an unfinished request before an unrelated final
+                // card can obscure which preview the correction retired.
+                let preview = self
+                    .session
+                    .hint_run
+                    .as_mut()
+                    .filter(|run| h.record.is_none() && run.preview.contains(&h.hint_id));
+                let eligible = live || preview.is_some();
+                let retry = if let Some(run) = preview {
+                    run.corrected_previews.insert(h.hint_id);
+                    if run.requested && !run.voice_handled {
+                        HintRetry::Requested {
+                            voice: run.voice_request.clone(),
+                            priority: run.priority.clone(),
+                        }
+                    } else {
+                        HintRetry::Automatic
+                    }
+                } else if live && h.requested {
+                    // A saved card retains only the fact it was requested.
                     HintRetry::Requested {
                         voice: None,
                         priority: String::new(),
@@ -803,7 +847,12 @@ impl Desktop {
                 } else {
                     HintRetry::Automatic
                 };
-                delta.defer_retry(h.hint_id, self.session.next_request, retry);
+                if delta.retries.contains_key(&h.hint_id)
+                    || eligible
+                        && (self.prefs.automatic || matches!(retry, HintRetry::Requested { .. }))
+                {
+                    delta.defer_retry(h, self.session.next_request, retry, changed);
+                }
             }
             if h.pinned {
                 pins_changed |= !h.retiring;
