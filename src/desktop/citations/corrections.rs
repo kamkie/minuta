@@ -1,5 +1,5 @@
-//! Physical byte ranges for accepted caption corrections. Each component
-//! maps one unique original span to its position in the saved display.
+//! Physical byte ranges for accepted caption corrections. The ordered
+//! components must identify a single mapping from original to display.
 use super::{TranscriptTurn, agent_tools, unique};
 use crate::store::Correction;
 use std::ops::Range;
@@ -30,12 +30,11 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
     let (mut original, mut display) = (0, 0);
     let mut spans = Vec::with_capacity(edits.len());
     for edit in edits {
-        let at = raw.find(&edit.heard)?;
-        let gap = raw.get(original..at)?;
+        let at = original + raw[original..].find(&edit.heard)?;
+        let gap = &raw[original..at];
         let start = display + gap.len();
         if edit.heard.trim().is_empty()
             || edit.likely.trim().is_empty()
-            || raw.rfind(&edit.heard)? != at
             || shown.get(display..start)? != gap
             || !shown.get(start..)?.starts_with(&edit.likely)
         {
@@ -48,6 +47,16 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
             shown: start..display,
             edit,
         });
+    }
+    // The forward scan found the earliest non-overlapping placements.
+    // Check the latest ones too. A repeated word is safe only when the
+    // other components force its position in both scans.
+    let mut limit = raw.len();
+    for span in spans.iter().rev() {
+        if raw[..limit].rfind(&span.edit.heard)? != span.raw.start {
+            return None;
+        }
+        limit = span.raw.start;
     }
     (raw[original..] == shown[display..]).then_some(spans)
 }
@@ -150,7 +159,7 @@ pub(in crate::desktop) fn compose_edits(
     let start = row.display_text.find(&edit.heard)?;
     let end = start + edit.heard.len();
     let first = spans.partition_point(|s| s.shown.end <= start);
-    let mut after = spans.partition_point(|s| s.shown.start < end);
+    let after = spans.partition_point(|s| s.shown.start < end);
     let overlaps = &spans[first..after];
     let left = overlaps.first().map_or(start, |s| start.min(s.shown.start));
     let right = overlaps.last().map_or(end, |s| end.max(s.shown.end));
@@ -168,23 +177,9 @@ pub(in crate::desktop) fn compose_edits(
         let hi = spans[after..]
             .first()
             .map_or(row.raw_text.len(), |s| s.raw.start);
-        let range = if let Some(range) = distinguish(&row.raw_text, a..b, lo..hi) {
-            range
-        } else {
-            // A tight gap cannot distinguish this occurrence on its own.
-            // Absorb just the nearer unique component and retain all others.
-            let prev = spans[..first].last();
-            let next = spans.get(after);
-            if let Some(prev) = prev
-                && next.is_none_or(|next| a - prev.raw.start <= next.raw.end - b)
-            {
-                parts.pop();
-                prev.raw.start..b
-            } else {
-                after += 1;
-                a..next?.raw.end
-            }
-        };
+        // A tight gap may need the neighboring edits to locate it. Keep
+        // those edits separate so their words cannot move between sources.
+        let range = distinguish(&row.raw_text, a..b, lo..hi).unwrap_or(a..b);
         let from = translate(range.start, &spans, false)?;
         let to = translate(range.end, &spans, false)? - edit.heard.len() + edit.likely.len();
         parts.push(Correction {
@@ -200,7 +195,7 @@ pub(in crate::desktop) fn compose_edits(
         let first = &parts.first()?.heard;
         let last = &parts.last()?.heard;
         let start = row.raw_text.find(first)?;
-        let end = row.raw_text.find(last)? + last.len();
+        let end = row.raw_text.rfind(last)? + last.len();
         let tail = row.raw_text.len() - end;
         let likely = display.get(start..display.len().checked_sub(tail)?)?;
         combined.heard = row.raw_text.get(start..end)?.into();

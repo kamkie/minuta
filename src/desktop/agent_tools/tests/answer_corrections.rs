@@ -658,6 +658,68 @@ fn a_tight_gap_does_not_discard_an_independent_name_edit() {
 }
 
 #[test]
+fn a_new_chair_count_cannot_borrow_the_following_stool_count() {
+    check_neighboring_counts(
+        "chairs chairs 60 stools from Ben on Friday for Sue.",
+        "chairs 60 stools from Ben",
+        "from Ben",
+        "order exactly 60 chairs",
+        "order exactly 60 chairs from Ben on Friday for Sue Smith.",
+    );
+}
+
+#[test]
+fn a_new_chair_count_cannot_borrow_the_preceding_stool_count() {
+    check_neighboring_counts(
+        "Sue ordered from Ben 60 stools chairs chairs.",
+        "from Ben 60 stools chairs",
+        "from Ben",
+        "60 chairs by Friday",
+        "Sue Smith ordered from Ben 60 chairs by Friday.",
+    );
+}
+
+fn check_neighboring_counts(raw: &str, heard: &str, kept: &str, order: &str, visible: &str) {
+    let mut live = meeting(raw);
+    for (from, to) in [("Sue", "Sue Smith"), (heard, kept), ("chairs", order)] {
+        assert_eq!(edit(&mut live, from, to)["status"], "ok");
+    }
+    assert_eq!(live.rows[1].visible(), visible);
+    check_ambiguous_across_reload(&mut live, "60");
+    check_reloaded_answer(&mut live, "60 stools", "60 stools");
+    check_reloaded_answer(&mut live, "Sue Smith", "Sue");
+    check_reloaded_answer(&mut live, "from Ben", "from Ben");
+    assert_eq!(edit(&mut live, "Sue Smith", "Sue Jones")["status"], "ok");
+    check_reloaded_answer(&mut live, "Sue Jones", "Sue");
+    let reply = live.board(json!([answer("60")]));
+    assert_eq!(reply["results"][0]["code"], "ambiguous_quote", "{reply}");
+}
+
+#[test]
+fn neighboring_edits_keep_their_own_chair_source() {
+    check_neighboring_sources("50 chairs", "15 chairs");
+}
+
+#[test]
+fn neighboring_edits_keep_their_own_table_source() {
+    check_neighboring_sources("60 tables", "15 tables");
+}
+
+fn check_neighboring_sources(quote: &str, original: &str) {
+    for (heard, likely, remaining) in [
+        ("15 chairs and", "50 chairs and", "60"),
+        ("chairs and 15", "chairs and 60", "50"),
+    ] {
+        let mut live = meeting("15 chairs and 15 tables on Friday for Ben.");
+        for (from, to) in [("Ben", "Beth"), (heard, likely), ("15", remaining)] {
+            assert_eq!(edit(&mut live, from, to)["status"], "ok");
+        }
+        check_answer_through_join(&mut live, quote, original);
+        check_reloaded_answer(&mut live, "for Beth", "for Ben");
+    }
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
