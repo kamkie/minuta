@@ -76,7 +76,24 @@ impl DeltaLive {
         requested: bool,
         out: &agent_tools::Outcome,
         cards: &[Hint],
+        topics: &store::MeetingTopics,
     ) {
+        // A later operation can revise or resolve a show in the same
+        // commit. A queued card is hidden until release but still Live.
+        let shown = cards
+            .iter()
+            .filter(|h| {
+                out.shown_hints.contains(&h.hint_id)
+                    && (!h.hidden || self.queued.contains(&h.hint_id))
+                    && h.record
+                        .and_then(|i| opportunities::history(topics).get(i))
+                        .and_then(opportunities::stage)
+                        == Some(Stage::Live)
+            })
+            .collect::<Vec<_>>();
+        if shown.is_empty() {
+            return;
+        }
         // A newer explicit request takes precedence unless the reply tried
         // to replace this card and the reader blocked it. In that case, as
         // for passive suggestions, check what the whole batch actually saved.
@@ -92,16 +109,13 @@ impl DeltaLive {
             let Some(old) = cards.iter().find(|h| h.hint_id == *id) else {
                 return true;
             };
-            !cards
-                .iter()
-                .filter(|h| out.shown_hints.contains(&h.hint_id))
-                .any(|h| {
-                    hints::same(old, h)
-                        || old
-                            .source_turn_ids
-                            .iter()
-                            .any(|id| h.source_turn_ids.contains(id))
-                })
+            !shown.iter().any(|h| {
+                hints::same(old, h)
+                    || old
+                        .source_turn_ids
+                        .iter()
+                        .any(|id| h.source_turn_ids.contains(id))
+            })
         });
     }
 
@@ -484,7 +498,13 @@ impl Desktop {
                     && let Some(tag) = self.session.active.get("memory")
                     && let Some(run) = &run
                 {
-                    delta.published_hints(tag.request_id, run.requested, &out, &self.hints);
+                    delta.published_hints(
+                        tag.request_id,
+                        run.requested,
+                        &out,
+                        &self.hints,
+                        &self.topics,
+                    );
                 }
             }
             if !out.undo_status.is_empty() {
