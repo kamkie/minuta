@@ -2379,8 +2379,7 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     let op = boundary(&[1, 2, 3], &["Review friday.", "Ship on Monday"]);
     let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
     assert_eq!(statuses(&result), ["ok"], "{result}");
-    // The caption at 1 shows words first said at 2.
-    let joined = json!({"turn_id":2,"index":1,"said":[2,2],"time":"00:01","speaker":"Ada","quote":"on Monday"});
+    let joined = json!({"turn_id":2,"index":1,"time":"00:01","speaker":"Ada","quote":"on Monday"});
     let timeline = json!([delayed, joined]);
     live.topics = serde_json::from_value(json!({"topics":[{
         "title":"Release","status":"open","timeline":timeline
@@ -3616,12 +3615,13 @@ fn joining_captions_keeps_the_order_in_which_words_were_said() {
                 conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
                 assert_eq!(settled(&live), [accepted; 2], "{case}");
 
-                // An answer already on record is judged by the words it cites,
-                // and still is after the join is undone.
+                // An answer that got on record is judged by the words it
+                // cites, and still is after the join is undone.
+                let mut turns = turns(&live.transcript, &live.rows, 0);
+                conversation::trace_joins(&mut turns, &live.rows);
                 let q = &mut live.topics.topics[0].questions[0];
                 q.state = AnswerState::Answered;
-                q.answer = Some(json!({"turn_id":shown,"index":shown - 1,
-                    "time":format!("00:0{}", shown - 1),"speaker":"Ada","quote":quote}));
+                q.answer = Some(conversation::evidence(&turns[shown as usize - 1], quote));
                 conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
                 assert_eq!(settled(&live), [true, accepted], "{case}");
                 live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
@@ -3733,6 +3733,96 @@ fn undo_settles_a_restored_topic_whose_question_was_answered() {
                 "deferred"
             };
             assert_eq!(p.status(), expected, "{merges} {case}");
+        }
+    }
+}
+
+fn resegment(live: &mut Live, ids: &[u64], words: &[&str]) {
+    let rev = live.rev("transcript_rev");
+    let op = boundary(ids, words);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+}
+
+/// Recheck, save and reopen, then undo every join. Nothing may change.
+fn stays(mut live: Live, original: &str, expected: [bool; 2], case: &str) {
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(settled(&live), expected, "recheck {case}");
+    let dir = tempfile::tempdir().unwrap();
+    crate::store::save_topics(dir.path(), &live.topics).unwrap();
+    live.topics = crate::store::topics(dir.path()).unwrap();
+    live.rows = serde_json::from_value(json!(live.rows)).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(settled(&live), expected, "reopened {case}");
+    live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
+    conversation::reconcile_turns(&mut live.topics, original, &live.rows);
+    assert_eq!(settled(&live), expected, "undone {case}");
+}
+
+#[test]
+fn a_quote_across_joined_captions_is_not_a_later_repetition() {
+    let all = "Maria will Park that. Ask HR Maria will not";
+    let split = ["Maria will", "", "Park that. Ask HR", "Maria will not"];
+    for (ids, words, cited, quote, accepted) in [
+        // The last caption stays out of the join, then is part of it.
+        (&[2, 3][..], &split[..2], 2, "Maria will", false),
+        (&[2, 3], &split[..2], 5, "Maria will", true),
+        (&[2, 3, 4, 5], &split, 2, "Maria will", false),
+        (&[2, 3, 4, 5], &split, 5, "Maria will", true),
+        // One caption shows both. Only distinct words tell them apart.
+        (&[2, 3, 4, 5], &[all, "", "", ""], 2, "Maria will", false),
+        (&[2, 3, 4, 5], &[all, "", "", ""], 2, "Maria will not", true),
+        (&[2, 3, 4, 5], &["", "", "", all], 5, "Maria will", false),
+        (&[2, 3, 4, 5], &["", "", "", all], 5, "will not", true),
+    ] {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{words:?} {cited} {quote} {agent} {park}");
+            let mut live = aligned(&[
+                "Who covers it?",
+                "Maria",
+                "will",
+                "Park that. Ask HR",
+                "Maria will not",
+            ]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 4, park);
+            resegment(&mut live, ids, words);
+            settle(&mut live, agent, cited, quote);
+            assert_eq!(settled(&live), [accepted; 2], "{case}");
+            stays(live, &original, [accepted; 2], &case);
+        }
+    }
+}
+
+#[test]
+fn joining_captions_later_keeps_a_recorded_answer_in_place() {
+    let all = "Maria will Park that. Ask HR Maria will";
+    for shown in 0..3 {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{shown} {agent} {park}");
+            let mut live = aligned(&[
+                "Who covers it?",
+                "Maria will",
+                "Park that. Ask HR",
+                "Maria will",
+            ]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 3, park);
+            settle(&mut live, agent, 2, "Maria will");
+            assert_eq!(settled(&live), [false; 2], "{case}");
+            settle(&mut live, agent, 4, "Maria will");
+            assert_eq!(settled(&live), [true; 2], "{case}");
+            let mut words = [""; 3];
+            words[shown] = all;
+            resegment(&mut live, &[2, 3, 4], &words);
+            assert_eq!(settled(&live), [true; 2], "{case}");
+            if shown == 2 {
+                // Citing the same words again adds no doubt.
+                settle(&mut live, agent, 4, "Maria will");
+                assert_eq!(settled(&live), [true; 2], "{case}");
+            }
+            stays(live, &original, [true; 2], &case);
         }
     }
 }

@@ -21,52 +21,45 @@ pub(super) fn evidence(turn: &Value, quote: &str) -> Value {
     proof
 }
 
-/// Captions behind a joined one, in order, with their own wording.
-fn contributors(rows: &[crate::store::TranscriptTurn], ids: &[u64]) -> Value {
-    rows.iter()
-        .enumerate()
-        .filter(|(_, r)| ids.contains(&r.turn_id))
-        .map(|(i, r)| json!([i, r.raw_text, r.display_text]))
-        .collect()
-}
-
-/// Let evidence tell where the words of a joined caption were first said. Only
-/// for applying changes. Models see the joined caption alone.
+/// Let evidence tell which captions the words of a join came from. Only for
+/// applying changes. Models see the joined captions alone.
 pub(super) fn trace_joins(turns: &mut [Value], rows: &[crate::store::TranscriptTurn]) {
     for (turn, row) in turns.iter_mut().zip(rows) {
         if let Some(join) = &row.resegment {
-            turn["joined"] = contributors(rows, &join.group);
+            turn["joined"] = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| join.group.contains(&r.turn_id))
+                .map(|(i, r)| json!([i, r.turn_id, r.display_text, r.visible()]))
+                .collect();
         }
     }
 }
 
-/// Note where a quote was said if the joined caption showing it is not where
-/// its words came from. Repeated words give a range, and words that no single
-/// caption holds give the whole join.
+/// Record where the words quoted from a joined caption were said. Evidence
+/// from a caption of its own needs no record, also if that is joined later.
 fn place(proof: &mut Value, joined: &Value, quote: &str) {
-    let holds = |r: &&Value| {
-        [&r[1], &r[2]]
-            .iter()
-            .any(|text| text.as_str().is_some_and(|s| s.contains(quote)))
+    let Some(rows) = joined.as_array() else {
+        return;
     };
-    let rows = joined.as_array().map(Vec::as_slice).unwrap_or_default();
-    let first = rows.iter().find(holds).or(rows.first()).map(|r| &r[0]);
-    let last = rows.iter().rfind(holds).or(rows.last()).map(|r| &r[0]);
-    if let (Some(first), Some(last)) = (first, last)
-        && (*first != proof["index"] || *last != proof["index"])
-    {
-        proof["said"] = json!([first, last]);
-    } else if let Some(fields) = proof.as_object_mut() {
-        fields.remove("said");
-    }
+    let texts = |column: usize| {
+        let texts = rows.iter().map(|r| r[column].as_str().unwrap_or_default());
+        texts.collect::<Vec<_>>()
+    };
+    let Some(at) = rows.iter().position(|r| r[1] == proof["turn_id"]) else {
+        return;
+    };
+    let (first, last) = super::agent_tools::quoted_from(&texts(2), &texts(3), at, quote);
+    proof["said"] =
+        json!({"ids":[rows[first][1], rows[last][1]],"at":[rows[first][0], rows[last][0]]});
 }
 
 /// The first and last positions at which cited words can have been said. One
 /// piece of evidence follows another only if it is later either way.
 pub(super) fn said(proof: &Value) -> Option<(u64, u64)> {
     let own = proof["index"].as_u64();
-    let first = proof["said"][0].as_u64().or(own);
-    first.zip(proof["said"][1].as_u64().or(own))
+    let at = &proof["said"]["at"];
+    at[0].as_u64().or(own).zip(at[1].as_u64().or(own))
 }
 pub(super) fn follows(later: &Value, earlier: &Value) -> bool {
     said(later)
@@ -189,8 +182,9 @@ fn supersedes(turn: &Value, quote: &str, previous: &Value) -> bool {
             && turn["turn_id"].is_u64()
             && previous["turn_id"] == turn["turn_id"]
             // Another caption's words are not a new reading of this one.
-            && proof["said"].is_null()
-            && previous["said"].is_null())
+            && [&proof, previous].iter().all(|v| {
+                said(v).is_some_and(|(first, last)| first == last && v["index"] == first)
+            }))
 }
 
 fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &str) -> bool {
@@ -902,7 +896,22 @@ pub(super) fn merge(
         if !intent.is_empty() {
             item.fields.insert("intent".into(), json!(intent));
         }
-        let proof = evidence(turn, &quote);
+        let mut proof = evidence(turn, &quote);
+        // Repeating an answer after a join does not blur where it was said.
+        let same = item
+            .questions
+            .iter()
+            .filter(|q| change["intent"] == q.intent);
+        if let Some(known) = same
+            .filter_map(|q| q.answer.as_ref())
+            .find(|a| a["turn_id"] == proof["turn_id"] && a["quote"] == quote)
+            && let Some(fields) = proof.as_object_mut()
+        {
+            match known.get("said") {
+                Some(said) => fields.insert("said".into(), said.clone()),
+                None => fields.remove("said"),
+            };
+        }
         if !update_question(
             &mut item,
             resolution,
@@ -1108,7 +1117,7 @@ pub(super) fn merge(
 }
 
 fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn]) -> bool {
-    let Some(quote) = v["quote"].as_str().map(str::to_owned) else {
+    let Some(quote) = v["quote"].as_str() else {
         return true;
     };
     let index = if let Some(id) = v["turn_id"].as_u64() {
@@ -1118,7 +1127,7 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
     };
     let Some(i) = index.filter(|&i| {
         rows.get(i)
-            .is_some_and(|r| r.supports(&quote) || r.visible().contains(&quote))
+            .is_some_and(|r| r.supports(quote) || r.visible().contains(quote))
             && lines.get(i).is_some_and(|l| {
                 let (time, speaker, _) = actions::split_line(l);
                 !crate::live::muted_line(l)
@@ -1131,7 +1140,7 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
     let mut matched = rows[i]
         .parts(lines[i])
         .iter()
-        .filter(|p| p.text.contains(&quote));
+        .filter(|p| p.text.contains(quote));
     let speaker = match (matched.next(), matched.next()) {
         (Some(part), None) => part.speaker.as_str(),
         _ => actions::split_line(lines[i]).1,
@@ -1139,24 +1148,13 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
     v["turn_id"] = json!(rows[i].turn_id);
     v["index"] = json!(i);
     v["speaker"] = json!(speaker);
-    // A quote made on a joined caption can outlive the join.
-    let row = &rows[i];
-    let mut ids = row
-        .prior_groups
-        .iter()
-        .filter(|(k, _)| {
-            row.prior_evidence
-                .get(**k)
-                .is_some_and(|text| text.contains(quote.as_str()))
-        })
-        .flat_map(|(_, ids)| ids.clone())
-        .collect::<Vec<_>>();
-    if let Some(join) = &row.resegment {
-        ids.extend(&join.group);
-    } else if row.raw_text.contains(&quote) || row.display_text.contains(&quote) {
-        ids.clear();
+    // Positions move with the transcript. Where the words came from does not,
+    // whatever is joined or separated later.
+    let at = |id: &Value| rows.iter().position(|r| *id == r.turn_id);
+    let ids = &v["said"]["ids"];
+    if let Some((first, last)) = at(&ids[0]).zip(at(&ids[1])) {
+        v["said"]["at"] = json!([first, last]);
     }
-    place(v, &contributors(rows, &ids), &quote);
     true
 }
 

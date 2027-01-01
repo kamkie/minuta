@@ -327,6 +327,38 @@ pub(in crate::desktop) fn moved_quote(
     before.conserved(after).then_some(target)
 }
 
+/// The physical captions, first to last, that the words quoted from one caption
+/// of a join can come from. The joined captions show the same words in the same
+/// order, so a quote is looked for only in the stretch that its caption shows.
+/// Once corrections changed the words, it can be anywhere in the join.
+pub(in crate::desktop) fn quoted_from(
+    physical: &[&str],
+    shown: &[&str],
+    at: usize,
+    quote: &str,
+) -> (usize, usize) {
+    let body = |texts: &[&str]| Wording::from_rows(texts.iter().copied()).body;
+    let (spoken, words) = (body(physical), body(&[quote]));
+    let window = if body(shown) == spoken {
+        body(&shown[..at]).len()..body(&shown[..=at]).len()
+    } else {
+        0..spoken.len()
+    };
+    let last = physical.len().saturating_sub(1);
+    let row = |offset: usize| {
+        (0..last)
+            .find(|&i| offset < body(&physical[..=i]).len())
+            .unwrap_or(last)
+    };
+    window
+        .clone()
+        .filter(|&i| !words.is_empty() && i + words.len() <= window.end)
+        .filter(|&i| spoken.get(i..).is_some_and(|s| s.starts_with(&words)))
+        .map(|i| (row(i), row(i + words.len() - 1)))
+        .reduce(|(first, _), (_, end)| (first, end))
+        .unwrap_or((0, last))
+}
+
 fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a str) -> &'a str {
     if row.attributes(old)
         && let Some(edit) = &row.attribution
