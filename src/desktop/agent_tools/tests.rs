@@ -3570,14 +3570,62 @@ fn timeline_citations_keep_spelling_fixes_exact_beside_repeated_words() {
 }
 
 #[test]
-fn timeline_citations_reject_replaced_anchors_across_archived_readings() {
-    let mut live = aligned(&["We ordered ten", "trays of salmon"]);
+fn timeline_citations_inherit_ambiguous_anchors_when_a_join_grows() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon", "for dinner"]);
+    replace_join_anchor(
+        &mut live,
+        boundary(&[1, 2], &["We ordered ten trays of salmon"]),
+    );
+    let time = |live: &Live, quote| {
+        let sources = crate::desktop::citations::Citations::new(&live.rows);
+        let lines = live.transcript.lines().collect::<Vec<_>>();
+        sources.interval(1, quote, &lines).unwrap().label()
+    };
+    assert_eq!(time(&live, "trays"), "≈00:00");
+    let base = live.rev("transcript_rev");
+    let text = format!("{} for dinner", live.rows[0].visible());
+    let join = boundary(&[1, 3], &[&text]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[join]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(time(&live, "trays"), "≈00:00");
+    assert_eq!(time(&live, "dinner"), "00:02–00:03");
+}
+
+#[test]
+fn timeline_citations_check_archived_anchors_with_multiple_visible_rows() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon now", "and left"]);
+    replace_join_anchor(
+        &mut live,
+        boundary(
+            &[1, 2, 3],
+            &["We ordered ten trays of salmon", "now and left"],
+        ),
+    );
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    let lines = live.transcript.lines().collect::<Vec<_>>();
+    assert_eq!(
+        sources.interval(1, "trays", &lines).unwrap().label(),
+        "≈00:00"
+    );
+    assert_eq!(
+        sources.interval(2, "left", &lines).unwrap().label(),
+        "00:02–00:03"
+    );
+}
+
+fn replace_join_anchor(live: &mut Live, join: Value) {
     let rev = live.rev("transcript_rev");
-    let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
     let reply = live.call(spec::TRANSCRIPT,json!({"base_rev":rev,"ops":[join,
         {"op":"correct","turn_id":1,"heard":"ten","likely":"ten trays…","confidence":0.99,"reason":"Audio"},
         {"op":"correct","turn_id":1,"heard":"trays of","likely":"boxes of","confidence":0.99,"reason":"Audio"}]}));
     assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+}
+
+#[test]
+fn timeline_citations_reject_replaced_anchors_across_archived_readings() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon"]);
+    let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
+    replace_join_anchor(&mut live, join);
     // The correction tool trims literal overlaps. Check the same archive
     // without the ellipsis too, as after a direct edit of the joined row.
     let mut plain = live.rows.clone();

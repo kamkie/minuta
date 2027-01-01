@@ -313,24 +313,36 @@ impl Wording {
         edges.windows(2).map(|p| &self.body[p[0]..p[1]]).collect()
     }
 
-    fn corrected_cuts(&self, shown: &Self, target: &TranscriptTurn) -> Vec<Option<usize>> {
+    fn corrected_cuts(&self, shown: &Self, group: &[&TranscriptTurn]) -> Vec<Option<usize>> {
         let before = self.token_edges();
         let after = shown.token_edges();
         let old = self.tokens(&before);
         let new = shown.tokens(&after);
-        // Only a complete join has archived readings of the entire group.
+        // A later join can hide the row that recorded an edit. Check every
+        // member's history, keeping each reading in the same token coordinates
+        // as the current group. Rows outside an earlier join still contributed
+        // their physical wording, and visible siblings supply the other cuts.
         let mut history = Vec::new();
-        if shown.cuts.len() == 1
-            && let Some(segment) = &target.resegment
-        {
-            for (&index, group) in &target.prior_groups {
-                if *group != segment.group {
+        for row in group {
+            for (&index, ids) in &row.prior_groups {
+                if !group
+                    .windows(2)
+                    .any(|pair| ids.contains(&pair[0].turn_id) && ids.contains(&pair[1].turn_id))
+                {
                     continue;
                 }
-                let Some(text) = target.prior_evidence.get(index) else {
+                let Some(text) = row.prior_evidence.get(index) else {
                     return vec![None; self.cuts.len()];
                 };
-                history.push(Self::from_rows(std::iter::once(text.as_str())));
+                history.push(Self::from_rows(group.iter().map(|member| {
+                    if member.turn_id == row.turn_id {
+                        text.as_str()
+                    } else if ids.contains(&member.turn_id) {
+                        member.visible()
+                    } else {
+                        member.display_text.as_str()
+                    }
+                })));
             }
         }
         let mut readings = vec![old];
@@ -495,7 +507,7 @@ pub(in crate::desktop) fn quote_sources(
     let cuts = if physical.body == shown.body {
         physical.cuts.into_iter().map(Some).collect()
     } else {
-        physical.corrected_cuts(&shown, target)
+        physical.corrected_cuts(&shown, group)
     };
     // An uncertain boundary elsewhere need not obscure the two edges
     // of this excerpt. Each endpoint must be inside a known pair of cuts.
