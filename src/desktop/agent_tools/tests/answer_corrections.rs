@@ -376,6 +376,52 @@ fn unchanged_spaceless_prefixes_and_suffixes_still_support_quotes() {
 }
 
 #[test]
+fn a_now_unique_number_keeps_both_physical_anchors_after_reload() {
+    for (first, replacement, bare) in [
+        ("15 chairs", "50 chairs", "60"),
+        ("15 tables", "60 tables", "50"),
+    ] {
+        let mut live = meeting("We have 15 chairs and 15 tables.");
+        assert_eq!(edit(&mut live, first, replacement)["status"], "ok");
+        assert_eq!(edit(&mut live, "15", bare)["status"], "ok");
+        assert_eq!(
+            live.rows[1].display_text,
+            "We have 50 chairs and 60 tables."
+        );
+        check_reloaded_answer(&mut live, "60 tables", "15 tables");
+        check_reloaded_answer(&mut live, "50 chairs", "15 chairs");
+        assert_eq!(edit(&mut live, "60", "65")["status"], "ok");
+        check_reloaded_answer(&mut live, "65 tables", "15 tables");
+        check_reloaded_answer(&mut live, "50 chairs", "15 chairs");
+    }
+}
+
+#[test]
+fn a_repeated_number_can_use_unchanged_context_on_its_left() {
+    let mut live = meeting("Chairs 15 and tables 15.");
+    assert_eq!(edit(&mut live, "Chairs 15", "Chairs 50")["status"], "ok");
+    assert_eq!(edit(&mut live, "15", "60")["status"], "ok");
+    check_reloaded_answer(&mut live, "tables 60", "tables 15");
+    check_reloaded_answer(&mut live, "Chairs 50", "Chairs 15");
+}
+
+#[test]
+fn a_repeated_number_cannot_take_context_from_a_neighboring_edit() {
+    let mut live = meeting("15 chairs and 15 chairs.");
+    assert_eq!(
+        edit(&mut live, "chairs and 15", "chairs and 60")["status"],
+        "ok"
+    );
+    assert_eq!(edit(&mut live, "15", "50")["status"], "ok");
+    assert_eq!(live.rows[1].display_text, "50 chairs and 60 chairs.");
+    for quote in ["50 chairs", "60 chairs"] {
+        let reply = live.board(json!([answer(quote)]));
+        assert_eq!(reply["results"][0]["code"], "quote_not_found", "{reply}");
+        assert!(live.topics.topics[0].questions[0].pending());
+    }
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
