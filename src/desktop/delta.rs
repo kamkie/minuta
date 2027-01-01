@@ -25,6 +25,19 @@ enum HintRetry {
     },
 }
 
+impl HintRetry {
+    fn for_run(run: &hints::HintRun) -> Self {
+        if run.requested && !run.voice_handled {
+            Self::Requested {
+                voice: run.voice_request.clone(),
+                priority: run.priority.clone(),
+            }
+        } else {
+            Self::Automatic
+        }
+    }
+}
+
 struct PendingRetry {
     // A turn already underway when the edit landed has the old caption.
     after_request: u64,
@@ -56,6 +69,16 @@ pub(super) struct DeltaLive {
 }
 
 impl DeltaLive {
+    pub(super) fn steer_retries(&mut self, run: &hints::HintRun) {
+        // A steer keeps the same request ID and the original source snapshot.
+        // Replace the guidance even for cards already released by the reader.
+        for id in &run.corrected_previews {
+            if let Some(pending) = self.retries.get_mut(id) {
+                pending.retry = HintRetry::for_run(run);
+            }
+        }
+    }
+
     fn defer_retry(
         &mut self,
         h: &Hint,
@@ -66,9 +89,12 @@ impl DeltaLive {
         let pending = self.retries.entry(h.hint_id).or_insert(PendingRetry {
             after_request,
             released: false,
-            retry,
+            retry: HintRetry::Automatic,
             changed: Default::default(),
         });
+        if matches!(retry, HintRetry::Requested { .. }) {
+            pending.retry = retry;
+        }
         pending.after_request = after_request;
         pending.changed.extend(
             h.source_turn_ids
@@ -734,10 +760,7 @@ impl Desktop {
             return;
         }
         let retry = if run.requested && run.timing.shown == 0 && !run.voice_handled {
-            HintRetry::Requested {
-                voice: run.voice_request.clone(),
-                priority: run.priority.clone(),
-            }
+            HintRetry::for_run(run)
         } else if self.prefs.automatic {
             HintRetry::Automatic
         } else {
@@ -822,14 +845,7 @@ impl Desktop {
                 let eligible = live || preview.is_some();
                 let retry = if let Some(run) = preview {
                     run.corrected_previews.insert(h.hint_id);
-                    if run.requested && !run.voice_handled {
-                        HintRetry::Requested {
-                            voice: run.voice_request.clone(),
-                            priority: run.priority.clone(),
-                        }
-                    } else {
-                        HintRetry::Automatic
-                    }
+                    HintRetry::for_run(run)
                 } else if live && h.requested {
                     // A saved card retains only the fact it was requested.
                     HintRetry::Requested {
