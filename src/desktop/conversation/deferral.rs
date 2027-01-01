@@ -158,16 +158,16 @@ pub(in crate::desktop) fn record(topic: &mut Topic, proof: &Value, added: bool) 
 // The destination may be open or covered even though the moved follow-up
 // is still shared. Settling one question cannot consume the other task.
 pub(super) fn shared_target(topic: &Topic, change: &Value, text: &str, proof: &Value) -> bool {
-    if !topic.related.iter().any(|h| !h.folded_tasks.is_empty()) {
-        return false;
-    }
-    let Some(i) = crate::desktop::board::target(
+    let target = crate::desktop::board::target(
         &topic.related,
         &field(change, "replaces_id", 64),
         &field(change, "replaces", 480),
         text,
-    ) else {
-        return false;
+    );
+    let i = match target {
+        Err(_) => return true,
+        Ok(None) => return false,
+        Ok(Some(i)) => i,
     };
     let h = &topic.related[i];
     !h.folded_tasks.is_empty()

@@ -601,14 +601,26 @@ pub(super) fn merge(
         }
         let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
         let valid_fact_kind = change["kind"].is_null() || kind.is_some();
+        // A new question in this delta may have reopened a deferred topic.
+        // Keep checking its earlier commitments against the actual answer,
+        // while allowing the new pending question to progress independently.
+        let was_deferred = old.is_some_and(|t| matches!(t.status, TopicStatus::Deferred));
         let automatic = current.map(|i| &state.topics[i]).filter(|item| {
-            matches!(item.status, TopicStatus::Covered | TopicStatus::Deferred)
+            let reopened = was_deferred
+                && open(item)
+                && current.is_some_and(|i| updated.contains(&i))
+                && (change["state"].as_str().is_none_or(str::is_empty)
+                    || item
+                        .questions
+                        .iter()
+                        .any(|q| change["intent"] == q.intent && q.state == AnswerState::Deferred));
+            (reopened || matches!(item.status, TopicStatus::Covered | TopicStatus::Deferred))
                 && item.fields.get("manual") == Some(&Value::Bool(false))
                 && valid_fact_kind
                 && !matches!(kind, Some(Kind::Question | Kind::Deferred))
                 && change["state"] != "deferred"
         });
-        let deferred = automatic.filter(|item| matches!(item.status, TopicStatus::Deferred));
+        let deferred = automatic.filter(|item| !matches!(item.status, TopicStatus::Covered));
         let revised_answer = matches!(change["state"].as_str(), Some("answered" | "negative"))
             && automatic.is_some_and(|item| {
                 item.questions.iter().any(|q| {
@@ -643,8 +655,7 @@ pub(super) fn merge(
                 })
             });
         let supplement = !revised_answer && !text.is_empty() && automatic.is_some();
-        let parked =
-            deferred.is_some() || old.is_some_and(|t| matches!(t.status, TopicStatus::Deferred));
+        let parked = deferred.is_some() || was_deferred;
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
         if let Some(i) = current {
@@ -933,6 +944,7 @@ pub(super) fn merge(
             ));
         }
         let previous_count = item.related.len();
+        let mut metadata_only = false;
         if attach && let Some(turn_id) = turn["turn_id"].as_u64() {
             let detail = |key| {
                 if kind == Kind::Action {
@@ -969,6 +981,17 @@ pub(super) fn merge(
                 .map(|h| h.entry_id.clone())
                 .or(follow_up)
                 .unwrap_or_default();
+            // An ID-directed metadata edit on an already separated action
+            // does not propose a new pairing with its sibling's citation.
+            metadata_only = kind == Kind::Action
+                && !entry_id.is_empty()
+                && item.related.iter().any(|h| {
+                    h.entry_id == entry_id
+                        && h.kind == kind
+                        && h.turn_id == turn_id
+                        && h.quote == quote
+                        && h.text == text
+                });
             super::board::attach(
                 &mut item,
                 Highlight {
@@ -999,7 +1022,7 @@ pub(super) fn merge(
             );
         }
         let new_action = kind == Kind::Action && item.related.len() > previous_count;
-        if status == "deferred" || kind == Kind::Action && attach {
+        if status == "deferred" || kind == Kind::Action && attach && !metadata_only {
             deferral::record(&mut item, &proof, new_action);
         }
         if !item.questions.iter().any(SpokenQuestion::pending) {

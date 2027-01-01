@@ -70,14 +70,44 @@ fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     0
 }
 
-pub(super) fn target(rows: &[Highlight], id: &str, replaces: &str, text: &str) -> Option<usize> {
-    rows.iter()
-        .position(|old| !id.is_empty() && old.entry_id == id)
-        .or_else(|| rows.iter().position(|old| old.text == replaces))
-        .or_else(|| {
+pub(super) struct Ambiguous;
+
+// An ambiguous reference must not fall through to a weaker match or insert
+// a new entry. Independent actions can have identical text after Undo.
+pub(super) fn target(
+    rows: &[Highlight],
+    id: &str,
+    replaces: &str,
+    text: &str,
+) -> Result<Option<usize>, Ambiguous> {
+    if !id.is_empty()
+        && let Some(i) = rows.iter().position(|old| old.entry_id == id)
+    {
+        return Ok(Some(i));
+    }
+    fn unique(mut matches: impl Iterator<Item = usize>) -> Result<Option<usize>, Ambiguous> {
+        let first = matches.next();
+        if matches.next().is_some() {
+            Err(Ambiguous)
+        } else {
+            Ok(first)
+        }
+    }
+    if !replaces.is_empty()
+        && let Some(i) = unique(
             rows.iter()
-                .position(|old| hint_key(&old.text) == hint_key(text))
-        })
+                .enumerate()
+                .filter_map(|(i, h)| (h.text == replaces).then_some(i)),
+        )?
+    {
+        return Ok(Some(i));
+    }
+    let key = hint_key(text);
+    unique(
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, h)| (hint_key(&h.text) == key).then_some(i)),
+    )
 }
 
 pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
@@ -85,7 +115,9 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     h.topic.clear();
     h.subject.clear();
     let rows = &mut topic.related;
-    let target = target(rows, &h.entry_id, &replaces, &h.text);
+    let Ok(target) = target(rows, &h.entry_id, &replaces, &h.text) else {
+        return;
+    };
     if let Some(i) = target {
         h.entry_id.clone_from(&rows[i].entry_id);
         if h.kind == super::store::Kind::Action && h.intent.is_empty() {

@@ -1,5 +1,7 @@
 use super::*;
 
+mod repeated;
+
 fn send_policy(a: &str) -> Value {
     json!({"id":a,"kind":"action","turn_id":6,"quote":"Policy renewed.","text":"Send the policy."})
 }

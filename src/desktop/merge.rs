@@ -169,6 +169,9 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         .get("next_entry")
         .and_then(Value::as_u64)
         .unwrap_or_default();
+    // Each original destination action can absorb one source action. Rows
+    // copied during this merge must come back as separate entries on Undo.
+    let mut available = vec![true; dest.related.len()];
     for (i, h) in source.related.iter().enumerate() {
         // Questions can fold across turns. Keep one board entry and journal
         // both its destination ID and the original question that owned it.
@@ -185,8 +188,11 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             asking_turns.push((h, other.entry_id.clone()));
             continue;
         }
-        if let Some((index, other)) = dest.related.iter().enumerate().find(|(_, other)| {
-            other.turn_id == h.turn_id && other.kind == h.kind && other.text == h.text
+        if let Some((index, other)) = dest.related.iter().enumerate().find(|(index, other)| {
+            other.turn_id == h.turn_id
+                && other.kind == h.kind
+                && other.text == h.text
+                && (h.kind != store::Kind::Action || available.get(*index) == Some(&true))
         }) {
             renamed.insert(h.entry_id.clone(), other.entry_id.clone());
             if !other.entry_id.is_empty() {
@@ -198,6 +204,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             // Keep each question's original task ID. The shared row can
             // sustain both links, but neither owner may replace it alone.
             if h.kind == store::Kind::Action {
+                available[index] = false;
                 let owners = &mut dest.related[index].folded_tasks;
                 owners.push(tasks::task_id(&source, h, i));
                 owners.extend_from_slice(&h.folded_tasks);
@@ -368,7 +375,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         board.memory["merges"] = json!([]);
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
-        "answer_fields":answer_fields,"folded_questions":folded_questions,
+        "answer_fields":answer_fields,"folded_questions":folded_questions,"adopted_follow_ups":{},
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,"shared":shared,"prior":prior,
         "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"status":old_status,"progress":old_progress
     }));
@@ -433,6 +440,37 @@ fn unmerge_split_action(
         topic.fields.entry("task_origins").or_insert(json!({}))[&copy.entry_id] = json!(task);
         topic.related.push(copy);
         break;
+    }
+}
+
+// A folded question can hide a source link. Keep a chain of verified
+// caption edits for that task so Undo can distinguish them from new proof.
+pub(super) fn reanchor_action(memory: &mut Value, topic: &Topic, index: usize, old: &str) {
+    let action = &topic.related[index];
+    let id = tasks::task_id(topic, action, index);
+    for entry in memory
+        .get_mut("merges")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for task in std::iter::once(&id).chain(&action.folded_tasks) {
+            if !entry["source"]["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|q| q["follow_up"] == *task)
+            {
+                continue;
+            }
+            let prior = &entry["reanchors"][task];
+            let start = if prior[1] == old {
+                prior[0].as_str().unwrap_or(old)
+            } else {
+                old
+            };
+            entry["reanchors"][task] = json!([start, action.quote]);
+        }
     }
 }
 
@@ -510,13 +548,16 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             if let Some(n) = key[0].as_u64().map(|n| n as usize)
                 && let Some(original) = source.related.get(n)
             {
+                let task = tasks::task_id(&source, original, n);
+                let reanchor = &entry["reanchors"][&task];
                 if fact.text != original.text
                     || fact.turn_id != original.turn_id
                     || fact.quote != original.quote
+                        && !(reanchor[0] == original.quote && reanchor[1] == fact.quote)
                     || fact.kind != original.kind
                 {
                     if original.kind == store::Kind::Action {
-                        changed_tasks.insert(tasks::task_id(&source, original, n));
+                        changed_tasks.insert(task);
                         changed_tasks.extend(original.folded_tasks.iter().cloned());
                     }
                     source.fields.remove("summary");
@@ -581,8 +622,17 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                         .get(task)
                         .is_some_and(|row| folded_tasks.get(id) == Some(row))
             };
+            // Older Agent joins adopted a settled source into a pending
+            // destination without recording it. Desktop merges instead
+            // recorded untracked hints and left the destination alone.
+            let legacy_adoption = entry["adopted_follow_ups"].is_null()
+                && entry["unrecorded"].is_null()
+                && before.pending()
+                && !source.questions[i].pending()
+                && !current.pending();
             let was_linked = before.follow_up.as_ref().is_some_and(same_task)
-                || entry["adopted_follow_ups"][&source.questions[i].question_id] == *task;
+                || entry["adopted_follow_ups"][&source.questions[i].question_id] == *task
+                || legacy_adoption;
             let still_linked = current.follow_up.as_ref().is_some_and(same_task);
             if withdrawn || !still_linked && (was_linked || changed_tasks.contains(task)) {
                 source.questions[i].follow_up = None;

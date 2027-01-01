@@ -591,11 +591,11 @@ pub(super) fn apply(
             }
             let mut change = json!({"id":id,"kind":kind,"text":text,"turn_id":turn_id,"quote":quote,
                 "owner":owner,"deadline":deadline});
-            if let Some(entry) = replaces_entry_id
+            let requested = replaces_entry_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(entry) = requested {
                 let item = &board.topics[at];
                 let old = item
                     .related
@@ -607,13 +607,22 @@ pub(super) fn apply(
                     change["summary"] = json!("");
                 }
                 change["replaces_id"] = json!(entry);
+            } else if crate::desktop::board::target(&board.topics[at].related, "", "", &text)
+                .is_err()
+            {
+                return Err(rejected());
             }
             propose(m, board, turns, change);
             let item = &mut board.topics[at];
             let entry = item
                 .related
                 .iter()
-                .find(|h| h.turn_id == turn_id && h.text == text && h.quote == quote)
+                .find(|h| {
+                    requested.is_none_or(|id| h.entry_id == id)
+                        && h.turn_id == turn_id
+                        && h.text == text
+                        && h.quote == quote
+                })
                 .map(|h| h.entry_id.clone())
                 .ok_or_else(rejected)?;
             anchor(item, kind, turn, quote);
@@ -828,6 +837,7 @@ pub(super) fn apply(
                         }
                         fact.quote = quote.to_owned();
                         if reanchor && fact.kind == Kind::Action {
+                            merge::reanchor_action(&mut board.memory, item, n, &old);
                             conversation::deferral::record(
                                 item,
                                 &conversation::evidence(turn, quote),
