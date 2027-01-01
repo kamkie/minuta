@@ -156,12 +156,18 @@ fn show(m: &mut Meeting, item: Value, out: &mut super::Outcome) -> Op {
     decision.index = proposed;
     let (selected, reason, at) = (decision.selected(), decision.reason, decision.history);
     // Leave a card in place while the user is reading it.
-    let displaced = m.hold
-        && m.hints.iter().filter(|h| !h.hidden).any(|h| {
-            !live
+    let mut displaced = false;
+    if m.hold {
+        for h in m.hints.iter().filter(|h| !h.hidden) {
+            if !live
                 .iter()
                 .any(|n| n.hint_id == h.hint_id && !n.hidden && n.text == h.text)
-        });
+            {
+                displaced = true;
+                out.blocked_hints.push(h.hint_id);
+            }
+        }
+    }
     if displaced {
         decision.reason = "reading";
     }

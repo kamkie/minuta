@@ -70,14 +70,23 @@ impl DeltaLive {
         self.retries.remove(&id);
     }
 
-    fn published_hints(&mut self, request: u64, requested: bool, shown: &[usize], cards: &[Hint]) {
-        // A newer explicit request takes precedence. Passive suggestions
-        // can only answer an explicit request for the same card or caption.
+    fn published_hints(
+        &mut self,
+        request: u64,
+        requested: bool,
+        out: &agent_tools::Outcome,
+        cards: &[Hint],
+    ) {
+        // A newer explicit request takes precedence unless the reply tried
+        // to replace this card and the reader blocked it. In that case, as
+        // for passive suggestions, check what the whole batch actually saved.
         self.retries.retain(|id, pending| {
             if pending.after_request >= request {
                 return true;
             }
-            if requested || matches!(pending.retry, HintRetry::Automatic) {
+            if !out.blocked_hints.contains(id)
+                && (requested || matches!(pending.retry, HintRetry::Automatic))
+            {
                 return false;
             }
             let Some(old) = cards.iter().find(|h| h.hint_id == *id) else {
@@ -85,7 +94,7 @@ impl DeltaLive {
             };
             !cards
                 .iter()
-                .filter(|h| shown.contains(&h.hint_id))
+                .filter(|h| out.shown_hints.contains(&h.hint_id))
                 .any(|h| {
                     hints::same(old, h)
                         || old
@@ -467,9 +476,6 @@ impl Desktop {
                 self.hints = previous;
                 return self.unsaved(error, cx);
             }
-            if !out.undo_status.is_empty() {
-                self.session.undo_topic = Some(TopicUndo::Status(out.undo_status));
-            }
             if let Some(delta) = &mut self.session.drafts.delta {
                 delta.queued.extend(queued);
                 // This save is durable even if the rest of the turn fails.
@@ -478,13 +484,11 @@ impl Desktop {
                     && let Some(tag) = self.session.active.get("memory")
                     && let Some(run) = &run
                 {
-                    delta.published_hints(
-                        tag.request_id,
-                        run.requested,
-                        &out.shown_hints,
-                        &self.hints,
-                    );
+                    delta.published_hints(tag.request_id, run.requested, &out, &self.hints);
                 }
+            }
+            if !out.undo_status.is_empty() {
+                self.session.undo_topic = Some(TopicUndo::Status(out.undo_status));
             }
         }
         // Ranking state follows the cards, so a failed save can be retried.

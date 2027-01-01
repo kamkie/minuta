@@ -821,6 +821,20 @@ fn saved_hint_satisfies_a_request_even_when_the_turn_later_fails(
     }
 }
 
+#[gpui_kit::test]
+fn mixed_reply_keeps_a_blocked_preview_retry_in_either_order(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["blocked_first", "blocked_last", "later_supplied"] {
+        superseding_request(cx, true, case);
+    }
+}
+
+#[gpui_kit::test]
+fn mixed_reply_keeps_a_blocked_saved_retry_in_either_order(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["blocked_first", "blocked_last", "later_supplied"] {
+        superseding_request(cx, false, case);
+    }
+}
+
 fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &'static str) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
@@ -828,9 +842,16 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
     let (ready, received) = tokio::sync::watch::channel(false);
     let (finish, done) = tokio::sync::oneshot::channel();
     let passive = matches!(case, "automatic" | "unrelated");
+    let mixed = matches!(case, "blocked_first" | "blocked_last" | "later_supplied");
     let retry = matches!(
         case,
-        "reading" | "silent" | "unsaved" | "unrelated" | "interrupted"
+        "reading"
+            | "silent"
+            | "unsaved"
+            | "unrelated"
+            | "interrupted"
+            | "blocked_first"
+            | "blocked_last"
     );
     let script = f.rt.spawn(async move {
         server.persist().await;
@@ -857,9 +878,17 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
             assert_eq!(guidance["priority_topic_id"], "item-1");
             new["hint_ops"][0]["topic_id"] = json!("item-1");
         }
-        if case == "automatic" {
-            new = card("Confirm space for 14 trays", json!([1]));
-            new["hint_ops"][0]["intent"] = json!("capacity");
+        let mut relevant = card("Confirm space for 14 trays", json!([1]));
+        relevant["hint_ops"][0]["intent"] = json!("capacity");
+        if mixed {
+            let blocked = card("Ask about the 14 trays", json!([1]))["hint_ops"][0].take();
+            let ops = new["hint_ops"].as_array_mut().unwrap();
+            ops.insert(usize::from(case == "blocked_last"),blocked);
+            if case == "later_supplied" {
+                ops.push(relevant["hint_ops"][0].take());
+            }
+        } else if case == "automatic" {
+            new = relevant;
         } else if case == "reading" {
             new = card("Ask about the 14 trays", json!([1]));
         } else if matches!(case,"silent"|"unsaved") {
@@ -966,7 +995,7 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
         if case == "failed_after_save" {
             assert!(v.session.failed.contains(&"memory"));
         }
-        if case == "reading" {
+        if case == "reading" || mixed {
             assert_eq!(
                 v.session
                     .drafts
@@ -992,7 +1021,9 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
     });
     f.until(cx, idle);
     act(&f, cx, |v, _, _| {
-        let expected: &[&str] = if case == "unrelated" {
+        let expected: &[&str] = if case == "later_supplied" {
+            &["Confirm the rice supplier", "Confirm space for 14 trays"]
+        } else if case == "unrelated" || mixed {
             &["Confirm the rice supplier", "Can they deliver 14 trays?"]
         } else if case == "automatic" {
             &["Confirm space for 14 trays"]

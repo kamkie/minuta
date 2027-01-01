@@ -207,6 +207,8 @@ pub(super) struct Outcome {
     pub board: bool,
     /// Cards actually selected by this call, including queued cards.
     pub shown_hints: Vec<usize>,
+    /// Old cards the user was reading when an update tried to replace them.
+    pub blocked_hints: Vec<usize>,
     pub undo_status: Vec<crate::store::Topic>,
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
