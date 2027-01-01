@@ -299,6 +299,7 @@ impl Desktop {
         self.ui.no_hints = false;
         if let Some(current) = self.hints.iter_mut().find(|v| v.record == Some(i)) {
             h.hint_id = current.hint_id;
+            h.requested = current.requested;
             *current = h;
         } else {
             self.hints.push(h);

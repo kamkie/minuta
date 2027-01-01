@@ -650,26 +650,41 @@ fn command_reshow_preserves_an_existing_hint_request(cx: &mut gpui_kit::TestAppC
     command_card(cx, "reshow");
 }
 
+#[gpui_kit::test]
+fn private_rewording_preserves_the_original_hint_request(cx: &mut gpui_kit::TestAppContext) {
+    command_card(cx, "reword");
+}
+
+#[gpui_kit::test]
+fn promotion_preserves_whether_the_card_was_requested(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["promote_incidental", "promote_requested"] {
+        command_card(cx, case);
+    }
+}
+
 fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     use crate::desktop::talk::Destination;
     const PRIVATE: &str = "Check delivery for my private plan";
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
-    let retry = case != "incidental";
+    let retry = !matches!(case, "incidental" | "promote_incidental");
+    let existing = matches!(case, "reshow" | "reword");
+    let wording = if case == "reword" {
+        "Confirm delivery of 40 trays"
+    } else {
+        "Can they deliver 40 trays?"
+    };
     let script = f.rt.spawn(async move {
         server.persist().await;
         server.begin("warmup").await;
         let mut fields = card("Can they deliver 40 trays?", json!([1]));
-        let first = if case == "reshow" {
-            fields.clone()
-        } else {
-            json!({})
-        };
+        let first = if existing { fields.clone() } else { json!({}) };
         server.answer("warmup", &update(first), 100).await;
         let p = server.begin("command").await;
         assert!(message(&p).contains(PRIVATE));
         fields["board_ops"] = json!([]);
-        fields["hint_ops"][0]["requested"] = json!(case == "requested");
+        fields["hint_ops"][0]["requested"] = json!(retry && !existing);
+        fields["hint_ops"][0]["text"] = json!(wording);
         fields["hint_ops"][0]["why"] = json!("New explanation");
         fields["answer"] = json!("Done.");
         server.answer("command", &update(fields), 200).await;
@@ -687,7 +702,7 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     });
     spin(&f);
     act(&f, cx, |v, _, _| v.prefs.automatic = false);
-    if case == "reshow" {
+    if existing {
         update_hint(&f, cx);
     } else {
         update_now(&f, cx);
@@ -706,9 +721,20 @@ fn command_card(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     });
     f.until(cx, idle);
     act(&f, cx, |v, w, cx| {
-        assert_eq!(visible(v), ["Can they deliver 40 trays?"], "{case}");
+        assert_eq!(visible(v), [wording], "{case}");
         assert_eq!(v.hints[0].why, "New explanation");
-        assert_eq!(v.topics.memory["history"].as_array().unwrap().len(), 1);
+        let rows = v.topics.memory["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 1 + usize::from(case == "reword"));
+        if case == "reword" {
+            assert_eq!(rows[1]["previous"], 0);
+        }
+        if matches!(case, "promote_requested" | "promote_incidental") {
+            v.hints[0].remaining = Duration::ZERO;
+            v.automate(Duration::ZERO, w, cx);
+            assert!(visible(v).is_empty());
+            v.click(A::Promote(0), w, cx);
+            assert_eq!(visible(v), [wording]);
+        }
         correct_caption(v, cx, 1, "40", "14", false);
         assert!(visible(v).is_empty());
         v.automate(Duration::ZERO, w, cx);
