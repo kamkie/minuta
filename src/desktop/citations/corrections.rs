@@ -150,7 +150,7 @@ pub(in crate::desktop) fn compose_edits(
     let start = row.display_text.find(&edit.heard)?;
     let end = start + edit.heard.len();
     let first = spans.partition_point(|s| s.shown.end <= start);
-    let after = spans.partition_point(|s| s.shown.start < end);
+    let mut after = spans.partition_point(|s| s.shown.start < end);
     let overlaps = &spans[first..after];
     let left = overlaps.first().map_or(start, |s| start.min(s.shown.start));
     let right = overlaps.last().map_or(end, |s| end.max(s.shown.end));
@@ -168,9 +168,25 @@ pub(in crate::desktop) fn compose_edits(
         let hi = spans[after..]
             .first()
             .map_or(row.raw_text.len(), |s| s.raw.start);
-        let range = distinguish(&row.raw_text, a..b, lo..hi)?;
-        let from = left.checked_sub(a - range.start)?;
-        let to = new_end + (range.end - b);
+        let range = if let Some(range) = distinguish(&row.raw_text, a..b, lo..hi) {
+            range
+        } else {
+            // A tight gap cannot distinguish this occurrence on its own.
+            // Absorb just the nearer unique component and retain all others.
+            let prev = spans[..first].last();
+            let next = spans.get(after);
+            if let Some(prev) = prev
+                && next.is_none_or(|next| a - prev.raw.start <= next.raw.end - b)
+            {
+                parts.pop();
+                prev.raw.start..b
+            } else {
+                after += 1;
+                a..next?.raw.end
+            }
+        };
+        let from = translate(range.start, &spans, false)?;
+        let to = translate(range.end, &spans, false)? - edit.heard.len() + edit.likely.len();
         parts.push(Correction {
             heard: row.raw_text.get(range)?.into(),
             likely: display.get(from..to)?.into(),

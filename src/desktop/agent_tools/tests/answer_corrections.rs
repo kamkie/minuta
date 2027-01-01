@@ -626,6 +626,29 @@ fn adjacent_rewrites_cannot_borrow_the_displaced_original_passage() {
 }
 
 #[test]
+fn a_tight_gap_does_not_discard_an_independent_name_edit() {
+    for (heard, likely, remaining) in [
+        ("chairs and 15", "chairs and 60", "50"),
+        ("15 chairs and", "50 chairs and", "60"),
+    ] {
+        let mut live = meeting("15 chairs and 15 chairs on Friday for Ben.");
+        assert_eq!(edit(&mut live, "Ben", "Beth")["status"], "ok");
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        assert_eq!(edit(&mut live, "15", remaining)["status"], "ok");
+        assert_eq!(
+            live.rows[1].visible(),
+            "50 chairs and 60 chairs on Friday for Beth."
+        );
+        for quote in ["50", "60", "50 chairs", "60 chairs"] {
+            let reply = live.board(json!([answer(quote)]));
+            assert_eq!(reply["results"][0]["code"], "quote_not_found", "{reply}");
+        }
+        check_reloaded_answer(&mut live, "for Beth", "for Ben");
+        check_reloaded_answer(&mut live, "on Friday", "on Friday");
+    }
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
