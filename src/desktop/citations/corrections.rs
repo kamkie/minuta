@@ -198,6 +198,15 @@ fn unique_cut(before: &str, after: &str, left: &str, right: &str) -> bool {
         .all(|(i, (a, b))| i == cut || a + b > cost)
 }
 
+// An adjacent swap outside the quote leaves its boundary intact. Ordinary
+// edit distance ties this with deleting and reinserting one character.
+fn swapped(mut a: impl Iterator<Item = char>, mut b: impl Iterator<Item = char>) -> bool {
+    let (Some(x), Some(y)) = (a.next(), a.next()) else {
+        return false;
+    };
+    b.next() == Some(y) && b.next() == Some(x) && a.eq(b)
+}
+
 // Compare the exact words touched by a quote, including context between
 // two substitutions. A byte offset can shift even when the words did not.
 fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
@@ -242,27 +251,49 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
         if !unique(&edit.heard, text) || !unique(&edit.likely, text) {
             return false;
         }
-        // Even a shared prefix or suffix can stop inside a longer number
-        // in a spaceless script. Check the attached letters at both ends.
+        // A shared edge may sit beside a substitution in spaceless text.
+        // Require the cut to map uniquely both ways. A deletion attached
+        // to the excerpt (e.g. a shortened number) leaves two possible cuts.
         let preceding = |s: &str| s.chars().next_back().filter(|c| c.is_alphanumeric());
         let following = |s: &str| s.chars().next().filter(|c| c.is_alphanumeric());
         let (prev, next) = (preceding(left), following(right));
-        if preceding(before) != prev || following(after) != next {
-            return false;
-        }
-        before == left
-            || after == right
-            || (prev.is_some()
-                && next.is_some()
-                && edit.heard.chars().count() <= 600
+        let reversible = |a: &str, b: &str, c: &str, d: &str| {
+            edit.heard.chars().count() <= 600
                 && edit.likely.chars().count() <= 600
-                // Removing the excerpt prevents a long moved phrase from
-                // dominating the alignment. Then require both ends to agree
-                // in the complete readings too, even with repeated neighbors.
-                && unique_cut(before, after, left, right)
-                && unique_cut(left, right, before, after)
-                && unique_cut(before, &edit.heard[at..], left, &edit.likely[start..])
-                && unique_cut(&edit.heard[..at + text.len()], after, &edit.likely[..end], right))
+                && unique_cut(a, b, c, d)
+                && unique_cut(c, d, a, b)
+        };
+        if before == left {
+            let prefix = &edit.heard[..at + text.len()];
+            return following(after) == next
+                || (following(after).is_some()
+                    && next.is_some()
+                    && (swapped(after.chars(), right.chars())
+                        || reversible(prefix, after, prefix, right)));
+        }
+        if after == right {
+            let suffix = &edit.heard[at..];
+            return preceding(before) == prev
+                || (preceding(before).is_some()
+                    && prev.is_some()
+                    && (swapped(before.chars().rev(), left.chars().rev())
+                        || reversible(before, suffix, left, suffix)));
+        }
+        // Removing the excerpt prevents a long moved phrase from
+        // dominating the alignment. Then require both ends to agree
+        // in the complete readings too, even with repeated neighbors.
+        preceding(before) == prev
+            && following(after) == next
+            && prev.is_some()
+            && next.is_some()
+            && reversible(before, after, left, right)
+            && unique_cut(before, &edit.heard[at..], left, &edit.likely[start..])
+            && unique_cut(
+                &edit.heard[..at + text.len()],
+                after,
+                &edit.likely[..end],
+                right,
+            )
     })
 }
 

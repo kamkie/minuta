@@ -878,6 +878,37 @@ fn check_legacy_repetition(likely: &str) {
 }
 
 #[test]
+fn spaceless_substitutions_keep_the_unchanged_suffix() {
+    for (heard, likely, quote) in [
+        ("十二月", "二月", "二月"),
+        ("十五把", "五把", "五把"),
+        ("我们需要十五把椅子", "我们需要五把椅子", "五把椅子"),
+        ("150", "50", "50"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_ambiguous_across_reload(&mut live, quote);
+    }
+    let mut live = meeting("我们买椅子");
+    assert_eq!(edit(&mut live, "我们买椅子", "我们租椅子")["status"], "ok");
+    check_reloaded_answer(&mut live, "椅子", "椅子");
+}
+
+#[test]
+fn spaceless_transpositions_keep_the_unchanged_edges() {
+    for (heard, likely, quote) in [
+        ("我们需要十五把椅子", "我们需要五十把椅子", "我们需要"),
+        ("我们需要十五把椅子", "我们需要五十把椅子", "把椅子"),
+        ("椅子十五把", "椅子五十把", "椅子"),
+        ("星期五给小明十五把", "星期五给小明五十把", "星期五给小明"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_reloaded_answer(&mut live, quote, quote);
+    }
+}
+
+#[test]
 fn a_shared_suffix_cannot_hide_a_shortened_spaceless_number() {
     let mut live = meeting("我们需要十五把椅子。");
     assert_eq!(
