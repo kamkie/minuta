@@ -356,8 +356,10 @@ fn corrected_preview_retries_once_after_release(cx: &mut gpui_kit::TestAppContex
         "manual",
         "auto",
         "voice",
+        "priority",
         "same_priority",
         "new_priority",
+        "closed_priority",
         "steer",
         "coalesce",
     ] {
@@ -385,8 +387,12 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
     let (release, wait) = tokio::sync::oneshot::channel();
-    let priority = matches!(case, "voice" | "same_priority" | "new_priority");
-    let retry = priority || matches!(case, "manual" | "auto" | "steer" | "coalesce");
+    let priority = matches!(
+        case,
+        "priority" | "same_priority" | "new_priority" | "closed_priority"
+    );
+    let retry = (priority && case != "closed_priority")
+        || matches!(case, "manual" | "voice" | "auto" | "steer" | "coalesce");
     let replacement = if case == "new_priority" {
         "Can the van carry 14 trays?"
     } else {
@@ -396,10 +402,13 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
         server.persist().await;
         let initial = server.begin("count").await;
         let mut fields = card("Can they deliver 40 trays?", json!([1]));
-        if priority {
-            let guidance = &state(&initial)["guidance"];
-            assert_eq!(guidance["priority_topic_id"], "food", "initial request");
+        let guidance = &state(&initial)["guidance"];
+        if case == "voice" {
             assert_eq!(guidance["voice_request"], "Check delivery");
+        }
+        if priority {
+            assert_eq!(guidance["priority_topic_id"], "food", "initial request");
+            assert!(guidance["voice_request"].is_null());
             fields["board_ops"] = json!([]);
             fields["hint_ops"][0]["topic_id"] = json!("food");
         }
@@ -421,6 +430,9 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
             assert_eq!(guidance["requested"] == true, case != "auto");
             let mut answer = card(replacement, json!([1]));
             answer["board_ops"] = json!([]);
+            if case == "voice" {
+                assert_eq!(guidance["voice_request"], "Check delivery");
+            }
             if priority {
                 let expected = if case == "new_priority" {
                     "van"
@@ -428,11 +440,7 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
                     "food"
                 };
                 assert_eq!(guidance["priority_topic_id"], expected, "{case}");
-                if case == "voice" {
-                    assert_eq!(guidance["voice_request"], "Check delivery");
-                } else {
-                    assert!(guidance["voice_request"].is_null());
-                }
+                assert!(guidance["voice_request"].is_null());
                 answer["hint_ops"][0]["topic_id"] = json!(expected);
             }
             server.answer("repair", &update(answer), 200).await;
@@ -449,8 +457,10 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
                 {"id":"van","title":"Transport","status":"open"}
             ]}))
             .unwrap();
-            v.session.voice_hint = Some("Check delivery".into());
             v.click(A::Bring(0), w, cx);
+        } else if case == "voice" {
+            v.session.voice_hint = Some("Check delivery".into());
+            v.command(A::Hint, w, cx).unwrap();
         } else {
             v.session.hint_requested = case != "auto";
             v.request_with("memory", None, true, w, cx).unwrap();
@@ -491,6 +501,10 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
         if matches!(case, "late_dismiss" | "late_pin") {
             v.change_hint(0, case == "late_pin", cx).unwrap();
         }
+        if case == "closed_priority" {
+            v.click(A::Cover(0), w, cx);
+            assert!(visible(v).is_empty());
+        }
         v.hover = false;
         match case {
             "coalesce" => v.click(A::Hint, w, cx),
@@ -505,6 +519,10 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     act(&f, cx, |v, w, cx| {
         if retry {
             assert_eq!(visible(v), [replacement], "{case}");
+        } else if case == "closed_priority" {
+            assert!(v.session.priority.is_empty());
+            assert!(v.session.voice_hint.is_none());
+            assert!(visible(v).is_empty());
         } else {
             assert_eq!(
                 visible(v).len(),
