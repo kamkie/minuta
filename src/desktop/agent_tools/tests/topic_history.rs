@@ -1,5 +1,7 @@
 use super::*;
 
+mod deferred;
+
 fn topics(live: &mut Live) -> [String; 2] {
     let reply = live.board(json!([
         {"op":"create_topic","title":"Timber"},

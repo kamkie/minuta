@@ -13,6 +13,48 @@ pub(in crate::desktop) fn same(a: &Value, b: &Value) -> bool {
         }
 }
 
+/// Walk back the journal as Undo would. Entry IDs change on each move,
+/// while a moved question retains its ID. A folded fact has two owners.
+pub(in crate::desktop) fn same_origin(
+    memory: &Value,
+    item: &Topic,
+    action: &Highlight,
+    q: &SpokenQuestion,
+) -> bool {
+    let mut topic = super::topic_key(item);
+    let mut id = action.entry_id.as_str();
+    for entry in memory["merges"].as_array().into_iter().flatten().rev() {
+        if entry["to"] != topic {
+            continue;
+        }
+        let moved = entry["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|question| question["question_id"] == q.question_id);
+        let fact = entry["facts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row[1] == id);
+        if moved != fact.is_some() {
+            return false;
+        }
+        if let Some(row) = fact {
+            let Some(index) = row[0].as_u64().filter(|_| row[2] != true) else {
+                return false;
+            };
+            let Some(original) = entry["source"]["related"][index as usize]["entry_id"].as_str()
+            else {
+                return false;
+            };
+            id = original;
+            topic = entry["from"].as_str().unwrap_or_default().into();
+        }
+    }
+    true
+}
+
 /// Return only the additions, so Undo leaves existing and later readings alone.
 pub(super) fn append(row: &mut Value, incoming: &Value) -> Vec<Value> {
     let mut added = Vec::new();

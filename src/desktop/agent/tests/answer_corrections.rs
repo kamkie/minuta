@@ -1,6 +1,67 @@
 use super::*;
 use crate::store::AnswerState;
 
+#[gpui_kit::test]
+fn school_chairs_answer_and_correction_share_the_last_update(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script=f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("chairs").await;
+        let open=update(json!({"board_ops":[
+            {"op":"create_topic","title":"Chairs on loan from the school","ref":"new-1","summary":null},
+            {"op":"open_question","topic_id":"new-1","text":"How many chairs did the school agree to lend for the fair?",
+                "intent":"school-chair-count","turn_ids":[21],"known":null,"gaps":["Number of chairs agreed with the school"],"ref":null}
+        ]}));
+        server.answer("chairs",&open,100).await;
+        let p=server.begin("answer").await;
+        let id=state(&p)["last_results"]["board_ops"][1]["question_id"].clone();
+        assert!(id.is_string());
+        let fields=json!({"board_ops":[
+            {"op":"update_question","question_id":id,"state":"answered","known":"The school has agreed to lend 50 chairs.","gaps":[],
+             "answer":"The school agreed to lend 50 chairs, to be collected on Friday.","answer_turn_id":22,
+             "answer_quote":"They've agreed to lend us fifty chairs","speaker_independent":null},
+            {"op":"add_fact","topic_id":"item-1","kind":"action","text":"Collect the 50 chairs from the school on Friday. No individual collector was named.",
+             "turn_id":22,"quote":"we collect them on Friday","replaces_entry_id":null,"owner":null,"deadline":"Friday"},
+            {"op":"update_topic","topic_id":"item-1","title":null,"status":"covered","summary":"Ruth confirmed that the school agreed to lend 50 chairs for collection on Friday."}
+        ],"transcript_ops":[{"op":"correct","turn_id":22,"heard":"fifteen","likely":"fifty","reason":"Audio","confidence":0.99,"vocabulary":null}]});
+        server.answer("answer",&update(fields),200).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    for text in [
+        "[04:49] Maya · One last thing. How many chairs did the school agree to lend us?",
+        "[04:49] Maya · One last thing. How many chairs did the school agree to lend us?\n[04:55] Ruth · They've agreed to lend us fifteen chairs, and we collect them on Friday.",
+    ] {
+        act(&f, cx, |v, _, cx| {
+            let mut rows = TranscriptTurn::legacy(text);
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.turn_id = 21 + i as u64;
+            }
+            store::recover_transcript(&dir, text).unwrap();
+            store::save_turns(&dir, &rows).unwrap();
+            v.update_captions(text.to_owned(), rows, cx);
+        });
+        update_now(&f, cx);
+        f.until(cx, idle);
+    }
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+    let doc = store::document(&dir).unwrap();
+    let board = store::topics(&dir).unwrap();
+    let topic = &board.topics[0];
+    let q = &topic.questions[0];
+    assert_eq!(q.state, AnswerState::Answered);
+    assert!(matches!(topic.status, store::TopicStatus::Covered));
+    let proof = q.answer.as_ref().unwrap();
+    assert_eq!(proof["turn_id"], 22);
+    assert_eq!(proof["quote"], "They've agreed to lend us fifteen chairs");
+    let (shown, _) = crate::desktop::citations::Citations::new(&doc.turns)
+        .resolution(proof)
+        .unwrap();
+    assert_eq!(shown, "They've agreed to lend us fifty chairs");
+}
+
 fn delivery_fields(source: u64, quote: &str) -> Value {
     let mut fields = card("Confirm the pickup time", json!([source]));
     fields["hint_ops"][0]["topic_id"] = json!("new-1");
