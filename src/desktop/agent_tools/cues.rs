@@ -179,6 +179,19 @@ fn show(m: &mut Meeting, item: Value, out: &mut super::Outcome) -> Op {
         return Err(reject);
     }
     if !selected {
+        // A pin can block the update during ranking, before any card
+        // would be displaced. Keep the retry tied to that history row.
+        if matches!(
+            reason,
+            "visible_duplicate" | "update_pinned" | "preview_hidden_or_pinned"
+        ) && let Some(at) = at
+            && let Some(old) = m
+                .hints
+                .iter()
+                .find(|h| h.retiring && !h.hidden && h.record == Some(at))
+        {
+            out.blocked_hints.push(old.hint_id);
+        }
         let status = match reason {
             "dismissed" => Status::Locked,
             "dismissed_during_reply" => Status::Locked,
