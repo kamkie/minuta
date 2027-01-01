@@ -3692,6 +3692,30 @@ fn timeline_citations_keep_attached_words_and_units_together() {
 }
 
 #[test]
+fn timeline_citations_keep_nonbreaking_currency_suffixes_with_numbers() {
+    let live = aligned(&["500", "Approved"]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for gap in ['\u{202f}', '\u{a0}'] {
+        for currency in ['€', '$', '£', '¥'] {
+            let body = format!("[[t1:500]]{gap}{currency}");
+            assert_eq!(
+                sources.details(&body, &live.transcript),
+                format!("00:00–00:01 · 500{gap}{currency}")
+            );
+        }
+        let body = format!("[[t2:Approved]]{gap}€");
+        assert_eq!(
+            sources.details(&body, &live.transcript),
+            format!("Approved (00:01–00:02){gap}€")
+        );
+    }
+    assert_eq!(
+        sources.details("[[t1:500]] €", &live.transcript),
+        "500 (00:00–00:01) €"
+    );
+}
+
+#[test]
 fn timeline_citations_keep_grouped_amounts_together() {
     let live = aligned(&["500", "Approved"]);
     let sources = crate::desktop::citations::Citations::new(&live.rows);

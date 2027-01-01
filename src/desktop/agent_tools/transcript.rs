@@ -443,7 +443,7 @@ pub(in crate::desktop) fn joins_excerpt(
 // Inline citations should not split inflections, units or attached symbols.
 // In spaceless scripts the next letter may instead start a new word.
 pub(in crate::desktop) fn continues_excerpt(last: char, after: &str) -> bool {
-    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
     let mut chars = after.chars();
     let Some(next) = chars.next() else {
         return false;
@@ -463,7 +463,10 @@ pub(in crate::desktop) fn continues_excerpt(last: char, after: &str) -> bool {
         || last.is_numeric()
             && after
                 .trim_start_matches(['\u{a0}', '\u{202f}'])
-                .starts_with(['%', '‰', '％'])
+                .starts_with(|c: char| {
+                    matches!(c, '%' | '‰' | '％')
+                        || c.general_category() == GeneralCategory::CurrencySymbol
+                })
 }
 
 /// Invert the presentation cuts. Work in the same Unicode stream that
