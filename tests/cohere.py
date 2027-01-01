@@ -2,6 +2,7 @@
 import contextlib
 import gc
 import io
+import json
 from pathlib import Path
 import runpy
 import struct
@@ -82,6 +83,30 @@ class Boundary(unittest.TestCase):
 
 
 class Cleanup(unittest.TestCase):
+    def test_remote_final_timing_is_independent_of_turn_assessment(self):
+        numpy, speech, turn = MagicMock(), MagicMock(), MagicMock()
+        samples = numpy.frombuffer.return_value.__getitem__.return_value
+        samples.astype.return_value.reshape.return_value.T = (1, 2, 3)
+        speech.run.return_value = Phrase("See", "Dr.", "Lee")
+        turn.run.return_value.ended = False
+        pool = MagicMock()
+        pool.submit.return_value.result.return_value.ended = False
+        with patch.dict(sys.modules, {"numpy": numpy}):
+            answer = runpy.run_path(str(SOURCE))["answer"]
+        for flags, executor in [(0, pool), (1, pool), (2, pool), (3, pool), (3, None)]:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                answer(io.BytesIO(bytes(48000 * 7)), struct.pack("<IB", 24000 * 7, flags),
+                       speech, turn, executor)
+            reply = json.loads(output.getvalue())
+            self.assertEqual(speech.run.call_args.kwargs["timestamps"], "word" if flags & 2 else "none")
+            self.assertEqual(len(reply["words"]), 3 if flags & 2 else 0)
+            self.assertEqual(reply["ended"], not flags & 1)
+            self.assertEqual(reply["continuations"], [])
+        pool.submit.assert_called_once_with(turn.run, speech.run.call_args_list[3].args[0])
+        self.assertEqual(turn.run.call_count, 2)
+        self.assertEqual(speech.run.call_count, 5)
+
     def test_a_silent_check_forgets_the_phrase_before_it(self):
         numpy, tc = MagicMock(), MagicMock()
         samples = numpy.frombuffer.return_value.__getitem__.return_value

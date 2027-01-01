@@ -1,12 +1,54 @@
 """Exercise the local worker's decisions without installing speech models."""
+import contextlib
+import io
+import json
 from pathlib import Path
 import runpy
+import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src" / "nemotron.py"))
 
 
 class SpeakerRules(unittest.TestCase):
+    def test_timed_turn_skips_whisperx_then_untimed_turn_reads_audio(self):
+        timed = dict(shift=60, duration=260, frames=[1, 1, -1, 2],
+                     words=[["Tak", 0, 100], ["or", 110, 170], ["no", 180, 260]])
+        untimed = dict(shift=60, duration=260, frames=timed["frames"],
+                       text="Yes no", previous="", languages=["en"])
+
+        def line(req):
+            return (json.dumps(req) + "\n").encode()
+
+        pcm = bytes(48 * 260)
+        stdin, output = MagicMock(), io.StringIO()
+        stdin.buffer = io.BytesIO(line(None) + line(timed) + line(untimed) + pcm + line(timed))
+        turns = worker["turns"]
+        load, select, resample = MagicMock(), MagicMock(), MagicMock()
+        select.return_value.return_value = "en"
+        align = MagicMock(return_value=[[0, 1], [180, 2]])
+        with (patch.dict(sys.modules, {"numpy": MagicMock()}), patch("sys.stdin", stdin),
+              patch.dict(turns.__globals__, load_aligner=load, language_selector=select,
+                         resample=resample, turn_labels=align), contextlib.redirect_stdout(output)):
+            turns()
+        labels = [[0, 1], [110, 0], [180, 2]]
+        self.assertEqual(output.getvalue().splitlines(),
+                         ["ready", json.dumps(labels), "loading", json.dumps(align.return_value),
+                          json.dumps(labels)])
+        load.assert_not_called()
+        select.assert_called_once()
+        resample.assert_called_once_with(pcm)
+        align.assert_called_once_with({}, "en", untimed, resample.return_value)
+
+    def test_missing_fallback_packages_do_not_stop_the_speaker_worker(self):
+        req = dict(text="One two", duration=160, shift=0, frames=[1, 2])
+        with patch.dict(sys.modules, {"lingua": None}):
+            self.assertIsNone(worker["language_selector"]([], ["en", "pl"])(0))
+        missing = MagicMock(side_effect=ImportError)
+        self.assertIsNone(worker["turn_labels"]({}, "en", req, None, missing))
+        self.assertIsNone(worker["offline_labels"]({}, "pl", "Jeden", None, 0, 160, [1, 2], missing))
+
     def test_only_sustained_solo_speech_bypasses_word_alignment(self):
         solo = worker["single_voice"]
         speech = [2]*20 + [-1]*4 + [2]*16

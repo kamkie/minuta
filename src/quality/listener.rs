@@ -739,7 +739,7 @@ mod tests {
         }
         assert_eq!(crate::recording::duration_ms(&path).unwrap(), 8000);
         let feed = Feed::default();
-        live::local_playback_tail(&feed, dir.path(), 50, 8050, "Done.");
+        live::local_playback_tail(&feed, dir.path(), 50, 8050, "Done.", vec![]);
         let first = feed.lock().unwrap().turns()[0].turn_id;
         let pending = std::sync::atomic::AtomicBool::new(false);
         for (limit, available) in [(0, false), (1, false), (0, true), (1, true)] {
@@ -774,7 +774,7 @@ mod tests {
                 assert!(wav.is_empty());
             }
         }
-        live::local_final(&feed, dir.path(), 1, 7650, 8250, "Wait wait.", true);
+        live::local_final(&feed, dir.path(), 1, 7650..8250, "Wait wait.", true, vec![]);
         writer.finalize().unwrap();
         let c = feed.lock().unwrap();
         let a = archive(dir.path(), &c, 8250);
@@ -812,8 +812,8 @@ mod tests {
         writer.finalize().unwrap();
         let feed = Feed::default();
         feed.lock().unwrap().languages = vec!["pl".into()];
-        live::local_playback_tail(&feed, dir.path(), 0, 8000, "Done.");
-        live::local_final(&feed, dir.path(), 1, 7600, 8200, "모두", true);
+        live::local_playback_tail(&feed, dir.path(), 0, 8000, "Done.", vec![]);
+        live::local_final(&feed, dir.path(), 1, 7600..8200, "모두", true, vec![]);
         let rows = feed.lock().unwrap().turns();
         assert_eq!(rows.len(), 1);
         let ids = BTreeSet::from([rows[0].turn_id]);
@@ -856,7 +856,7 @@ mod tests {
 
             let feed = Feed::default();
             feed.lock().unwrap().offset_ms = 5000;
-            live::local_playback_tail(&feed, dir.path(), 0, 8000, "Done.");
+            live::local_playback_tail(&feed, dir.path(), 0, 8000, "Done.", vec![]);
             let first = BTreeSet::from([feed.lock().unwrap().turns()[0].turn_id]);
             let selected = snapshot(&feed);
             let pending = std::sync::atomic::AtomicBool::new(false);
@@ -876,7 +876,7 @@ mod tests {
             } else {
                 None
             };
-            live::local_final(&feed, dir.path(), 1, 7600, 8200, "Wait wait.", true);
+            live::local_final(&feed, dir.path(), 1, 7600..8200, "Wait wait.", true, vec![]);
             let rows = feed.lock().unwrap().turns();
             assert_eq!(rows[1].span.unwrap().start, 12600);
             let mut ids = BTreeSet::from([rows[1].turn_id]);

@@ -1,5 +1,5 @@
-//! A single warmed WhisperX process runs alongside the live activity detector.
-//! Complete turns supply word boundaries and local speaker comparisons.
+//! A live worker votes on timed words, aligns untimed captions with WhisperX
+//! and compares voices alongside the activity detector.
 use super::evidence::Sample;
 use super::*;
 use std::{
@@ -76,7 +76,7 @@ impl Preload {
                     result = &mut claimed => { result.ok()?; true }
                 };
                 let root = nemotron::runtime()?;
-                let process = launch(&root, &languages).await.ok()?;
+                let process = launch(&root, Some(&languages)).await.ok()?;
                 #[cfg(test)]
                 let _ = notify.send(());
                 if !early {
@@ -112,7 +112,11 @@ impl Aligner {
     pub fn start(root: PathBuf, feed: &Feed, dir: &Path) -> Self {
         let mut task = JoinSet::new();
         let audio = Arc::new(Mutex::new(Audio::default()));
-        let preload = feed.lock().unwrap().preload.take();
+        let (preload, languages) = {
+            let mut c = feed.lock().unwrap();
+            let languages = c.cohere_words.is_none().then(|| c.languages.clone());
+            (c.preload.take(), languages)
+        };
         let (buffer, feed, dir) = (audio.clone(), feed.clone(), dir.to_owned());
         task.spawn(async move {
             let mut warm = match preload {
@@ -121,9 +125,17 @@ impl Aligner {
             };
             let mut tried = BTreeMap::new();
             for attempt in 0..3 {
-                if run_aligner(&root, &feed, &dir, &buffer, &mut tried, warm.take())
-                    .await
-                    .is_ok()
+                if run_aligner(
+                    &root,
+                    &feed,
+                    &dir,
+                    &buffer,
+                    &mut tried,
+                    warm.take(),
+                    languages.as_deref(),
+                )
+                .await
+                .is_ok()
                 {
                     return;
                 }
@@ -151,6 +163,7 @@ struct Job {
     text: String,
     header: Vec<u8>,
     voice: Option<usize>,
+    needs_audio: bool,
 }
 
 impl Timeline {
@@ -223,19 +236,38 @@ fn next_job(
         if voice.is_none() && (!mixed || text.split_whitespace().nth(1).is_none()) {
             continue;
         }
-        let previous = c
-            .turns
-            .range(..(start, source))
-            .next_back()
-            .map(|(_, r)| r.visible())
-            .unwrap_or_default();
+        // A correction or a newly claimed playback tail can change the text or span.
+        // Only use a complete, ordered timing for the exact words still on screen.
+        let words = c
+            .cohere_words
+            .as_ref()
+            .and_then(|cache| cache.get(&start))
+            .filter(|words| {
+                mixed
+                    && words.iter().map(|w| w.0.trim()).eq(text.split_whitespace())
+                    && words.iter().all(|&(_, a, b)| a < b && b <= end - start)
+                    && words.windows(2).all(|p| p[0].2 <= p[1].1)
+            });
         let mut header = if voice.is_some() {
             serde_json::json!({"duration":end-start,"embedding":true})
         } else {
-            serde_json::json!({
+            let mut request = serde_json::json!({
                 "duration":end-start,"shift":start%80,"frames":c.voices.frames(start,end),
-                "languages":c.languages,"text":text,"previous":previous
-            })
+            });
+            if let Some(words) = words {
+                request["words"] = serde_json::json!(words);
+            } else {
+                let previous = c
+                    .turns
+                    .range(..(start, source))
+                    .next_back()
+                    .map(|(_, r)| r.visible())
+                    .unwrap_or_default();
+                request["languages"] = serde_json::json!(c.languages);
+                request["text"] = serde_json::json!(text);
+                request["previous"] = serde_json::json!(previous);
+            }
+            request
         }
         .to_string()
         .into_bytes();
@@ -247,6 +279,7 @@ fn next_job(
             text: text.into(),
             header,
             voice,
+            needs_audio: words.is_none(),
         });
     }
     None
@@ -300,7 +333,7 @@ fn compare_turns(feed: &Feed, dir: &Path, samples: &mut Vec<Sample>, new: Sample
     }
 }
 
-async fn launch(root: &Path, languages: &[String]) -> io::Result<Process> {
+async fn launch(root: &Path, languages: Option<&[String]>) -> io::Result<Process> {
     let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
     cmd.current_dir(root)
         .args([
@@ -320,7 +353,7 @@ async fn launch(root: &Path, languages: &[String]) -> io::Result<Process> {
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let languages = serde_json::to_string(languages)?;
+    let languages = serde_json::to_string(&languages)?;
     input.write_all(format!("{languages}\n").as_bytes()).await?;
     if timeout(Duration::from_secs(90), output.next_line())
         .await??
@@ -343,6 +376,7 @@ async fn run_aligner(
     audio: &Mutex<Audio>,
     tried: &mut BTreeMap<u64, (u64, u64, String)>,
     warm: Option<Process>,
+    languages: Option<&[String]>,
 ) -> io::Result<()> {
     let Process {
         mut child,
@@ -350,10 +384,7 @@ async fn run_aligner(
         mut output,
     } = match warm {
         Some(process) => process,
-        None => {
-            let languages = feed.lock().unwrap().languages.clone();
-            launch(root, &languages).await?
-        }
+        None => launch(root, languages).await?,
     };
     feed.lock().unwrap().voices.deferred = false;
     let mut comparisons = Vec::new();
@@ -369,10 +400,14 @@ async fn run_aligner(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let Some(samples) = audio.lock().unwrap().clip(job.start, job.end) else {
-            continue;
+        let bytes: Vec<_> = if job.needs_audio {
+            let Some(samples) = audio.lock().unwrap().clip(job.start, job.end) else {
+                continue;
+            };
+            samples.into_iter().flat_map(i16::to_le_bytes).collect()
+        } else {
+            Vec::new()
         };
-        let bytes: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
         let reply = timeout(Duration::from_secs(60), async {
             input.write_all(&job.header).await?;
             input.write_all(&bytes).await?;
@@ -440,6 +475,50 @@ async fn run_aligner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohere_times_follow_the_visible_words_on_the_clip_clock() {
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        let words = vec![(" One".to_owned(), 40, 710), ("two".to_owned(), 850, 1500)];
+        feed.lock().unwrap().cohere_words = Some(BTreeMap::new());
+        crate::live::local_final(
+            &feed,
+            dir.path(),
+            1,
+            150..1750,
+            "One two",
+            true,
+            words.clone(),
+        );
+        let mut c = feed.lock().unwrap();
+        c.voices.separate = true;
+        c.voices
+            .extend(1750, vec![(150, 960, 1), (960, 1750, 2)])
+            .unwrap();
+        let request = |c: &crate::live::Captions| {
+            let job = next_job(c, 0, &mut BTreeMap::new(), true).unwrap();
+            let header: serde_json::Value = serde_json::from_slice(&job.header).unwrap();
+            assert_eq!(job.needs_audio, header.get("words").is_none());
+            header
+        };
+        let header = request(&c);
+        assert_eq!(header["words"], serde_json::json!(words));
+        assert_eq!(header["shift"], 70);
+        assert_eq!(header["frames"][10], 1);
+        assert_eq!(header["frames"][11], 2);
+        assert!(header.get("languages").is_none());
+        c.turns
+            .insert((150, 1), crate::store::TranscriptTurn::new(1, "One three"));
+        assert_eq!(request(&c)["text"], "One three");
+        c.turns
+            .insert((150, 1), crate::store::TranscriptTurn::new(1, "One two"));
+        c.spans.insert((150, 1), (1600, 0));
+        assert_eq!(request(&c)["text"], "One two");
+        c.cohere_words = None;
+        assert_eq!(request(&c)["text"], "One two");
+    }
+
     #[test]
     fn joined_turn_is_excluded_from_alignment_jobs() {
         let mut c = crate::live::Captions::default();

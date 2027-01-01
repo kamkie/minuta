@@ -3266,6 +3266,9 @@ fn preload_only_for_timed_computer_speech(cx: &mut TestAppContext) {
             v.set("languages", "pl, en", w, cx);
             v.preload_speakers(cx);
             assert!(v.backend.preload.lock().unwrap().is_none());
+            v.set("speech", crate::cohere::ID, w, cx);
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
             v.set("speech", "whisper", w, cx);
             v.prefs.audio[1].enabled = false;
             v.preload_speakers(cx);

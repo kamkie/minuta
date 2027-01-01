@@ -146,7 +146,7 @@ During recording, the **Live transcript** header shows the latest clear voice on
 
 Minuta can revise a completed turn’s speaker when more audio makes a voice clearer. For example, a short question between two answers may initially carry the first speaker’s number and switch a few seconds later. Manual turn assignments take priority.
 
-When a mixed turn ends, Minuta shows the text right away. For English and Polish turns with measured timestamps, WhisperX then aligns the words to the audio in the background. The same turn updates in place with a line for each speaker. Unresolved overlaps stay **Others**.
+When a mixed turn ends, Minuta shows the text right away. For computer audio transcribed by Cohere, Minuta uses the final caption’s word times to match each word to Nemotron’s speaker activity. Drafts skip this step. If word times are missing or the wording has changed, WhisperX can align English and Polish captions with measured audio spans in the background. The same turn updates in place with a line for each speaker. Unresolved overlaps stay **Others**.
 
 The transcript pane, Markdown export and material for the final note show speaker changes on separate lines. A wording correction inside one speaker’s text keeps the split. Edits across speakers can remove it. Minuta keeps the turn ID, original words, corrections and recording range. The raw transcript file stays aligned with those turns. Use **Quality → Improve speaker attribution** for an older recording. Approximate timestamps, including Gemini transcription, support one label per turn.
 

@@ -6,18 +6,12 @@ use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 pub(super) fn runtime() -> Option<PathBuf> {
     let root = crate::runtime_dir("speakers")?;
+    // The fallback aligner checks its own language pack when it loads. Timed
+    // captions and speaker activity work without either wav2vec2 model.
     [
         "env/Scripts/python.exe",
         "sortformer.onnx",
         "sortformer_stream.py",
-        "wav2vec2_fairseq_base_ls960_asr_ls960.pth",
-        "pl/pytorch_model.bin",
-        "pl/config.json",
-        "pl/preprocessor_config.json",
-        "pl/vocab.json",
-        "pl/special_tokens_map.json",
-        "nltk/tokenizers/punkt_tab/english/abbrev_types.txt",
-        "nltk/tokenizers/punkt_tab/polish/abbrev_types.txt",
     ]
     .iter()
     .all(|f| root.join(f).is_file())
