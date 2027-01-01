@@ -499,15 +499,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         };
         // A new citation for the same answer only confirms the destination's
         // account. A changed answer applies through either alias.
-        let withdrawn = current.withdrawal_rev != before.withdrawal_rev
+        let mut withdrawn = current.withdrawal_rev != before.withdrawal_rev
             || current.withdrawal_rev.is_none()
                 && history::legacy_withdrawal(dest, &entry, &current.question_id);
         let mut original = source.questions[i].clone();
-        // Open questions can gain partial information without an answer citation.
-        // Losing a citation alone cannot erase an independent answer.
-        let changed = withdrawn
-            || !history::same_content(&before, current)
-                && (current.answer.is_some() || original.answer.is_none());
         let mut reasked = before.text != current.text;
         if reasked {
             original.text.clone_from(&current.text);
@@ -538,10 +533,25 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 .chain(&before.sources)
                 .any(|s| same_turn(s) || history::same(s, proof))
             {
+                // Manual merges can leave an answer only in the snapshot.
+                // Apply the same chronology as a live re-ask, never a reanchor.
+                if current.answer.is_none()
+                    && let Some(answer) = &original.answer
+                    && let (Some(asked), Some(answered)) =
+                        (proof["index"].as_u64(), answer["index"].as_u64())
+                    && asked > answered
+                {
+                    withdrawn = true;
+                }
                 original.sources.push(proof.clone());
                 reasked = true;
             }
         }
+        // Open questions can gain partial information without an answer citation.
+        // Losing a citation alone cannot erase an independent answer.
+        let changed = withdrawn
+            || !history::same_content(&before, current)
+                && (current.answer.is_some() || original.answer.is_none());
         if !changed && !reasked && reanchors.is_empty() {
             continue;
         }

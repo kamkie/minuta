@@ -810,6 +810,32 @@ fn withdrawn_then_reconfirmed_answer_reaches_both_aliases() {
 }
 
 #[test]
+fn manual_merge_reask_retires_the_hidden_answer_on_undo() {
+    for reask in [false, true] {
+        let mut live = aligned(&["When?", "941", "When exactly?"]);
+        let [a, b] = topics(&mut live);
+        let left = ask(&mut live, &a, "When?", "year", 1);
+        ask(&mut live, &b, "When?", "year", 1);
+        apply(&mut live, answer(&left, 2, "941"));
+        merge::combine(&mut live.topics, &a, &b).unwrap();
+        assert!(live.topic(&b).questions[0].answer.is_none());
+        if reask {
+            ask(&mut live, &b, "When exactly?", "year", 3);
+        }
+        reload_and_export(&mut live);
+        merge::undo(&mut live.topics).unwrap();
+        let notes = reload_and_export(&mut live);
+        let card = live.topic(&a);
+        let q = &card.questions[0];
+        assert_eq!(q.text, if reask { "When exactly?" } else { "When?" });
+        assert_eq!(q.answer.is_none(), reask);
+        assert_eq!(q.known.is_empty(), reask);
+        assert_eq!(card.detail.is_empty(), reask);
+        assert_eq!(notes.contains("  - 941"), !reask, "{notes}");
+    }
+}
+
+#[test]
 fn reasking_a_question_with_an_adopted_answer_withdraws_it_on_undo() {
     let mut live = aligned(&["When?", "941", "When exactly?"]);
     let [a, b] = topics(&mut live);
