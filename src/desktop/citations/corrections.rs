@@ -124,8 +124,11 @@ pub(in crate::desktop) fn compose_edits(
 
 // Compare the exact words touched by a quote, including context between
 // two substitutions. A byte offset can shift even when the words did not.
-fn shared_words(edit: &Correction, range: Range<usize>) -> bool {
-    let text = &edit.likely[range.clone()];
+fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
+    let edit = span.edit;
+    let start = quote.start.saturating_sub(span.shown.start);
+    let end = quote.end.min(span.shown.end) - span.shown.start;
+    let text = &edit.likely[start..end];
     let (Some(first), Some(last)) = (text.chars().next(), text.chars().next_back()) else {
         return false;
     };
@@ -133,14 +136,21 @@ fn shared_words(edit: &Correction, range: Range<usize>) -> bool {
         !agent_tools::joins_excerpt(first, left.chars().rev())
             && !agent_tools::joins_excerpt(last, right.chars())
     };
-    let left = &edit.likely[..range.start];
-    let right = &edit.likely[range.end..];
+    let left = &edit.likely[..start];
+    let right = &edit.likely[end..];
     if !whole(left, right) {
         return false;
     }
     edit.heard.match_indices(text).any(|(at, _)| {
         let before = &edit.heard[..at];
         let after = &edit.heard[at + text.len()..];
+        // A quote crossing an edge must reach that edge in the original
+        // too. Deleted words would otherwise break the contiguous excerpt.
+        if (quote.start < span.shown.start && !before.is_empty())
+            || (quote.end > span.shown.end && !after.is_empty())
+        {
+            return false;
+        }
         // Compare both word positions. If the word count changed, only an
         // intact prefix or suffix gives a unique alignment.
         let aligned = before.split_whitespace().count() == left.split_whitespace().count()
@@ -176,9 +186,7 @@ pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> boo
                 if end <= span.shown.start || !row.display_text[i..].starts_with(quote) {
                     return false;
                 }
-                let start = i.saturating_sub(span.shown.start);
-                let stop = end.min(span.shown.end) - span.shown.start;
-                !shared_words(span.edit, start..stop)
+                !shared_words(span, i..end)
             })
     })
 }
