@@ -149,6 +149,13 @@ fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &st
     })
 }
 
+#[derive(PartialEq, Eq)]
+enum QuestionUpdate {
+    Applied,
+    Unchanged,
+    Rejected,
+}
+
 fn update_question(
     item: &mut Topic,
     change: &Value,
@@ -157,7 +164,7 @@ fn update_question(
     turns: &[Value],
     first: usize,
     later_in_turn: bool,
-) -> bool {
+) -> QuestionUpdate {
     use AnswerState::*;
     let intent = field(change, "intent", 600);
     let status = match change["state"].as_str().unwrap_or("open") {
@@ -176,7 +183,9 @@ fn update_question(
     // already has independently checked evidence from a new turn.
     if let Some(list) = change["question_turn_ids"].as_array() {
         for v in list {
-            let Some(id) = v.as_u64() else { return true };
+            let Some(id) = v.as_u64() else {
+                return QuestionUpdate::Unchanged;
+            };
             ids.push(id);
         }
     }
@@ -200,7 +209,7 @@ fn update_question(
     let mut sources = vec![];
     for id in ids {
         let Some((index, t)) = turns.iter().enumerate().find(|(_, t)| t["turn_id"] == id) else {
-            return true;
+            return QuestionUpdate::Unchanged;
         };
         let text = t["text"].as_str().unwrap_or_default();
         if index > end
@@ -212,7 +221,7 @@ fn update_question(
                     .iter()
                     .any(|q| q.sources.iter().any(|s| s["turn_id"] == id)))
         {
-            return true;
+            return QuestionUpdate::Unchanged;
         }
         if status == Open && change["kind"] == "question" && index == end {
             let mut clause = proof.clone();
@@ -256,7 +265,7 @@ fn update_question(
     });
     if existing.is_none() && sources.is_empty() {
         // Older topic-only changes still have no question identity.
-        return true;
+        return QuestionUpdate::Unchanged;
     }
     let mut text = field(change, "question_text", 600);
     if text.is_empty() && change["kind"] == "question" {
@@ -288,7 +297,7 @@ fn update_question(
             .as_ref()
             .is_some_and(|a| a["turn_id"] == proof["turn_id"])
     {
-        return false;
+        return QuestionUpdate::Rejected;
     }
     // Only a question explicitly spanning multiple source IDs needs the
     // answering turn as a source. A paraphrased readback stands on its own.
@@ -323,7 +332,7 @@ fn update_question(
                 .as_u64()
                 .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
         }) {
-            return false;
+            return QuestionUpdate::Rejected;
         }
         if status == Deferred
             && !(q.state == Deferred && q.answer.as_ref().is_some_and(|a| history::same(a, proof)))
@@ -336,7 +345,7 @@ fn update_question(
         q.state = status;
     } else if existing.is_some() {
         if change["kind"] != "question" {
-            return true;
+            return QuestionUpdate::Unchanged;
         }
         if q.answer
             .as_ref()
@@ -357,7 +366,7 @@ fn update_question(
     } else {
         item.questions.push(q);
     }
-    true
+    QuestionUpdate::Applied
 }
 
 /// Keep topic-level evidence in step with an atomic source revision. Shared
@@ -527,12 +536,13 @@ pub(super) fn merge(
     let mut answered = std::collections::BTreeSet::new();
     // Hold early additions until a real answer has passed every check. A
     // proposed answer alone cannot unlock a deferred topic.
-    let mut held = std::collections::VecDeque::new();
-    let mut changes = changes.iter();
-    while let Some((change, retry)) = changes
-        .next()
-        .map(|c| (c, None))
-        .or_else(|| held.pop_front())
+    let mut held = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    let mut ready = std::collections::VecDeque::new();
+    let mut summaries = std::collections::BTreeMap::new();
+    let mut changes = changes.iter().enumerate();
+    while let Some((position, change, retry)) = ready
+        .pop_front()
+        .or_else(|| changes.next().map(|(pos, c)| (pos, c, None)))
     {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
@@ -788,7 +798,7 @@ pub(super) fn merge(
         }
         let intent = field(resolution, "intent", 600);
         let proof = evidence(turn, &quote);
-        if !update_question(
+        let update = update_question(
             &mut item,
             resolution,
             &proof,
@@ -796,17 +806,18 @@ pub(super) fn merge(
             turns,
             new.start,
             later_in_turn,
-        ) {
+        );
+        if update == QuestionUpdate::Rejected {
             continue;
         }
-        // A tentative name can support an identity-independent answer. Check
-        // the staged question so a rejected link cannot close the topic.
-        if revised_answer
-            && !item
+        // A verified correction can reuse an existing quote. Matching the
+        // previous proof alone does not mean this update was applied.
+        let linked = update == QuestionUpdate::Applied
+            && item
                 .questions
                 .iter()
-                .any(|q| q.intent == change["intent"] && q.answer.as_ref() == Some(&proof))
-        {
+                .any(|q| q.intent == change["intent"] && q.answer.as_ref() == Some(&proof));
+        if revised_answer && !linked {
             continue;
         }
         if resolved
@@ -814,10 +825,7 @@ pub(super) fn merge(
             && !(change["speaker_independent"] == true
                 && matches!(status.as_str(), "answered" | "negative")
                 && (later_in_turn || answers_earlier_question(&item, change, turn))
-                && item
-                    .questions
-                    .iter()
-                    .any(|q| q.intent == change["intent"] && q.answer.as_ref() == Some(&proof)))
+                && linked)
         {
             continue;
         }
@@ -861,7 +869,7 @@ pub(super) fn merge(
                 && !answered.contains(&i)
             {
                 if !matches!(change["state"].as_str(), Some("answered" | "negative")) {
-                    held.push_back((change, Some(i)));
+                    held.entry(i).or_default().push((position, change, Some(i)));
                 }
                 continue;
             }
@@ -900,8 +908,13 @@ pub(super) fn merge(
             }
             rows.sort_by_key(|r| r["index"].as_u64());
         }
-        let summary = field(change, "summary", 600);
-        if change["summary"].is_string() {
+        // A delayed addition keeps its original place in summary order.
+        // An explicit clear counts as a write, even on an empty card.
+        let slot = current.unwrap_or(state.topics.len());
+        if change["summary"].is_string() && summaries.get(&slot).is_none_or(|&last| last < position)
+        {
+            summaries.insert(slot, position);
+            let summary = field(change, "summary", 600);
             if summary.is_empty() {
                 item.fields.remove("summary");
             } else {
@@ -1047,6 +1060,10 @@ pub(super) fn merge(
         if let Some(i) = current {
             if revised_answer {
                 answered.insert(i);
+                // Drain this topic before a subsequent question can reopen it.
+                if let Some(additions) = held.remove(&i) {
+                    ready.extend(additions);
+                }
             }
             // The first accepted change checked the in-flight snapshot.
             // Further changes see our own closure or reopening in this batch.

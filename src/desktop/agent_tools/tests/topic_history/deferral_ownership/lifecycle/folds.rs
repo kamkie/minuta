@@ -1,5 +1,7 @@
 use super::*;
 
+mod round_trip;
+
 fn owners(same: bool, source_first: bool) -> (Live, String, String) {
     let (mut live, a, b) = fixture();
     if same {
@@ -218,7 +220,7 @@ fn nested_combined_questions_restore_each_original_owner() {
 }
 
 #[test]
-fn undo_releases_a_folded_action_moved_to_a_split_topic() {
+fn undo_restores_the_independent_unlinked_task_in_the_split_topic() {
     for source in [true, false] {
         let (mut live, a, b) = folded(source);
         let merged = if source { &b } else { &a };
@@ -237,12 +239,14 @@ fn undo_releases_a_folded_action_moved_to_a_split_topic() {
         apply(&mut live, answer("q-1", 5, RESULT));
         replace(&mut live, id, AID, false);
         undo(&mut live, true);
-        replace(&mut live, id, AID, true);
+        // The unlinked counterpart is an independently authored commitment.
+        replace(&mut live, id, AID, false);
+        assert_eq!(tasks::context(&live.topics).len(), 2);
     }
 }
 
 #[test]
-fn split_with_two_independent_questions_does_not_assign_the_one_surviving_action() {
+fn split_with_two_independent_questions_restores_both_task_identities() {
     for direction in [true, false] {
         let (mut live, _, to) = owners(false, direction);
         apply(
@@ -258,12 +262,14 @@ fn split_with_two_independent_questions_does_not_assign_the_one_surviving_action
         let id = result["topic_id"].as_str().unwrap();
         park(&mut live, id);
         undo(&mut live, true);
-        assert!(
-            live.topic(id)
-                .questions
-                .iter()
-                .all(|q| q.follow_up.is_none())
-        );
+        let links = live
+            .topic(id)
+            .questions
+            .iter()
+            .filter_map(|q| q.follow_up.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(links.len(), 2);
+        assert_eq!(tasks::context(&live.topics).len(), 2);
         assert!(
             live.topic(id)
                 .related

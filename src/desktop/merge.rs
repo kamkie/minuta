@@ -134,6 +134,16 @@ fn mirrors(h: &store::Highlight, q: &store::SpokenQuestion) -> bool {
             .any(|s| s["turn_id"] == h.turn_id && s["quote"] == h.quote)
 }
 
+fn next_entry(topic: &Topic, turn: u64, counter: &mut u64) -> String {
+    loop {
+        let key = format!("e{turn}-{counter}");
+        *counter += 1;
+        if !topic.related.iter().any(|v| v.entry_id == key) {
+            return key;
+        }
+    }
+}
+
 pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
     let pos = index(board, from)
         .filter(|_| from != to && index(board, to).is_some())
@@ -195,14 +205,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             continue;
         }
         let mut copy = h.clone();
-        loop {
-            let key = format!("e{}-{counter}", h.turn_id);
-            counter += 1;
-            if !dest.related.iter().any(|v| v.entry_id == key) {
-                copy.entry_id = key;
-                break;
-            }
-        }
+        copy.entry_id = next_entry(dest, h.turn_id, &mut counter);
         if copy.kind == store::Kind::Action {
             dest.fields.entry("task_origins").or_insert(json!({}))[&copy.entry_id] =
                 json!(tasks::task_id(&source, h, i));
@@ -401,6 +404,38 @@ fn return_question_entry(
     }
 }
 
+// A split moves the shared row out of the destination. Undo must separate
+// the two tasks in its new home, even if only one question moved with it.
+fn unmerge_split_action(
+    topics: &mut [Topic],
+    task: String,
+    original: &store::Highlight,
+    snapshot: &Value,
+) {
+    for topic in topics {
+        let Some(row) = topic
+            .related
+            .iter_mut()
+            .find(|h| h.folded_tasks.contains(&task))
+        else {
+            continue;
+        };
+        let mut copy = history::folded_fact(original, row, snapshot);
+        row.folded_tasks
+            .retain(|id| *id != task && !original.folded_tasks.contains(id));
+        let mut counter = topic
+            .fields
+            .get("next_entry")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        copy.entry_id = next_entry(topic, copy.turn_id, &mut counter);
+        topic.fields.insert("next_entry".into(), json!(counter));
+        topic.fields.entry("task_origins").or_insert(json!({}))[&copy.entry_id] = json!(task);
+        topic.related.push(copy);
+        break;
+    }
+}
+
 pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let entry = board
         .memory
@@ -425,6 +460,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let mut gone = Vec::new();
     let mut returned = BTreeMap::new();
     let mut folded_tasks = BTreeMap::new();
+    let mut changed_tasks = std::collections::BTreeSet::new();
     let mut split_tasks = Vec::new();
     for key in entry["facts"].as_array().into_iter().flatten() {
         if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
@@ -433,7 +469,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 && let Some(h) = source.related.get(n)
                 && h.kind == store::Kind::Action
             {
-                split_tasks.push(tasks::task_id(&source, h, n));
+                split_tasks.push((tasks::task_id(&source, h, n), h.clone(), &key[3]));
             }
             gone.extend(key[0].as_u64().map(|n| n as usize));
         } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
@@ -471,19 +507,23 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 }
                 fact
             };
-            if let Some(original) = key[0]
-                .as_u64()
-                .and_then(|n| source.related.get_mut(n as usize))
+            if let Some(n) = key[0].as_u64().map(|n| n as usize)
+                && let Some(original) = source.related.get(n)
             {
                 if fact.text != original.text
                     || fact.turn_id != original.turn_id
                     || fact.quote != original.quote
+                    || fact.kind != original.kind
                 {
+                    if original.kind == store::Kind::Action {
+                        changed_tasks.insert(tasks::task_id(&source, original, n));
+                        changed_tasks.extend(original.folded_tasks.iter().cloned());
+                    }
                     source.fields.remove("summary");
                 }
                 returned.insert(fact.entry_id.clone(), original.entry_id.clone());
                 fact.entry_id.clone_from(&original.entry_id);
-                *original = fact;
+                source.related[n] = fact;
             }
         } else {
             gone.extend(key[0].as_u64().map(|n| n as usize));
@@ -532,20 +572,21 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let withdrawn = current.withdrawal_rev != before.withdrawal_rev
             || current.withdrawal_rev.is_none()
                 && history::legacy_withdrawal(dest, &entry, &current.question_id);
-        let folded = source.questions[i]
-            .follow_up
-            .as_ref()
-            .and_then(|id| folded_tasks.get(id));
-        if folded.is_some()
-            && (withdrawn
-                || current
-                    .follow_up
-                    .as_ref()
-                    .and_then(|id| folded_tasks.get(id))
-                    != folded)
-        {
-            // Evidence may have changed without changing the answer text.
-            source.questions[i].follow_up = None;
+        // A combined question can carry only one of the original links.
+        // A missing destination link only revokes the task it used to own.
+        if let Some(task) = source.questions[i].follow_up.as_ref() {
+            let same_task = |id: &String| {
+                id == task
+                    || folded_tasks
+                        .get(task)
+                        .is_some_and(|row| folded_tasks.get(id) == Some(row))
+            };
+            let was_linked = before.follow_up.as_ref().is_some_and(same_task)
+                || entry["adopted_follow_ups"][&source.questions[i].question_id] == *task;
+            let still_linked = current.follow_up.as_ref().is_some_and(same_task);
+            if withdrawn || !still_linked && (was_linked || changed_tasks.contains(task)) {
+                source.questions[i].follow_up = None;
+            }
         }
         let mut original = source.questions[i].clone();
         // Open questions can gain partial information without an answer citation.
@@ -602,9 +643,6 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             original.state = current.state;
             original.known.clone_from(&current.known);
             original.answer.clone_from(&current.answer);
-            if folded.is_none() {
-                original.follow_up.clone_from(&current.follow_up);
-            }
             original.gaps.clone_from(&current.gaps);
         }
         history::return_question(&mut source, i, original);
@@ -676,8 +714,8 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     conversation::sync_questions(dest);
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
-    for task in split_tasks {
-        conversation::deferral::release_split(&mut board.topics, &task);
+    for (task, original, snapshot) in split_tasks {
+        unmerge_split_action(&mut board.topics, task, &original, snapshot);
     }
     // An older merge into this topic refers to the same entries by its IDs.
     let ids = facts.into_iter().map(|h| h.entry_id).collect::<Vec<_>>();

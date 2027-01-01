@@ -65,39 +65,6 @@ pub(in crate::desktop) fn prune(topic: &mut Topic) {
     }
 }
 
-// A row split out of the merged topic stays in its new home on Undo.
-// Retire this merge's alias there, leaving any earlier folds intact.
-pub(in crate::desktop) fn release_split(topics: &mut [Topic], task: &str) {
-    for topic in topics {
-        let Some(i) = topic
-            .related
-            .iter()
-            .position(|h| h.folded_tasks.iter().any(|id| id == task))
-        else {
-            continue;
-        };
-        let survivor = tasks::task_id(topic, &topic.related[i], i);
-        topic.related[i].folded_tasks.retain(|id| id != task);
-        let mut owners = topic.questions.iter_mut().filter(|q| {
-            q.follow_up
-                .as_deref()
-                .is_some_and(|id| id == task || id == survivor)
-        });
-        if let Some(first) = owners.next() {
-            if let Some(second) = owners.next() {
-                // Two distinct commitments still share a single moved row.
-                first.follow_up = None;
-                second.follow_up = None;
-                for q in owners {
-                    q.follow_up = None;
-                }
-            } else {
-                first.follow_up = Some(survivor);
-            }
-        }
-    }
-}
-
 fn other_revision(topic: &Topic, turn_id: u64, quote: &str, owns: impl Fn(&str) -> bool) -> bool {
     topic
         .fields

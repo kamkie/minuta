@@ -1131,6 +1131,15 @@ fn join(
                 kept.gaps.clone_from(&q.gaps);
                 kept.answer.clone_from(&q.answer);
                 kept.follow_up.clone_from(&q.follow_up);
+                // Remember an adopted link separately from the destination's
+                // pre-merge snapshot so Undo can recognise later revocation.
+                if let Some(task) = &q.follow_up
+                    && let Some(entry) = board.memory["merges"]
+                        .as_array_mut()
+                        .and_then(|rows| rows.last_mut())
+                {
+                    entry["adopted_follow_ups"][&q.question_id] = json!(task);
+                }
             }
         }
     }
