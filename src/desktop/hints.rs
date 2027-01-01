@@ -16,6 +16,8 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub preview_at: Option<u64>,
     pub source_changed: bool,
+    // These previews already own their retries, even if the final omits them.
+    pub corrected_previews: HashSet<usize>,
     pub joined_sources: HashSet<u64>,
     pub preview_offset: usize,
     pub priority: String,
@@ -52,7 +54,7 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .map(wording)
         .collect()
 }
-pub(super) fn same(x: &Hint, y: &Hint) -> bool {
+fn same(x: &Hint, y: &Hint) -> bool {
     (!x.experiment.is_empty() && x.experiment == y.experiment)
         || wording(&x.text) == wording(&y.text)
         || x.topic == y.topic
@@ -67,7 +69,7 @@ fn matches_card(x: &Hint, y: &Hint, requested: bool) -> bool {
         same(x, y)
     }
 }
-fn same_topic(state: &MeetingTopics, x: &Hint, y: &Hint) -> bool {
+pub(super) fn same_topic(state: &MeetingTopics, x: &Hint, y: &Hint) -> bool {
     if !x.topic.is_empty() && !y.topic.is_empty() {
         return x.topic == y.topic;
     }
