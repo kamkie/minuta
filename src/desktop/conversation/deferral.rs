@@ -14,11 +14,12 @@ fn cites(h: &Highlight, proof: &Value) -> bool {
     h.kind == Kind::Action && proof["turn_id"] == h.turn_id && proof["quote"] == h.quote
 }
 
-pub(in crate::desktop) fn forget(topic: &mut Topic, index: usize) {
+pub(in crate::desktop) fn forget(memory: &mut Value, topic: &mut Topic, index: usize) {
     let action = &topic.related[index];
     if action.kind != Kind::Action {
         return;
     }
+    crate::desktop::merge::revise_action(memory, topic, index, None);
     let id = tasks::task_id(topic, action, index);
     for q in &mut topic.questions {
         if q.follow_up
@@ -78,7 +79,12 @@ fn other_revision(topic: &Topic, turn_id: u64, quote: &str, owns: impl Fn(&str) 
         .any(|v| v["question_id"].as_str().is_some_and(|id| !owns(id)))
 }
 
-pub(in crate::desktop) fn record(topic: &mut Topic, proof: &Value, added: bool) {
+pub(in crate::desktop) fn record(
+    memory: &mut Value,
+    topic: &mut Topic,
+    proof: &Value,
+    added: bool,
+) {
     let mut actions = topic
         .related
         .iter()
@@ -121,7 +127,7 @@ pub(in crate::desktop) fn record(topic: &mut Topic, proof: &Value, added: bool) 
     if shared {
         for i in 0..topic.related.len() {
             if cites(&topic.related[i], proof) {
-                forget(topic, i);
+                forget(memory, topic, i);
             }
         }
         return;

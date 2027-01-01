@@ -1,5 +1,6 @@
 use super::*;
 
+mod revocation;
 mod round_trip;
 
 fn owners(same: bool, source_first: bool) -> (Live, String, String) {

@@ -111,7 +111,7 @@ pub(super) fn target(
     select(rows, |h| hint_key(&h.text) == key)
 }
 
-pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
+pub(super) fn attach(memory: &mut Value, topic: &mut Topic, mut h: Highlight, evidence: Value) {
     let replaces = std::mem::take(&mut h.replaces);
     h.topic.clear();
     h.subject.clear();
@@ -135,7 +135,7 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         let prior = &topic.related[index];
         let changed = prior.text != h.text || prior.turn_id != h.turn_id || prior.quote != h.quote;
         if changed || prior.kind != h.kind {
-            conversation::deferral::forget(topic, index);
+            conversation::deferral::forget(memory, topic, index);
         }
         let old = &mut topic.related[index];
         if h.kind == super::store::Kind::Action {
@@ -238,7 +238,7 @@ pub(super) fn import_notes(
             .max();
         if let Some((_, n)) = best {
             let target = &mut state.topics[n];
-            attach(target, h, evidence);
+            attach(&mut state.memory, target, h, evidence);
             continue;
         }
         let mut fields = serde_json::Map::new();
@@ -267,7 +267,7 @@ pub(super) fn import_notes(
             related: vec![],
             questions: vec![],
         };
-        attach(&mut topic, h, evidence);
+        attach(&mut state.memory, &mut topic, h, evidence);
         state.topics.push(topic);
     }
 }
@@ -336,7 +336,12 @@ pub(super) mod tests {
         }))
         .unwrap();
         let fact=serde_json::from_value(json!({"kind":"observation","turn_id":3,"text":"Last query","quote":"last query","replaces":"Search"})).unwrap();
-        attach(&mut topic, fact, json!({"turn_id":3,"quote":"last query"}));
+        attach(
+            &mut Value::Null,
+            &mut topic,
+            fact,
+            json!({"turn_id":3,"quote":"last query"}),
+        );
         assert_eq!(topic.related[0].turn_id, 3);
         assert_eq!(topic.title, "Search");
         assert_eq!(topic.fields["kind"], "question");

@@ -384,6 +384,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
 }
 
 fn return_question_entry(
+    memory: &mut Value,
     source: &mut Topic,
     dest: &Topic,
     entry: &Value,
@@ -407,7 +408,7 @@ fn return_question_entry(
         let mut copy = h.clone();
         copy.entry_id.clone_from(&previous.entry_id);
         source.fields.remove("summary");
-        super::board::attach(source, copy, proof.clone());
+        super::board::attach(memory, source, copy, proof.clone());
     }
 }
 
@@ -443,9 +444,14 @@ fn unmerge_split_action(
     }
 }
 
-// A folded question can hide a source link. Keep a chain of verified
-// caption edits for that task so Undo can distinguish them from new proof.
-pub(super) fn reanchor_action(memory: &mut Value, topic: &Topic, index: usize, old: &str) {
+// A folded question can hide a source link. Each journal keeps either a
+// verified quote chain or a permanent revocation (false) for that link.
+pub(super) fn revise_action(
+    memory: &mut Value,
+    topic: &Topic,
+    index: usize,
+    reanchor_from: Option<&str>,
+) {
     let action = &topic.related[index];
     let id = tasks::task_id(topic, action, index);
     for entry in memory
@@ -463,7 +469,14 @@ pub(super) fn reanchor_action(memory: &mut Value, topic: &Topic, index: usize, o
             {
                 continue;
             }
+            let Some(old) = reanchor_from else {
+                entry["reanchors"][task] = json!(false);
+                continue;
+            };
             let prior = &entry["reanchors"][task];
+            if prior == false {
+                continue;
+            }
             let start = if prior[1] == old {
                 prior[0].as_str().unwrap_or(old)
             } else {
@@ -641,7 +654,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 || entry["adopted_follow_ups"][&source.questions[i].question_id] == *task
                 || legacy_adoption;
             let still_linked = current.follow_up.as_ref().is_some_and(same_task);
-            if withdrawn || !still_linked && (was_linked || changed_tasks.contains(task)) {
+            if withdrawn
+                || entry["reanchors"][task] == false
+                || !still_linked && (was_linked || changed_tasks.contains(task))
+            {
                 source.questions[i].follow_up = None;
             }
         }
@@ -689,7 +705,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             continue;
         }
         if reasked {
-            return_question_entry(&mut source, dest, &entry, i, current);
+            return_question_entry(&mut board.memory, &mut source, dest, &entry, i, current);
         }
         questions.insert(current.question_id.clone(), original.question_id.clone());
         if changed {

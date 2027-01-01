@@ -1043,6 +1043,7 @@ pub(super) fn merge(
                         && h.text == text
                 });
             super::board::attach(
+                memory,
                 &mut item,
                 Highlight {
                     intent: if kind == Kind::Action {
@@ -1073,7 +1074,7 @@ pub(super) fn merge(
         }
         let new_action = kind == Kind::Action && item.related.len() > previous_count;
         if status == "deferred" || kind == Kind::Action && attach && !metadata_only {
-            deferral::record(&mut item, &proof, new_action);
+            deferral::record(memory, &mut item, &proof, new_action);
         }
         if !item.questions.iter().any(SpokenQuestion::pending) {
             deferral::clear_candidates(&mut item);

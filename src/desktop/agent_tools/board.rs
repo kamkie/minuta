@@ -822,11 +822,11 @@ pub(super) fn apply(
                             h.entry_id == *key && h.turn_id == turn_id && h.kind != Kind::Question
                         })
                         .ok_or_else(rejected)?;
+                    revised(&item.related[n].quote)?;
                     if !reanchor {
-                        conversation::deferral::forget(item, n);
+                        conversation::deferral::forget(&mut board.memory, item, n);
                     }
                     let fact = &mut item.related[n];
-                    revised(&fact.quote)?;
                     let old = fact.quote.clone();
                     if retract {
                         item.related.remove(n);
@@ -837,8 +837,9 @@ pub(super) fn apply(
                         }
                         fact.quote = quote.to_owned();
                         if reanchor && fact.kind == Kind::Action {
-                            merge::reanchor_action(&mut board.memory, item, n, &old);
+                            merge::revise_action(&mut board.memory, item, n, Some(&old));
                             conversation::deferral::record(
+                                &mut board.memory,
                                 item,
                                 &conversation::evidence(turn, quote),
                                 false,
