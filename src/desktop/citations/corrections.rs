@@ -52,6 +52,32 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
     (raw[original..] == shown[display..]).then_some(spans)
 }
 
+// The words distinguishing a repeated source locate the edit, but stay
+// unchanged. Keep their byte boundaries reversible in both directions.
+// Never split a changed token or treat an insertion as a substitution.
+fn context(a: &str, b: &str) -> (usize, usize) {
+    fn shared(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        let mut edge = 0;
+        let mut bytes = 0;
+        for (c, d) in a.zip(b) {
+            if c != d {
+                break;
+            }
+            bytes += c.len_utf8();
+            if c.is_whitespace() {
+                edge = bytes;
+            }
+        }
+        edge
+    }
+    let prefix = shared(a.chars(), b.chars());
+    let suffix = shared(a.chars().rev(), b.chars().rev());
+    if prefix + suffix >= a.len().min(b.len()) {
+        return (0, 0);
+    }
+    (prefix, suffix)
+}
+
 // Only boundaries in unchanged text or at the edges of an edit are reversible.
 fn translate(at: usize, spans: &[Span<'_>], to_raw: bool) -> Option<usize> {
     let (mut from, mut to) = (0, 0);
@@ -65,7 +91,12 @@ fn translate(at: usize, spans: &[Span<'_>], to_raw: bool) -> Option<usize> {
             break;
         }
         if at < source.end {
-            return None;
+            let (prefix, suffix) = context(&span.edit.heard, &span.edit.likely);
+            if at - source.start <= prefix {
+                break;
+            }
+            let tail = source.end - at;
+            return (tail <= suffix).then(|| target.end - tail);
         }
         (from, to) = (source.end, target.end);
     }
@@ -119,7 +150,7 @@ pub(in crate::desktop) fn compose_edits(
     let start = row.display_text.find(&edit.heard)?;
     let end = start + edit.heard.len();
     let first = spans.partition_point(|s| s.shown.end <= start);
-    let after = spans.partition_point(|s| s.shown.start < end);
+    let mut after = spans.partition_point(|s| s.shown.start < end);
     let overlaps = &spans[first..after];
     let left = overlaps.first().map_or(start, |s| start.min(s.shown.start));
     let right = overlaps.last().map_or(end, |s| end.max(s.shown.end));
@@ -137,9 +168,25 @@ pub(in crate::desktop) fn compose_edits(
         let hi = spans[after..]
             .first()
             .map_or(row.raw_text.len(), |s| s.raw.start);
-        let range = distinguish(&row.raw_text, a..b, lo..hi)?;
-        let from = left.checked_sub(a - range.start)?;
-        let to = new_end + (range.end - b);
+        let range = if let Some(range) = distinguish(&row.raw_text, a..b, lo..hi) {
+            range
+        } else {
+            // A tight gap cannot distinguish this occurrence on its own.
+            // Absorb just the nearer unique component and retain all others.
+            let prev = spans[..first].last();
+            let next = spans.get(after);
+            if let Some(prev) = prev
+                && next.is_none_or(|next| a - prev.raw.start <= next.raw.end - b)
+            {
+                parts.pop();
+                prev.raw.start..b
+            } else {
+                after += 1;
+                a..next?.raw.end
+            }
+        };
+        let from = translate(range.start, &spans, false)?;
+        let to = translate(range.end, &spans, false)? - edit.heard.len() + edit.likely.len();
         parts.push(Correction {
             heard: row.raw_text.get(range)?.into(),
             likely: display.get(from..to)?.into(),
@@ -160,6 +207,23 @@ pub(in crate::desktop) fn compose_edits(
         combined.likely = likely.into();
     }
     Some(parts)
+}
+
+// Remove the shared excerpt before aligning the surrounding text. Otherwise
+// a long moved phrase can dominate the alignment. The cut must have exactly
+// one best position in the other reading, even among tied edit paths.
+fn unique_cut(before: &str, after: &str, left: &str, right: &str) -> bool {
+    use crate::desktop::conversation::prefix_distances;
+    let mut other = left.chars().chain(right.chars()).collect::<Vec<_>>();
+    let head = prefix_distances(&before.chars().collect::<Vec<_>>(), &other);
+    other.reverse();
+    let tail = prefix_distances(&after.chars().rev().collect::<Vec<_>>(), &other);
+    let cut = left.chars().count();
+    let cost = head[cut] + tail[other.len() - cut];
+    head.iter()
+        .zip(tail.iter().rev())
+        .enumerate()
+        .all(|(i, (a, b))| i == cut || a + b > cost)
 }
 
 // Compare the exact words touched by a quote, including context between
@@ -197,10 +261,31 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
             && after.split_whitespace().count() == right.split_whitespace().count()
             && before.rsplit(char::is_whitespace).next() == left.rsplit(char::is_whitespace).next()
             && after.split(char::is_whitespace).next() == right.split(char::is_whitespace).next();
-        let anchored = (before == left || after == right)
-            && unique(&edit.heard, text)
-            && unique(&edit.likely, text);
-        whole(before, after) && (aligned || anchored)
+        if !whole(before, after) {
+            return false;
+        }
+        if aligned {
+            return true;
+        }
+        if !unique(&edit.heard, text) || !unique(&edit.likely, text) {
+            return false;
+        }
+        // A shared edge already fixes the location. For an interior passage
+        // in a spaceless run, check both adjacent letters and both mappings.
+        before == left
+            || after == right
+            || (left
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() && before.ends_with(c))
+                && right
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() && after.starts_with(c))
+                && edit.heard.chars().count() <= 600
+                && edit.likely.chars().count() <= 600
+                && unique_cut(before, after, left, right)
+                && unique_cut(left, right, before, after))
     })
 }
 
@@ -217,7 +302,15 @@ pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> boo
         return false;
     }
     let Some(spans) = spans(row) else {
-        return false;
+        // An older edit may have matched overlapping copies. Without a
+        // verified replay, trust only an unambiguous original excerpt in
+        // unchanged whole words outside the disputed range.
+        let raw = &row.raw_text;
+        let shown = &row.display_text;
+        let (prefix, suffix) = context(raw, shown);
+        return !unique(raw, quote)
+            || !unique(shown, quote)
+            || !(raw[..prefix].contains(quote) || raw[raw.len() - suffix..].contains(quote));
     };
     spans.iter().any(|span| {
         row.display_text

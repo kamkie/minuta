@@ -1985,6 +1985,7 @@ impl Desktop {
             && priority.is_empty()
             && !prior.is_empty();
         let explicitly_requested = requested;
+        let repair = std::mem::take(&mut self.session.hint_repair);
         let requested = requested || explore;
 
         self.session.priority.clear();
@@ -2054,6 +2055,7 @@ impl Desktop {
                     speaker == "Ja" && actions::question_mark(words)
                 }),
             requested: explicitly_requested,
+            repair,
             voice_request: voice_request.clone(),
             reword,
             echoes,
@@ -2810,6 +2812,7 @@ impl Desktop {
         if let Some(run) = run {
             if run.requested && !run.voice_handled && !self.session.hint_requested {
                 self.session.hint_requested = true;
+                self.session.hint_repair = run.repair;
                 self.session.voice_hint.clone_from(&run.voice_request);
                 self.session.priority.clone_from(&run.priority);
             }

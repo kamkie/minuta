@@ -167,6 +167,7 @@ pub(super) struct MeetingSession {
     pub automatic_words: std::collections::HashSet<String>,
     pub initial_words: Option<std::collections::HashSet<String>>,
     pub hint_requested: bool,
+    pub hint_repair: bool,
     pub correction: Option<u64>,
     pub turn_menu: Option<u64>,
     pub turn_actions: bool,

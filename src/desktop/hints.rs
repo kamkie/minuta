@@ -16,12 +16,17 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub preview_at: Option<u64>,
     pub source_changed: bool,
+    // These previews already own their retries, even if the final omits them.
+    pub corrected_previews: HashSet<usize>,
     pub joined_sources: HashSet<u64>,
     pub preview_offset: usize,
     pub priority: String,
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    // A scheduled replacement still asks the model for a requested card,
+    // but does not signal a new choice by the user.
+    pub repair: bool,
     pub local_turns: Vec<u64>,
     pub dismissed_during: HashSet<String>,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
@@ -49,7 +54,7 @@ pub(super) fn spoken(text: &str) -> HashSet<String> {
         .map(wording)
         .collect()
 }
-pub(super) fn same(x: &Hint, y: &Hint) -> bool {
+fn same(x: &Hint, y: &Hint) -> bool {
     (!x.experiment.is_empty() && x.experiment == y.experiment)
         || wording(&x.text) == wording(&y.text)
         || x.topic == y.topic
@@ -64,7 +69,7 @@ fn matches_card(x: &Hint, y: &Hint, requested: bool) -> bool {
         same(x, y)
     }
 }
-fn same_topic(state: &MeetingTopics, x: &Hint, y: &Hint) -> bool {
+pub(super) fn same_topic(state: &MeetingTopics, x: &Hint, y: &Hint) -> bool {
     if !x.topic.is_empty() && !y.topic.is_empty() {
         return x.topic == y.topic;
     }

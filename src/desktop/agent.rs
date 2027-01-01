@@ -501,6 +501,7 @@ impl Desktop {
             s.urgent || s.deferred_question,
             s.qa_due,
         );
+        let repair = s.hint_repair;
         let previous = self.session.hint_run.take();
         let Some(mut guidance) = self.guidance(kept.2.clone(), true, cx) else {
             self.session.hint_run = previous;
@@ -555,6 +556,7 @@ impl Desktop {
                                             .any(|h| h.hint_id == *id && h.retiring && !h.hidden)
                                     }));
                                 next.dismissed_during.extend(run.dismissed_during);
+                                next.corrected_previews.extend(run.corrected_previews);
                                 next.joined_sources.extend(run.joined_sources);
                             }
                         }
@@ -564,6 +566,9 @@ impl Desktop {
                     return;
                 }
                 // The next batch answers it.
+                if !v.session.hint_requested {
+                    v.session.hint_repair = repair;
+                }
                 v.session.hint_requested |= kept.0;
                 v.session.voice_hint = kept.1;
                 v.session.priority = kept.2;
@@ -977,6 +982,11 @@ impl Desktop {
                     if action == A::SkipTurn
                         && let Some(run) = &self.session.hint_run
                     {
+                        if let Some(delta) = &mut self.session.drafts.delta {
+                            for &id in &run.corrected_previews {
+                                delta.cancel_retry(id);
+                            }
+                        }
                         run.discard(&mut self.hints);
                     }
                     self.log("agent_skip");

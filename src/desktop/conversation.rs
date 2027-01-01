@@ -1346,7 +1346,7 @@ pub(super) fn corrections(
                 && r.manual_edit.is_none()
                 && r.resegment.is_none()
                 && r.correction.is_none()
-                && r.raw_text.matches(&heard).count() == 1
+                && super::citations::unique(&r.raw_text, &heard)
         }) else {
             continue;
         };
@@ -1485,7 +1485,7 @@ fn close_spelling(heard: &str, likely: &str) -> bool {
     matched[split.len()]
 }
 
-fn prefix_distances(word: &[char], text: &[char]) -> Vec<usize> {
+pub(super) fn prefix_distances(word: &[char], text: &[char]) -> Vec<usize> {
     let mut costs = (0..=text.len()).collect::<Vec<_>>();
     for (i, c) in word.iter().enumerate() {
         let mut diagonal = costs[0];

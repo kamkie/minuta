@@ -937,7 +937,7 @@ pub(super) fn apply(
         ));
     }
     let heard = heard.trim();
-    if heard.is_empty() || row.visible().matches(heard).count() != 1 {
+    if heard.is_empty() || !crate::desktop::citations::unique(row.visible(), heard) {
         return Err(Reject::invalid(
             "heard_not_unique",
             "Copy a span that occurs exactly once in the current text.",
