@@ -347,6 +347,15 @@ pub(super) fn apply(m: &mut Meeting, ledger: &Ledger, base: u64, op: HintOp, pre
                 item["operation"] = json!("merge_topics");
                 item["targets"] = json!(targets);
             }
+            // An expired card can lose its source after the request (or a
+            // steer) took its snapshot. Rank a valid new proposal on its
+            // own, keeping a deliberate dismissal as a blocked update.
+            if let Some(run) = m.run.as_deref_mut() {
+                run.prior.retain(|(_, old)| {
+                    !opportunities::outdated(m.topics, old)
+                        || run.dismissed_during.contains(&super::hint_key(&old.text))
+                });
+            }
             if preview {
                 // A merge button acts on the board, which is still provisional.
                 if item["operation"].is_null()

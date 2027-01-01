@@ -903,3 +903,67 @@ fn superseding_request(cx: &mut gpui_kit::TestAppContext, preview: bool, case: &
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
+
+#[gpui_kit::test]
+fn corrected_expiry_allows_a_valid_inflight_revision(cx: &mut gpui_kit::TestAppContext) {
+    for case in ["unchanged", "dismissed", "corrected"] {
+        let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+        let mut server = attach(&f, &agent, context.path());
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            server.begin("count").await;
+            server
+                .answer(
+                    "count",
+                    &update(card("Can they deliver 40 trays?", json!([1]))),
+                    100,
+                )
+                .await;
+            let turn = server.begin("rewrite").await;
+            assert_eq!(state(&turn)["guidance"]["reword"], true);
+            wait.await.unwrap();
+            let mut answer = card("Confirm the rice delivery", json!([2]));
+            answer["board_ops"] = json!([]);
+            server.answer("rewrite", &update(answer), 200).await;
+            assert!(server.receive().await.is_none());
+        });
+        spin(&f);
+        act(&f, cx, |v, _, _| v.prefs.automatic = false);
+        update_hint(&f, cx);
+        f.until(cx, idle);
+        update_hint(&f, cx);
+        f.until(cx, |_| agent.running());
+        act(&f, cx, |v, w, cx| {
+            assert_eq!(v.session.hint_run.as_ref().unwrap().prior.len(), 1);
+            if case == "dismissed" {
+                v.click(A::Hide(0), w, cx);
+            } else {
+                v.hints[0].remaining = Duration::ZERO;
+                v.automate(Duration::ZERO, w, cx);
+            }
+            assert!(visible(v).is_empty());
+            if case != "unchanged" {
+                correct_caption(v, cx, 1, "40", "14", false);
+                assert_eq!(v.topics.memory["history"][0]["state"], "source_changed");
+            }
+        });
+        finish.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            if case == "dismissed" {
+                assert!(visible(v).is_empty());
+            } else {
+                assert_eq!(visible(v), ["Confirm the rice delivery"], "{case}");
+                let new = v.hints.iter().find(|h| !h.hidden).unwrap();
+                assert_eq!(new.source_turn_ids, [2]);
+                let row = &v.topics.memory["history"][new.record.unwrap()];
+                assert_eq!(row["previous"].as_u64(), (case == "unchanged").then_some(0));
+            }
+        });
+        no_repeat(&f, cx);
+        assert_eq!(task(&dir, "memory")["calls"], 2);
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
