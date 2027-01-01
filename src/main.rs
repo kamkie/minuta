@@ -392,7 +392,7 @@ fn account_status() -> serde_json::Value {
             }
         })
     };
-    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"cohere":cohere::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced()})
+    serde_json::json!({"personal":status("personal"),"work":status("work"),"whisper":whisper::check().is_ok(),"cohere":cohere::check().is_ok(),"voices":voices::installed(),"nemotron":voices::enhanced(),"nemotron_timed":voices::timed_available()})
 }
 
 fn switch_audio(app: &App, id: String, ids: audio::Choices) -> Result<audio::Routes> {

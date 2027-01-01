@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
-pub(super) fn runtime() -> Option<PathBuf> {
-    let root = crate::runtime_dir("speakers")?;
+fn activity_installed(root: &std::path::Path) -> bool {
     // The fallback aligner checks its own language pack when it loads. Timed
     // captions and speaker activity work without either wav2vec2 model.
     [
@@ -15,7 +14,33 @@ pub(super) fn runtime() -> Option<PathBuf> {
     ]
     .iter()
     .all(|f| root.join(f).is_file())
-    .then_some(root)
+}
+
+pub(super) fn timed_runtime() -> Option<PathBuf> {
+    crate::runtime_dir("speakers").filter(|root| activity_installed(root))
+}
+
+pub fn timed_available() -> bool {
+    timed_runtime().is_some()
+}
+
+fn aligner_installed(root: &std::path::Path) -> bool {
+    [
+        "wav2vec2_fairseq_base_ls960_asr_ls960.pth",
+        "pl/pytorch_model.bin",
+        "pl/config.json",
+        "pl/preprocessor_config.json",
+        "pl/vocab.json",
+        "pl/special_tokens_map.json",
+        "nltk/tokenizers/punkt_tab/english/abbrev_types.txt",
+        "nltk/tokenizers/punkt_tab/polish/abbrev_types.txt",
+    ]
+    .iter()
+    .all(|f| root.join(f).is_file())
+}
+
+pub(super) fn runtime() -> Option<PathBuf> {
+    timed_runtime().filter(|root| aligner_installed(root))
 }
 
 pub fn enhanced() -> bool {
@@ -455,6 +480,25 @@ pub async fn align(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_speaker_install_supports_cohere_but_not_whisperx() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("env/Scripts")).unwrap();
+        for file in [
+            "env/Scripts/python.exe",
+            "sortformer.onnx",
+            "sortformer_stream.py",
+        ] {
+            std::fs::write(root.join(file), []).unwrap();
+        }
+        assert!(activity_installed(root));
+        assert!(!aligner_installed(root));
+        std::fs::write(root.join("wav2vec2_fairseq_base_ls960_asr_ls960.pth"), []).unwrap();
+        assert!(!aligner_installed(root));
+    }
+
     #[test]
     fn reconcile_preserves_offline_split_of_a_merged_live_voice() {
         let track = VoiceTrack {

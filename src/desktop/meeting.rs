@@ -564,7 +564,7 @@ impl Desktop {
                     "starting" => t("Starting speaker detection…").into(),
                     _ => format!(
                         "{} · {}",
-                        if self.accounts["nemotron"] == true {
+                        if self.accounts["nemotron"] == true || self.cohere_speakers(cx) {
                             "Nemotron 3"
                         } else {
                             "pyannote"

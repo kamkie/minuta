@@ -792,6 +792,11 @@ impl Desktop {
         .detach();
     }
 
+    fn cohere_speakers(&self, cx: &App) -> bool {
+        self.accounts["nemotron_timed"] == true
+            && self.get("speech", cx).trim() == crate::cohere::ID
+    }
+
     fn preload_speakers(&self, cx: &App) {
         let speech = self.get("speech", cx);
         if self.recording

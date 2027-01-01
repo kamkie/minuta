@@ -49,6 +49,26 @@ class SpeakerRules(unittest.TestCase):
         self.assertIsNone(worker["turn_labels"]({}, "en", req, None, missing))
         self.assertIsNone(worker["offline_labels"]({}, "pl", "Jeden", None, 0, 160, [1, 2], missing))
 
+    def test_offline_keeps_live_splits_without_an_alignment_language(self):
+        offline = worker["offline"]
+        for languages in (["de"], ["pl", "en"]):
+            for clipped in (False, True):
+                with self.subTest(languages=languages, clipped=clipped):
+                    frames = [1] * 5 + [2] * 5
+                    request = dict(rows=[[0, 800, "One two"]], languages=languages,
+                                   short={"0": frames} if clipped else {})
+                    stdin, np, activity = MagicMock(), MagicMock(), MagicMock()
+                    activity.return_value.__getitem__.return_value.sum.return_value = len(frames)
+                    stdin.buffer = io.BytesIO(json.dumps(request).encode() + b"\n")
+                    np.flatnonzero.return_value = [0] if clipped else [0, 1]
+                    np.where.return_value = frames
+                    np.trim_zeros.return_value.tolist.return_value = frames
+                    with (patch.dict(sys.modules, {"lingua": None}), patch("sys.stdin", stdin),
+                          patch.dict(offline.__globals__, np=np, offline_activity=activity)):
+                        result = offline()
+                    self.assertEqual(result["fallback"], [0])
+                    self.assertEqual(len(result["turns"]), 1)
+
     def test_only_sustained_solo_speech_bypasses_word_alignment(self):
         solo = worker["single_voice"]
         speech = [2]*20 + [-1]*4 + [2]*16

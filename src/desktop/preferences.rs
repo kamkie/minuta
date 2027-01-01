@@ -513,19 +513,26 @@ impl Desktop {
                     .child(reason),
             );
         }
-        let installed = self.accounts["voices"] == true;
+        let timed_only = self.accounts["nemotron"] != true && self.cohere_speakers(cx);
+        let installed = self.accounts["voices"] == true || timed_only;
         d = d
             .when(!self.private_meeting(),|d|d.child(self.toggle(Flag::VoiceCommands,t("Voice commands when muted in Teams"),p.voice_commands,cx)))
             .child(self.toggle(Flag::Teams, t("Speaker names from the Teams transcript"), p.teams, cx))
             .child(self.small(t("Open the transcript in Teams to match names to speech.")))
             .child(self.check(
                 A::Toggle(Flag::Voices),
-                t(if self.accounts["nemotron"]==true {"Local speakers · Nemotron 3 + WhisperX"} else if installed {"Local speaker detection · pyannote"} else {"Local speaker detection"}).into(),
+                if timed_only {
+                    tr("Local speakers · Nemotron 3", "Lokalne rozpoznawanie mówców · Nemotron 3")
+                } else {
+                    t(if self.accounts["nemotron"]==true {"Local speakers · Nemotron 3 + WhisperX"} else if installed {"Local speaker detection · pyannote"} else {"Local speaker detection"})
+                }.into(),
                 p.voices && installed,
                 !self.recording && installed,
                 cx,
             ))
-            .child(self.small(if self.accounts["nemotron"]==true && matches!(self.mode(),Mode::Device|Mode::Private) {
+            .child(self.small(if timed_only {
+                tr("Uses Cohere word times to label computer audio live.", "Rozpoznaje mówców na żywo w dźwięku z komputera na podstawie czasów słów z Cohere.")
+            } else if self.accounts["nemotron"]==true && matches!(self.mode(),Mode::Device|Mode::Private) {
                 tr("Keep live speaker labels at Stop. Refine them later in Quality.","Po zatrzymaniu zachowaj oznaczenia mówców na żywo. Możesz je dopracować w zakładce Jakość.")
             } else {t(if self.accounts["nemotron"]==true {
                 "Labels computer audio live and separates speakers within each turn after Stop. Teams names and manual edits take priority."

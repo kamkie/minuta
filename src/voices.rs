@@ -18,7 +18,7 @@ use tokio::{
 mod evidence;
 mod nemotron;
 mod turns;
-pub use nemotron::{VoiceTrack, WordLabels, align, enhanced};
+pub use nemotron::{VoiceTrack, WordLabels, align, enhanced, timed_available};
 pub use turns::Preload;
 
 fn legacy() -> Option<PathBuf> {
@@ -439,15 +439,26 @@ impl Worker {
     pub fn start(feed: &Feed, dir: &Path, timed: bool) -> Self {
         let (tx, rx) = mpsc::channel(160);
         let mut task = JoinSet::new();
-        feed.lock().unwrap().voices.status = Some("starting");
+        let cohere = {
+            let mut c = feed.lock().unwrap();
+            c.voices.status = Some("starting");
+            c.cohere_words.is_some()
+        };
+        let runtime = if cohere {
+            nemotron::timed_runtime()
+        } else {
+            nemotron::runtime()
+        };
         let turns = if timed {
-            nemotron::runtime().map(|root| turns::Aligner::start(root, feed, dir))
+            runtime
+                .clone()
+                .map(|root| turns::Aligner::start(root, feed, dir))
         } else {
             None
         };
         let (feed, dir) = (feed.clone(), dir.to_owned());
         task.spawn(async move {
-            let result = run(nemotron::runtime().or_else(legacy), rx, &feed, &dir).await;
+            let result = run(runtime.or_else(legacy), rx, &feed, &dir).await;
             if let Err(error) = &result {
                 failed(&feed, &dir, error.kind());
             }

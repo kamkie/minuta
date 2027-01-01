@@ -3255,6 +3255,44 @@ fn microphone_menu_separates_labels_from_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn partial_nemotron_is_only_available_to_cohere(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.ui.show(Page::Models);
+            v.accounts = serde_json::json!({"nemotron_timed":true,"nemotron":false,"voices":false});
+            v.prefs.voices = true;
+            v.prefs.audio[1].enabled = true;
+            v.set("speech", crate::cohere::ID, w, cx);
+            assert!(v.config(cx).voices);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let checkbox = w.find("Toggle(Voices)");
+        let label = checkbox.label().unwrap();
+        assert!(label.contains("Nemotron 3") && !label.contains("WhisperX"));
+        entity.update(cx, |v, cx| {
+            v.set("speech", "gpt-live-transcribe", w, cx);
+            assert!(!v.config(cx).voices);
+            // A separate pyannote installation still works for cloud captions.
+            v.accounts["voices"] = serde_json::json!(true);
+            assert!(v.config(cx).voices);
+            assert!(!v.cohere_speakers(cx));
+            v.preload_speakers(cx);
+            assert!(v.backend.preload.lock().unwrap().is_none());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(
+            w.find("Toggle(Voices)")
+                .label()
+                .unwrap()
+                .contains("pyannote")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn preload_only_for_timed_computer_speech(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {

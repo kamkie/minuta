@@ -434,13 +434,14 @@ def offline():
             if choose is None:
                 choose = language_selector(rows, request["languages"])
             lang = choose(i)
-            if lang:
-                labels = offline_labels(aligners, lang, text, audio[start*16:end*16],
-                                        0, end-start, prior)
-                if labels and len({v for _, v in labels if v}) > 1:
-                    live.append(i)
-                    results.append([[start+ms, v] for ms, v in labels])
-                    continue
+            labels = offline_labels(aligners, lang, text, audio[start*16:end*16],
+                                    0, end-start, prior) if lang else None
+            if labels and len({v for _, v in labels if v}) > 1:
+                live.append(i)
+                results.append([[start+ms, v] for ms, v in labels])
+                continue
+            if labels is None:
+                fallback.append(i)
         # Word timing can only change the choice when there are competing voices.
         if len(voices) < 2:
             speaker = int(voices[0]+1) if len(voices) and mask.sum() >= 4 else 0
@@ -453,10 +454,8 @@ def offline():
         if choose is None:
             choose = language_selector(rows, request["languages"])
         lang = choose(i)
-        if not lang:
-            results.append([[start, dominant(ids, start, end)]])
-            continue
-        labels = offline_labels(aligners, lang, text, audio, start, end, ids)
+        # Without word alignment, keep an existing live split in the archive.
+        labels = offline_labels(aligners, lang, text, audio, start, end, ids) if lang else None
         if labels is None:
             fallback.append(i)
             labels = [[start, dominant(ids, start, end)]]

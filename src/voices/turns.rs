@@ -199,6 +199,7 @@ fn next_job(
     compare: bool,
 ) -> Option<Job> {
     tried.retain(|start, _| *start >= recent);
+    let mut next = None;
     for (&(start, source), row) in c.turns.range((recent, 0)..) {
         if source != 1
             || c.assigned.is_some()
@@ -223,7 +224,6 @@ fn next_job(
         {
             continue;
         }
-        tried.insert(start, (row.turn_id, end, text.into()));
         let mixed = c.voices.mixed(start, end).is_some();
         let voice = if !mixed && compare && (750..=12000).contains(&(end - start)) {
             c.voices
@@ -234,6 +234,7 @@ fn next_job(
             None
         };
         if voice.is_none() && (!mixed || text.split_whitespace().nth(1).is_none()) {
+            tried.insert(start, (row.turn_id, end, text.into()));
             continue;
         }
         // A correction or a newly claimed playback tail can change the text or span.
@@ -248,6 +249,11 @@ fn next_job(
                     && words.iter().all(|&(_, a, b)| a < b && b <= end - start)
                     && words.windows(2).all(|p| p[0].2 <= p[1].1)
             });
+        // Keep the first audio job queued while looking for an immediate vote.
+        // An untimed request may need to load a WhisperX language pack.
+        if next.is_some() && words.is_none() {
+            continue;
+        }
         let mut header = if voice.is_some() {
             serde_json::json!({"duration":end-start,"embedding":true})
         } else {
@@ -272,7 +278,7 @@ fn next_job(
         .to_string()
         .into_bytes();
         header.push(b'\n');
-        return Some(Job {
+        next = Some(Job {
             start,
             end,
             id: row.turn_id,
@@ -281,8 +287,13 @@ fn next_job(
             voice,
             needs_audio: words.is_none(),
         });
+        if words.is_some() || c.cohere_words.is_none() {
+            break;
+        }
     }
-    None
+    let job = next?;
+    tried.insert(job.start, (job.id, job.end, job.text.clone()));
+    Some(job)
 }
 
 fn compare_turns(feed: &Feed, dir: &Path, samples: &mut Vec<Sample>, new: Sample) {
@@ -475,6 +486,32 @@ async fn run_aligner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_votes_precede_queued_alignment_without_losing_the_untimed_job() {
+        let mut c = crate::live::Captions::default();
+        c.voices.separate = true;
+        for start in [0, 1600, 3200] {
+            let end = start + 1600;
+            c.voices
+                .extend(end, vec![(start, start + 800, 1), (start + 800, end, 2)])
+                .unwrap();
+            c.spans.insert((start, 1), (end, 0));
+            c.turns.insert(
+                (start, 1),
+                crate::store::TranscriptTurn::new(start + 1, "One two"),
+            );
+        }
+        let words = vec![("One".to_owned(), 0, 800), ("two".to_owned(), 800, 1600)];
+        c.cohere_words = Some(BTreeMap::from([(1600, words.clone()), (3200, words)]));
+        let mut tried = BTreeMap::new();
+        for expected in [1600, 3200, 0] {
+            let job = next_job(&c, 0, &mut tried, true).unwrap();
+            assert_eq!(job.start, expected);
+            assert_eq!(job.needs_audio, expected == 0);
+        }
+        assert!(next_job(&c, 0, &mut tried, true).is_none());
+    }
 
     #[test]
     fn cohere_times_follow_the_visible_words_on_the_clip_clock() {

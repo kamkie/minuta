@@ -2465,7 +2465,7 @@ pub async fn run(
     {
         let mut c = feed.lock().unwrap();
         c.languages = settings.borrow().languages.clone();
-        if engine.is_some() && settings.borrow().voices && crate::voices::enhanced() {
+        if engine.is_some() && settings.borrow().voices && crate::voices::timed_available() {
             c.cohere_words = Some(BTreeMap::new());
             c.preload = None;
         }
