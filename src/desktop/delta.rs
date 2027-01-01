@@ -23,6 +23,48 @@ struct FollowUp {
     unanswered: Option<(Option<String>, String)>,
 }
 
+/// Captions a request was given: when, and with which wording.
+#[derive(Default)]
+struct Sent {
+    at: Read,
+    words: std::collections::BTreeMap<u64, String>,
+}
+
+impl Sent {
+    /// A caption it was given earlier keeps its first wording.
+    fn add(&mut self, rows: &[TranscriptTurn], edits: &Edits) {
+        for row in rows {
+            self.at.entry(row.turn_id).or_insert_with(|| {
+                self.words.insert(row.turn_id, row.visible().to_owned());
+                edits.len()
+            });
+        }
+    }
+
+    /// The agent knows the wording it chose itself, unless it has yet to
+    /// learn about an earlier correction of that caption.
+    fn reword(&mut self, before: &[TranscriptTurn], after: &[TranscriptTurn]) {
+        for (old, new) in before.iter().zip(after) {
+            if let Some(words) = self.words.get_mut(&old.turn_id)
+                && words == old.visible()
+            {
+                new.visible().clone_into(words);
+            }
+        }
+    }
+
+    /// Captions that no longer say what the request was given. A correction
+    /// that was taken back leaves it right.
+    fn corrected(&self, rows: &[TranscriptTurn], edits: &Edits) -> std::collections::BTreeSet<u64> {
+        let mut found = edits.corrected(0, &self.at);
+        found.retain(|id| {
+            let now = rows.iter().find(|r| r.turn_id == *id);
+            now.map(TranscriptTurn::visible) != self.words.get(id).map(String::as_str)
+        });
+        found
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DeltaLive {
     pub engine: Engine,
@@ -41,8 +83,8 @@ pub(super) struct DeltaLive {
     queued: Vec<usize>,
     edits: Edits,
     // A private command can run while the next update waits for its turn.
-    update: Read,
-    command: Read,
+    update: Sent,
+    command: Sent,
     // At most one is pending, however many hints a correction costs.
     follow_up: Option<FollowUp>,
 }
@@ -51,9 +93,7 @@ impl DeltaLive {
     /// The running update has these captions in their current wording, unless
     /// it received them earlier.
     pub(super) fn read(&mut self, rows: &[TranscriptTurn]) {
-        for row in rows {
-            self.update.entry(row.turn_id).or_insert(self.edits.len());
-        }
+        self.update.add(rows, &self.edits);
     }
 
     fn follow_up(&mut self, next: FollowUp) {
@@ -200,7 +240,7 @@ impl Desktop {
         let batch = self.orientation()?;
         let delta = self.session.drafts.delta.as_mut()?;
         delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
-        delta.update.clear();
+        delta.update = Sent::default();
         delta.read(&self.turns);
         // A newer request already works with the corrected captions.
         if self.session.hint_run.as_ref().is_some_and(|r| r.requested) {
@@ -266,6 +306,11 @@ impl Desktop {
         self.apply_delta_call(call, ToolSource::Editor, None, cx)
     }
 
+    #[cfg(test)]
+    pub(super) fn command_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
+        self.apply_delta_call(call, ToolSource::PrivateCommand, None, cx)
+    }
+
     /// Apply one call completely or leave the meeting unchanged.
     fn apply_delta_call(
         &mut self,
@@ -296,8 +341,8 @@ impl Desktop {
             if let Some(live) = &mut self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
                 if command {
-                    let edits = live.edits.len();
-                    live.command = self.turns.iter().map(|r| (r.turn_id, edits)).collect();
+                    live.command = Sent::default();
+                    live.command.add(&self.turns, &live.edits);
                 } else {
                     live.read(&self.turns);
                 }
@@ -357,23 +402,13 @@ impl Desktop {
             self.session.hint_run.clone()
         };
         if let Some(run) = &mut run {
-            let read = if command {
+            let sent = if command {
                 &delta.command
             } else {
                 &delta.update
             };
-            run.read.clone_from(read);
-            run.corrected = delta.edits.corrected(0, read);
-            if !command && let Some((_, rows)) = &delta.covered {
-                // A correction that was taken back leaves the request right.
-                let sent = |id| rows.iter().find(|r| r.turn_id == id);
-                let now = |id| self.turns.iter().find(|r| r.turn_id == id);
-                run.corrected.retain(|&id| {
-                    sent(id)
-                        .zip(now(id))
-                        .is_none_or(|(a, b)| a.visible() != b.visible())
-                });
-            }
+            run.read.clone_from(&sent.at);
+            run.corrected = sent.corrected(&self.turns, &delta.edits);
         }
         let current = || {
             self.session
@@ -458,8 +493,15 @@ impl Desktop {
                 .iter()
                 .map(|r| r.turn_id)
                 .collect::<std::collections::BTreeSet<_>>();
+            let before = self.turns.clone();
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
+            }
+            if !engine.separate_editor
+                && let Some(delta) = &mut self.session.drafts.delta
+            {
+                delta.update.reword(&before, &self.turns);
+                delta.command.reword(&before, &self.turns);
             }
             self.mark_stale_hints(out.edits, cx);
             if !engine.separate_editor && self.agent().is_some() {
@@ -686,6 +728,7 @@ impl Desktop {
             // Expired cards were no longer on offer. The final reply decides
             // about a preview.
             if stage == Some(Stage::Live)
+                && !h.retried
                 && let Some(delta) = &mut self.session.drafts.delta
             {
                 delta.follow_up(FollowUp {
@@ -737,6 +780,18 @@ impl Desktop {
             return;
         }
         let asked = refused().any(|d| d.requested());
+        // The user can still pin the preview of a refused card.
+        for h in self.hints.iter_mut().filter(|h| h.stale) {
+            if run.preview.contains(&h.hint_id) || refused().any(|d| d.proposes(&h.text)) {
+                h.retried = true;
+                let row = h
+                    .record
+                    .and_then(|i| opportunities::history(&self.topics).get(i));
+                if let Some(stage) = row.and_then(opportunities::stage) {
+                    opportunities::change(&mut self.topics, h, stage);
+                }
+            }
+        }
         // The user has the answer of a private command and can repeat it.
         let open =
             !run.command && run.requested && !run.voice_handled && (asked || run.timing.shown == 0);

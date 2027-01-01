@@ -2,7 +2,10 @@
 //! move between captions first, so each correction is traced back to the
 //! caption that held them at the time. Positions count letters, not spaces or
 //! sentence punctuation, which is what a moved sentence keeps.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// Captions somebody read, with the number of edits made before that.
 pub(in crate::desktop) type Read = BTreeMap<u64, usize>;
@@ -24,6 +27,69 @@ pub(in crate::desktop) enum Edit {
 }
 
 impl Edit {
+    /// What one correction did to the words of a caption, given as letters.
+    /// Words it only quotes stay where they are. `heard` is the quoted span.
+    /// The last change comes first, so the others keep their positions.
+    pub fn corrected(
+        turn_id: u64,
+        before: &[String],
+        after: &[String],
+        heard: &Range<usize>,
+        material: bool,
+    ) -> Vec<Self> {
+        let length = |words: &[String]| words.iter().map(String::len).sum::<usize>();
+        let spans = if before.len() == after.len() {
+            let changed = (0..before.len()).rev().filter(|&i| before[i] != after[i]);
+            changed.map(|i| (i..i + 1, i..i + 1)).collect()
+        } else {
+            let same = |(a, b): &(&String, &String)| a == b;
+            let first = before.iter().zip(after).take_while(same).count();
+            let rest = before[first..]
+                .iter()
+                .rev()
+                .zip(after[first..].iter().rev());
+            let last = before.len() - rest.take_while(same).count();
+            let (mut from, mut to) = (first, last);
+            if from == to {
+                // New words say something about the quoted words next to them.
+                let at = length(&before[..from]);
+                from -= usize::from(at > heard.start);
+                to += usize::from(at < heard.end);
+            }
+            vec![(from..to, from..after.len() + to - before.len())]
+        };
+        let edit = |(old, new): (Range<usize>, Range<usize>)| {
+            let mut start = length(&before[..old.start]);
+            let (a, b) = (before[old.clone()].concat(), after[new].concat());
+            let (mut a, mut b) = (a.as_str(), b.as_str());
+            // Unspaced text can join two captions in one word. Letters shared
+            // by several different words prove nothing about the meaning.
+            if !material || old.len() == 1 {
+                while let (Some(x), Some(y)) = (a.chars().next(), b.chars().next())
+                    && x == y
+                    && a.len() > x.len_utf8()
+                {
+                    start += x.len_utf8();
+                    (a, b) = (&a[x.len_utf8()..], &b[x.len_utf8()..]);
+                }
+                while let (Some(x), Some(y)) = (a.chars().next_back(), b.chars().next_back())
+                    && x == y
+                    && a.len() > x.len_utf8()
+                {
+                    (a, b) = (&a[..a.len() - x.len_utf8()], &b[..b.len() - x.len_utf8()]);
+                }
+            }
+            Self::Corrected {
+                turn_id,
+                start,
+                old: a.len(),
+                new: b.len(),
+                material,
+            }
+        };
+        spans.into_iter().map(edit).collect()
+    }
+
     /// Where a letter was before this edit.
     fn undo(&self, (id, at): (u64, usize)) -> (u64, usize) {
         match self {

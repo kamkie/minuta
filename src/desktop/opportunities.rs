@@ -43,7 +43,7 @@ pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
         row["id"] = json!(h.topic);
         row["qa"] = json!(h.qa);
         let now = snapshot(h);
-        for key in ["source_turn_ids", "requested", "stale"] {
+        for key in ["source_turn_ids", "requested", "stale", "retried"] {
             if let Some(value) = now.get(key) {
                 row[key] = value.clone();
             } else if let Some(row) = row.as_object_mut() {

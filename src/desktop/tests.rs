@@ -1176,6 +1176,7 @@ fn topics_undo_and_settings_persistence(cx: &mut TestAppContext) {
                 sources: Default::default(),
                 requested: false,
                 stale: false,
+                retried: false,
                 kind: "ask".into(),
                 why: String::new(),
                 hidden: true,

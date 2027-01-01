@@ -2184,6 +2184,83 @@ fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
 }
 
 #[test]
+fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
+    // Captions, spelling fix, correction that matters, captions it changed.
+    type Case<'a> = ([&'a str; 2], Option<[&'a str; 2]>, [&'a str; 2], &'a [u64]);
+    let cases: [Case; 11] = [
+        (
+            ["budżeeet", "20 zł"],
+            Some(["budżeeet 20", "budżet 20"]),
+            ["20", "12"],
+            &[2],
+        ),
+        // Both words are respelled, or one becomes two.
+        (
+            ["budżeeet", "dwadzieśca zł"],
+            Some(["budżeeet dwadzieśca", "budżet dwadzieścia"]),
+            ["dwadzieścia", "dwanaście"],
+            &[2],
+        ),
+        (
+            ["budżeeet", "dwadzieścia zł"],
+            Some(["budżeeet dwadzieścia", "budżet dwa dzieścia"]),
+            ["dwa", "trzy"],
+            &[2],
+        ),
+        // The correction quotes words that it leaves alone.
+        (["budżet", "20 zł"], None, ["budżet 20", "budżet 12"], &[2]),
+        (["budżet 20", "zł"], None, ["20 zł", "12 zł"], &[1]),
+        (["budżet", "20 zł"], None, ["budżet 20", "budżet 120"], &[2]),
+        // New words belong to the quoted words beside them.
+        (["budżet", "20 zł"], None, ["20", "nie 20"], &[2]),
+        (["budżet", "20 zł"], None, ["budżet", "budżet wynosi"], &[1]),
+        (
+            ["budżet", "20 zł"],
+            None,
+            ["budżet 20", "budżet nie 20"],
+            &[1, 2],
+        ),
+        // Different words can share letters.
+        (
+            ["for", "forty people"],
+            None,
+            ["for forty", "forty four"],
+            &[1, 2],
+        ),
+        (["not", "20 zł"], None, ["not 20", "20"], &[1]),
+    ];
+    for (before, spelling, [heard, likely], expected) in cases {
+        let mut live = aligned(&before);
+        live.engine.separate_editor = true;
+        let patch = |live: &mut Live, op: Value| {
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(statuses(&reply), ["ok"], "{before:?} {reply}");
+        };
+        let fix = |heard: &str, likely: &str, spelling: bool| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99,"spelling_only":spelling});
+        patch(&mut live, boundary(&[1, 2], &[&before.join(" ")]));
+        if let Some([heard, likely]) = spelling {
+            patch(&mut live, fix(heard, likely, true));
+            assert!(changed(&live, 0).is_empty());
+        }
+        patch(&mut live, fix(heard, likely, false));
+        assert_eq!(changed(&live, 0), expected, "{before:?} {heard} {likely}");
+    }
+    // Unspaced text joins two captions in one word.
+    let mut live = aligned(&["预算", "20元"]);
+    live.engine.separate_editor = true;
+    for op in [
+        boundary(&[1, 2], &["预算20元"]),
+        json!({"op":"correct","turn_id":1,"heard":"预算20元","likely":"预算12元","reason":"Audio","confidence":0.99}),
+    ] {
+        let rev = live.rev("transcript_rev");
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    }
+    assert_eq!(changed(&live, 0), [2]);
+}
+
+#[test]
 fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
     for (before, after) in [
         (

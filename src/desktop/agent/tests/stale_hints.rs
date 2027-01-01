@@ -271,6 +271,129 @@ fn a_correction_that_was_taken_back_leaves_the_card_in_flight(cx: &mut gpui_kit:
 }
 
 #[gpui_kit::test]
+fn a_steered_caption_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::TestAppContext) {
+    for back in [true, false] {
+        let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+        let mut server = attach(&f, &agent, context.path());
+        let (corrected, wait) = oneshot::channel();
+        let script = f.rt.spawn(async move {
+            server.persist().await;
+            let p = server.begin("live").await;
+            assert!(!message(&p).contains("20 March"));
+            let steer = server.receive().await.unwrap();
+            assert_eq!(steer["method"], "turn/steer");
+            assert!(message(&steer["params"]).contains("20 March"));
+            server
+                .send(json!({"id":steer["id"],"result":{"turnId":"live"}}))
+                .await;
+            wait.await.unwrap();
+            server.answer("live", &update(cards(true)), 100).await;
+            while server.receive().await.is_some() {}
+        });
+        spin(&f);
+        act(&f, cx, |v, w, cx| {
+            v.session.hint_due = None;
+            v.request("memory", w, cx).unwrap();
+        });
+        f.until(cx, |_| agent.running());
+        act(&f, cx, |v, w, cx| {
+            say(v, DATE, 40_000, cx);
+            v.session.hint_requested = true;
+            v.preempt_agent(w, cx);
+            assert!(v.session.drafts.agent.as_ref().unwrap().steering.is_some());
+        });
+        f.until(cx, |v| {
+            v.session.drafts.agent.as_ref().unwrap().steering.is_none()
+        });
+        act(&f, cx, |v, _, cx| {
+            fix_date(v, cx);
+            if back {
+                edit(v, "back", correct(4, "12", "20"), cx);
+            }
+        });
+        corrected.send(()).unwrap();
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            let expected: &[&str] = if back { &[STALE, OTHER] } else { &[OTHER] };
+            assert_eq!(shown(v), expected);
+        });
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn a_private_command_counts_with_the_wording_that_was_sent(cx: &mut gpui_kit::TestAppContext) {
+    for (own, back) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+        let mut server = attach(&f, &agent, context.path());
+        let script =
+            f.rt.spawn(async move { while server.receive().await.is_some() {} });
+        start(&f, cx);
+        act(&f, cx, |v, _, cx| {
+            v.session.voice_pending = true;
+            let call = |tool: &str, arguments: Value| ToolCall {
+                thread_id: "a".into(),
+                turn_id: "command".into(),
+                call_id: tool.into(),
+                namespace: None,
+                tool: tool.into(),
+                arguments,
+                supported_result_format: None,
+            };
+            let state = v.command_call(&call("command_state", json!({})), cx);
+            if own {
+                let patch = json!({"base_rev":state["state"]["transcript_rev"],
+                    "ops":[correct(4, "20", "12")]});
+                let reply = v.command_call(&call("transcript_patch", patch), cx);
+                assert_eq!(reply["results"][0]["status"], "ok", "{reply}");
+            } else {
+                fix_date(v, cx);
+            }
+            if back {
+                edit(v, "back", correct(4, "12", "20"), cx);
+            }
+            let show = json!({"base_rev":state["state"]["hint_rev"],
+                "ops":[card(STALE, json!([4]), true)]});
+            let reply = v.command_call(&call("hint", show), cx);
+            let result = &reply["results"][0];
+            // The agent knows its own correction, but not that it was undone.
+            if own != back {
+                assert_eq!(result["status"], "ok", "{reply}");
+                assert_eq!(shown(v), [STALE]);
+            } else {
+                assert_eq!(result["code"], "source_changed", "{reply}");
+                assert!(shown(v).is_empty());
+            }
+            v.session.voice_pending = false;
+        });
+        end(&f, cx, agent);
+        script.abort();
+    }
+}
+
+#[gpui_kit::test]
+fn on_demand_an_automatic_sibling_of_a_requested_card_is_not_replaced(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, .. }, agent, script) = with_requested_cards(cx, cards(true), true);
+    act(&f, cx, |v, _, cx| {
+        v.prefs.automatic = false;
+        edit(v, "rice", correct(2, "rice", "pasta"), cx);
+        assert_eq!(shown(v), [STALE]);
+        assert_eq!(stage(v, OTHER), "withdrawn");
+    });
+    assert!(!silence(&f, cx), "nobody asked for the automatic card");
+    f.until(cx, idle);
+    // The card next to it was requested.
+    act(&f, cx, |v, _, cx| fix_date(v, cx));
+    assert!(silence(&f, cx));
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    assert_eq!(f.rt.block_on(script).unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
 fn a_stale_pinned_card_is_still_stale_after_the_meeting_is_reopened(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -431,7 +554,21 @@ fn a_stale_preview_outlasts_its_update_only_while_it_is_read(cx: &mut gpui_kit::
         f.until(cx, idle);
         assert!(!silence(&f, cx), "one correction asks once");
         f.until(cx, idle);
-        act(&f, cx, |v, _, _| assert_eq!(shown(v).is_empty(), !pin));
+        act(&f, cx, |v, _, cx| {
+            assert_eq!(shown(v).is_empty(), !pin);
+            if pin {
+                v.change_hint(0, true, cx).unwrap();
+            }
+        });
+        // Letting go of the pinned card asks for nothing new either.
+        assert!(!silence(&f, cx), "one correction asks once");
+        f.until(cx, idle);
+        act(&f, cx, |v, _, _| {
+            assert!(shown(v).is_empty());
+            if pin {
+                assert_eq!(stage(v, STALE), "withdrawn");
+            }
+        });
         end(&f, cx, agent);
         f.rt.block_on(script).unwrap();
     }

@@ -21,6 +21,8 @@ pub(super) struct Hint {
     pub requested: bool,
     /// The audio editor corrected one of them after the model wrote the card.
     pub stale: bool,
+    /// Astra already gets another chance to replace the stale card.
+    pub retried: bool,
     pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
@@ -512,6 +514,7 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .collect(),
         requested: false,
         stale: false,
+        retried: false,
         hidden: false,
         pinned: false,
         lifetime: lifetime(item),
@@ -541,6 +544,9 @@ pub(super) fn snapshot(h: &Hint) -> Value {
     }
     if h.stale {
         row["stale"] = json!(true);
+    }
+    if h.retried {
+        row["retried"] = json!(true);
     }
     row
 }
@@ -678,6 +684,7 @@ impl Desktop {
                 hint.record = Some(index);
                 hint.requested = data["requested"] == true;
                 hint.stale = data["stale"] == true;
+                hint.retried = data["retried"] == true;
                 hint.qa = data["qa"].as_u64().map(|n| n as usize);
                 self.hints.push(hint);
             }

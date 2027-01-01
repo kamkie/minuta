@@ -25,7 +25,7 @@ pub(super) struct HintRun {
     /// Captions the model read, and those the audio editor corrected since.
     pub read: super::agent_tools::Read,
     pub corrected: std::collections::BTreeSet<u64>,
-    /// A private command. Not every card in its reply is what the user asked for.
+    /// A private command, whose answer the user gets right away.
     pub command: bool,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
     pub voice_handled: bool,
@@ -329,8 +329,7 @@ impl HintRun {
                 && (self.explore && question.is_some()
                     || turn_id.is_some_and(|id| self.fresh_turn(memory, id))
                     || turn_id.is_none() && self.voice_request.is_some());
-            h.requested =
-                requested_card || self.requested && (!self.command || item["requested"] == true);
+            h.requested = requested_card || self.requested && item["requested"] == true;
             super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = question {
                 if h.topic.is_empty() && !requested_card {

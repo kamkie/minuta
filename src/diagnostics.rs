@@ -33,6 +33,9 @@ impl HintDecision {
     pub fn requested(&self) -> bool {
         self.proposal["requested"] == true
     }
+    pub fn proposes(&self, text: &str) -> bool {
+        self.proposal["text"] == text
+    }
     pub fn selected(&self) -> bool {
         matches!(self.reason, "new" | "update" | "unchanged")
     }

@@ -860,38 +860,42 @@ pub(super) fn apply(
         });
         found.collect::<Vec<_>>()
     };
-    let (ids, heard) = match &op {
-        TranscriptOp::Attribute { .. } => return patch(m, rows, op, ledger, base),
-        TranscriptOp::Resegment { turn_ids, .. } => (turn_ids.clone(), None),
+    match &op {
+        TranscriptOp::Attribute { .. } => patch(m, rows, op, ledger, base),
+        TranscriptOp::Resegment { turn_ids, .. } => {
+            let ids = turn_ids.clone();
+            let before = lengths(rows, &ids);
+            let result = patch(m, rows, op, ledger, base)?;
+            let after = lengths(rows, &ids);
+            edits.push(Edit::Moved { before, after });
+            Ok(result)
+        }
         TranscriptOp::Correct {
             turn_id,
             heard,
             spelling_only,
             ..
         } => {
-            let row = rows.iter().find(|r| r.turn_id == *turn_id);
-            let heard = heard.trim();
-            let place = row.and_then(|r| {
-                let text = r.visible();
-                Some((letters(&text[..text.find(heard)?]), letters(heard)))
-            });
-            (vec![*turn_id], place.map(|p| (p, !spelling_only)))
+            let (id, material) = (*turn_id, !spelling_only);
+            let heard = heard.trim().to_owned();
+            let text = |rows: &[TranscriptTurn]| {
+                let row = rows.iter().find(|r| r.turn_id == id);
+                row.map(|r| r.visible().to_owned()).unwrap_or_default()
+            };
+            let words = |text: &str| {
+                let words = text.split_whitespace();
+                let words = words.map(|s| Wording::from_rows(std::iter::once(s)).body);
+                words.filter(|s| !s.is_empty()).collect::<Vec<_>>()
+            };
+            let before = text(rows);
+            let result = patch(m, rows, op, ledger, base)?;
+            let start = letters(&before[..before.find(&heard).unwrap_or_default()]);
+            let heard = start..start + letters(&heard);
+            let (before, after) = (words(&before), words(&text(rows)));
+            edits.extend(Edit::corrected(id, &before, &after, &heard, material));
+            Ok(result)
         }
-    };
-    let before = lengths(rows, &ids);
-    let result = patch(m, rows, op, ledger, base)?;
-    let after = lengths(rows, &ids);
-    edits.push(match heard {
-        Some(((start, old), material)) => Edit::Corrected {
-            turn_id: ids[0],
-            start,
-            old,
-            new: (after[0].1 + old).saturating_sub(before[0].1),
-            material,
-        },
-        None => Edit::Moved { before, after },
-    });
-    Ok(result)
+    }
 }
 
 fn patch(
