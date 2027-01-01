@@ -8,6 +8,8 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+pub(crate) mod corrections;
+
 /// A Codex thread that outlives the recording. Minuta never deletes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodexThread {

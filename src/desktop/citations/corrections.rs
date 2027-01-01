@@ -1,14 +1,11 @@
 //! Physical byte ranges for accepted caption corrections. The ordered
 //! components must identify a single mapping from original to display.
 use super::{TranscriptTurn, agent_tools, unique};
-use crate::store::Correction;
+use crate::store::{
+    Correction,
+    corrections::{Span, replay},
+};
 use std::ops::Range;
-
-struct Span<'a> {
-    raw: Range<usize>,
-    shown: Range<usize>,
-    edit: &'a Correction,
-}
 
 fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
     let combined = row.correction.as_ref()?;
@@ -25,40 +22,7 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
     } else {
         &row.memory_edits
     };
-    // Validate the unchanged gaps and every replacement, even outside the
-    // requested excerpt. Stale or overlapping components give no projection.
-    let (mut original, mut display) = (0, 0);
-    let mut spans = Vec::with_capacity(edits.len());
-    for edit in edits {
-        let at = original + raw[original..].find(&edit.heard)?;
-        let gap = &raw[original..at];
-        let start = display + gap.len();
-        if edit.heard.trim().is_empty()
-            || edit.likely.trim().is_empty()
-            || shown.get(display..start)? != gap
-            || !shown.get(start..)?.starts_with(&edit.likely)
-        {
-            return None;
-        }
-        original = at + edit.heard.len();
-        display = start + edit.likely.len();
-        spans.push(Span {
-            raw: at..original,
-            shown: start..display,
-            edit,
-        });
-    }
-    // The forward scan found the earliest non-overlapping placements.
-    // Check the latest ones too. A repeated word is safe only when the
-    // other components force its position in both scans.
-    let mut limit = raw.len();
-    for span in spans.iter().rev() {
-        if raw[..limit].rfind(&span.edit.heard)? != span.raw.start {
-            return None;
-        }
-        limit = span.raw.start;
-    }
-    (raw[original..] == shown[display..]).then_some(spans)
+    replay(raw, shown, edits)
 }
 
 // The words distinguishing a repeated source locate the edit, but stay
@@ -168,40 +132,53 @@ pub(in crate::desktop) fn compose_edits(
     let raw = row.raw_text.get(a..b)?;
     let new_end = right - edit.heard.len() + edit.likely.len();
     let likely = display.get(left..new_end)?;
-    let mut parts = spans[..first]
+    let mut parts = spans
         .iter()
-        .map(|s| s.edit.clone())
+        .map(|s| (s.raw.clone(), s.edit.clone()))
         .collect::<Vec<_>>();
-    if raw != likely {
-        let lo = spans[..first].last().map_or(0, |s| s.raw.end);
-        let hi = spans[after..]
-            .first()
-            .map_or(row.raw_text.len(), |s| s.raw.start);
-        // A tight gap may need the neighboring edits to locate it. Keep
-        // those edits separate so their words cannot move between sources.
-        let range = distinguish(&row.raw_text, a..b, lo..hi).unwrap_or(a..b);
-        let from = translate(range.start, &spans, false)?;
-        let to = translate(range.end, &spans, false)? - edit.heard.len() + edit.likely.len();
-        parts.push(Correction {
-            heard: row.raw_text.get(range)?.into(),
-            likely: display.get(from..to)?.into(),
-            ..edit.clone()
-        });
+    parts.splice(
+        first..after,
+        (raw != likely).then(|| {
+            (
+                a..b,
+                Correction {
+                    heard: raw.into(),
+                    likely: likely.into(),
+                    ..edit.clone()
+                },
+            )
+        }),
+    );
+
+    // Reverting or shrinking an edit can free up the words needed to
+    // distinguish a surviving neighbor. Never borrow another edit's words.
+    let raw = &row.raw_text;
+    let mut lo = 0;
+    for i in 0..parts.len() {
+        let hi = parts.get(i + 1).map_or(raw.len(), |(range, _)| range.start);
+        let (range, part) = &mut parts[i];
+        if let Some(wider) = distinguish(raw, range.clone(), lo..hi)
+            && wider != *range
+        {
+            part.heard = raw[wider.clone()].into();
+            part.likely.insert_str(0, &raw[wider.start..range.start]);
+            part.likely.push_str(&raw[range.end..wider.end]);
+            *range = wider;
+        }
+        lo = range.end;
     }
-    parts.extend(spans[after..].iter().map(|s| s.edit.clone()));
-    // Trimming shared context can leave just a repeated numeral. The
-    // verified components still identify the original physical range.
-    if !unique(&row.raw_text, &combined.heard) {
-        let first = &parts.first()?.heard;
-        let last = &parts.last()?.heard;
-        let start = row.raw_text.find(first)?;
-        let end = row.raw_text.rfind(last)? + last.len();
-        let tail = row.raw_text.len() - end;
-        let likely = display.get(start..display.len().checked_sub(tail)?)?;
-        combined.heard = row.raw_text.get(start..end)?.into();
-        combined.likely = likely.into();
+    // Trimming shared context can leave just a repeated numeral. Use the
+    // actual physical endpoints even when neither component is unique alone.
+    if !unique(raw, &combined.heard) {
+        let extent = parts.first()?.0.start..parts.last()?.0.end;
+        let range = distinguish(raw, extent, 0..raw.len()).unwrap_or(0..raw.len());
+        let tail = raw.len() - range.end;
+        combined.likely = display
+            .get(range.start..display.len().checked_sub(tail)?)?
+            .into();
+        combined.heard = raw[range].into();
     }
-    Some(parts)
+    Some(parts.into_iter().map(|(_, part)| part).collect())
 }
 
 // Each alignment crosses this cut somewhere. Summing the cost on either
