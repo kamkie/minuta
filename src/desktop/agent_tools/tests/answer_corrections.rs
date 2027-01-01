@@ -545,7 +545,12 @@ fn overlapping_occurrences_cannot_authorize_an_edit() {
     let reply = edit(&mut live, "15 and 15", "60 and 15");
     assert_eq!(reply["code"], "heard_not_unique", "{reply}");
     assert_eq!(live.rows[1].visible(), raw);
-    check_reloaded_answer(&mut live, "60 stools", "60 stools");
+    let dir = tempfile::tempdir().unwrap();
+    crate::store::save_turns(dir.path(), &live.rows).unwrap();
+    live.rows = crate::store::load_turns(dir.path(), &live.transcript).unwrap();
+    assert!(live.rows[1].correction.is_none());
+    assert_eq!(live.rows[1].visible(), raw);
+    check_stool_source(&mut live);
 }
 
 #[test]
@@ -599,6 +604,10 @@ fn a_legacy_overlapping_edit_cannot_borrow_the_stool_count() {
         source: "memory".into(),
     });
     check_ambiguous_across_reload(&mut live, "60");
+    check_stool_source(&mut live);
+}
+
+fn check_stool_source(live: &mut Live) {
     let result = live.board(json!([answer("60 stools")]));
     assert_eq!(statuses(&result), ["ok"], "{result}");
     let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
