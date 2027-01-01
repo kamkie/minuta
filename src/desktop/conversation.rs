@@ -1107,7 +1107,30 @@ pub(super) fn reconcile_turns(
         topic.questions.retain_mut(|q| {
             if !q.sources.iter_mut().all(|v| refresh(v, &lines, rows)) {
                 changed = true;
-                return false;
+                let Some(sources) = super::merge::folded_sources(&mut state.memory, q, |v| {
+                    v["quote"].is_string() && refresh(v, &lines, rows)
+                }) else {
+                    return false;
+                };
+                let anchor = sources.last().unwrap();
+                let quote = anchor["quote"].as_str().unwrap_or_default();
+                for h in &mut topic.related {
+                    if super::merge::mirrors(h, q) {
+                        h.turn_id = anchor["turn_id"].as_u64().unwrap();
+                        h.quote = quote.into();
+                    }
+                }
+                for key in ["question", "asked", "evidence"] {
+                    if let Some(v) = topic.fields.get_mut(key)
+                        && q.sources.iter().any(|s| history::same(s, v))
+                    {
+                        v.clone_from(anchor);
+                        if key == "evidence" {
+                            topic.quote = quote.into();
+                        }
+                    }
+                }
+                q.sources = sources;
             }
             if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
                 q.answer = None;

@@ -698,6 +698,54 @@ fn withdrawal_survives_reusing_a_previously_withdrawn_quote() {
 }
 
 #[test]
+fn undo_keeps_the_source_entry_when_the_destination_entry_is_already_gone() {
+    let mut live = aligned(&["When?", "When again?"]);
+    let [a, b] = topics(&mut live);
+    ask(&mut live, &a, "When?", "year", 1);
+    ask(&mut live, &b, "When?", "year", 2);
+    merge_topics(&mut live, &a, &b);
+    // A board saved by an earlier release after losing the destination caption.
+    live.topics.topics[0].questions.clear();
+    live.topics.topics[0].related.clear();
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    let notes = reload_and_export(&mut live);
+    assert_eq!(live.topic(&a).related[0].entry_id, "e1-0");
+    assert!(notes.contains("**Timber** (Open)\n  - When?"), "{notes}");
+}
+
+#[test]
+fn muted_destination_keeps_the_folded_asking_turn_through_undo() {
+    let mut live = aligned(&["When?", "When again?"]);
+    let [a, b] = topics(&mut live);
+    let left = ask(&mut live, &a, "When?", "year", 1);
+    let right = ask(&mut live, &b, "When?", "year", 2);
+    merge_topics(&mut live, &a, &b);
+    live.transcript = live
+        .transcript
+        .replace("Ada · When again?", "Ja (muted) · When again?");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let merged = reload_and_export(&mut live);
+    let card = live.topic(&b);
+    assert_eq!(card.questions.len(), 1);
+    assert_eq!(card.questions[0].question_id, right);
+    assert_eq!(card.questions[0].sources[0]["turn_id"], 1);
+    assert_eq!(card.related[0].turn_id, 1);
+    assert_eq!(card.fields["evidence"]["turn_id"], 1);
+    assert!(merged.contains("  - When?"), "{merged}");
+    merge::undo(&mut live.topics).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let notes = reload_and_export(&mut live);
+    let card = live.topic(&a);
+    assert_eq!(card.questions[0].question_id, left);
+    assert_eq!(card.related[0].entry_id, "e1-0");
+    assert_eq!(card.related[0].turn_id, 1);
+    assert!(live.topic(&b).questions.is_empty() && live.topic(&b).related.is_empty());
+    assert!(notes.contains("**Timber** (Open)\n  - When?"), "{notes}");
+    assert_eq!(notes.matches("  - When?").count(), 1, "{notes}");
+}
+
+#[test]
 fn rephrase_across_different_turns_stays_with_its_question_on_undo_and_split() {
     for answered in [false, true] {
         let mut live = aligned(&["When?", "When?", "Gate", "When exactly?", "943"]);
