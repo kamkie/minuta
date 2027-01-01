@@ -3071,13 +3071,6 @@ impl Desktop {
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
-            // Only a saved result from a newer snapshot can satisfy a
-            // pending correction. Empty and user_reading replies cannot.
-            if run.timing.shown > 0
-                && let Some(delta) = &mut self.session.drafts.delta
-            {
-                delta.published_hints(sent.tag.request_id);
-            }
             if run.source_changed {
                 self.retry_corrected_hints(&run);
             }

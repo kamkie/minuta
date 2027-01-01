@@ -205,6 +205,10 @@ pub(super) struct Outcome {
     pub reply: Value,
     /// Topics or hints changed and need saving.
     pub board: bool,
+    /// Cards actually selected by this call, including queued cards.
+    pub shown_hints: Vec<usize>,
+    /// Old cards the user was reading when an update tried to replace them.
+    pub blocked_hints: Vec<usize>,
     pub undo_status: Vec<crate::store::Topic>,
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
@@ -786,7 +790,7 @@ impl Engine {
                 && self.refs.resolve(&mut op).is_ok()
                 && let Ok(op) = cues::HintOp::deserialize(op)
             {
-                let _ = cues::apply(m, &self.hints, self.hints.rev, op, true);
+                let _ = cues::apply(m, &self.hints, self.hints.rev, op, None);
             }
         }
     }
@@ -796,7 +800,7 @@ impl Engine {
             engine.refs.resolve(&mut op)?;
             let op = cues::HintOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
-            cues::apply(m, &engine.hints, base, op, false)
+            cues::apply(m, &engine.hints, base, op, Some(out))
         });
         let results = match results {
             Ok(results) => results,

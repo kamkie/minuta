@@ -72,6 +72,41 @@ fn translate(at: usize, spans: &[Span<'_>], to_raw: bool) -> Option<usize> {
     Some(to + (at - from))
 }
 
+// A span unique on screen can repeat in the original after a different
+// occurrence was edited. Extend only through unchanged words in this gap.
+fn distinguish(raw: &str, part: Range<usize>, gap: Range<usize>) -> Option<Range<usize>> {
+    if unique(raw, &raw[part.clone()]) {
+        return Some(part);
+    }
+    let mut ends = raw[part.end..gap.end].char_indices().filter_map(|(i, c)| {
+        let end = part.end + i + c.len_utf8();
+        (c.is_alphanumeric() && !agent_tools::joins_excerpt(c, raw[end..].chars())).then_some(end)
+    });
+    let mut starts = raw[gap.start..part.start]
+        .char_indices()
+        .rev()
+        .filter_map(|(i, c)| {
+            let start = gap.start + i;
+            (c.is_alphanumeric() && !agent_tools::joins_excerpt(c, raw[..start].chars().rev()))
+                .then_some(start)
+        });
+    let mut range = part.clone();
+    loop {
+        let (start, end) = (starts.next(), ends.next());
+        if start.is_none() && end.is_none() {
+            return None;
+        }
+        // Prefer one-sided context, then try the full neighborhood.
+        range.start = start.unwrap_or(range.start);
+        range.end = end.unwrap_or(range.end);
+        for candidate in [part.start..range.end, range.start..part.end, range.clone()] {
+            if unique(raw, &raw[candidate.clone()]) {
+                return Some(candidate);
+            }
+        }
+    }
+}
+
 /// Compose a subsequent edit in display coordinates with earlier physical
 /// spans. A revision touching an existing edit absorbs just that component.
 pub(in crate::desktop) fn compose_edits(
@@ -91,18 +126,23 @@ pub(in crate::desktop) fn compose_edits(
     let a = translate(left, &spans, true)?;
     let b = translate(right, &spans, true)?;
     let raw = row.raw_text.get(a..b)?;
-    let likely = display.get(left..right - edit.heard.len() + edit.likely.len())?;
+    let new_end = right - edit.heard.len() + edit.likely.len();
+    let likely = display.get(left..new_end)?;
     let mut parts = spans[..first]
         .iter()
         .map(|s| s.edit.clone())
         .collect::<Vec<_>>();
     if raw != likely {
-        if !unique(&row.raw_text, raw) {
-            return None;
-        }
+        let lo = spans[..first].last().map_or(0, |s| s.raw.end);
+        let hi = spans[after..]
+            .first()
+            .map_or(row.raw_text.len(), |s| s.raw.start);
+        let range = distinguish(&row.raw_text, a..b, lo..hi)?;
+        let from = left.checked_sub(a - range.start)?;
+        let to = new_end + (range.end - b);
         parts.push(Correction {
-            heard: raw.into(),
-            likely: likely.into(),
+            heard: row.raw_text.get(range)?.into(),
+            likely: display.get(from..to)?.into(),
             ..edit.clone()
         });
     }
@@ -124,8 +164,11 @@ pub(in crate::desktop) fn compose_edits(
 
 // Compare the exact words touched by a quote, including context between
 // two substitutions. A byte offset can shift even when the words did not.
-fn shared_words(edit: &Correction, range: Range<usize>) -> bool {
-    let text = &edit.likely[range.clone()];
+fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
+    let edit = span.edit;
+    let start = quote.start.saturating_sub(span.shown.start);
+    let end = quote.end.min(span.shown.end) - span.shown.start;
+    let text = &edit.likely[start..end];
     let (Some(first), Some(last)) = (text.chars().next(), text.chars().next_back()) else {
         return false;
     };
@@ -133,18 +176,27 @@ fn shared_words(edit: &Correction, range: Range<usize>) -> bool {
         !agent_tools::joins_excerpt(first, left.chars().rev())
             && !agent_tools::joins_excerpt(last, right.chars())
     };
-    let left = &edit.likely[..range.start];
-    let right = &edit.likely[range.end..];
+    let left = &edit.likely[..start];
+    let right = &edit.likely[end..];
     if !whole(left, right) {
         return false;
     }
     edit.heard.match_indices(text).any(|(at, _)| {
         let before = &edit.heard[..at];
         let after = &edit.heard[at + text.len()..];
-        // Compare both word positions. If the word count changed, only an
-        // intact prefix or suffix gives a unique alignment.
+        // A quote crossing an edge must reach that edge in the original
+        // too. Deleted words would otherwise break the contiguous excerpt.
+        if (quote.start < span.shown.start && !before.is_empty())
+            || (quote.end > span.shown.end && !after.is_empty())
+        {
+            return false;
+        }
+        // Word counts alone cannot locate a quote within a run without
+        // spaces. Compare the attached text on both sides as well.
         let aligned = before.split_whitespace().count() == left.split_whitespace().count()
-            && after.split_whitespace().count() == right.split_whitespace().count();
+            && after.split_whitespace().count() == right.split_whitespace().count()
+            && before.rsplit(char::is_whitespace).next() == left.rsplit(char::is_whitespace).next()
+            && after.split(char::is_whitespace).next() == right.split(char::is_whitespace).next();
         let anchored = (before == left || after == right)
             && unique(&edit.heard, text)
             && unique(&edit.likely, text);
@@ -176,9 +228,7 @@ pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> boo
                 if end <= span.shown.start || !row.display_text[i..].starts_with(quote) {
                     return false;
                 }
-                let start = i.saturating_sub(span.shown.start);
-                let stop = end.min(span.shown.end) - span.shown.start;
-                !shared_words(span.edit, start..stop)
+                !shared_words(span, i..end)
             })
     })
 }

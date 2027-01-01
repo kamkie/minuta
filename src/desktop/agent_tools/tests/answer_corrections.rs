@@ -288,6 +288,140 @@ fn disjoint_edits_keep_context_when_the_compact_span_repeats() {
 }
 
 #[test]
+fn a_quote_crossing_a_shortened_edit_cannot_borrow_another_passage() {
+    for (raw, changes, quote) in [
+        (
+            "We lend 15 uh chairs to Ben and 15 chairs to Ann.",
+            [("15 uh", "15"), ("15 chairs to Ann", "60 chairs to Ann")],
+            "15 chairs",
+        ),
+        (
+            "We lend 15 uh chairs to Ben and 15 chairs to Ann.",
+            [
+                ("uh chairs", "chairs"),
+                ("15 chairs to Ann", "60 chairs to Ann"),
+            ],
+            "15 chairs",
+        ),
+        (
+            "15 chairs too on Friday and 60 chairs on Friday.",
+            [("15 chairs too", "15 chairs"), ("60 chairs", "60 stools")],
+            "chairs on Friday",
+        ),
+    ] {
+        for reverse in [false, true] {
+            let mut live = meeting(raw);
+            let mut edits = changes;
+            if reverse {
+                edits.reverse();
+            }
+            for (heard, likely) in edits {
+                let result = edit(&mut live, heard, likely);
+                assert_eq!(result["status"], "ok", "{heard} {result}");
+            }
+            assert_eq!(live.rows[1].raw_text.matches(quote).count(), 1);
+            assert_eq!(live.rows[1].display_text.matches(quote).count(), 1);
+            let reply = live.board(json!([answer(quote)]));
+            assert_eq!(
+                reply["results"][0]["code"], "ambiguous_quote",
+                "{edits:?} {reply}"
+            );
+            assert!(live.topics.topics[0].questions[0].pending());
+        }
+    }
+}
+
+#[test]
+fn intact_edges_of_a_shortened_edit_can_still_support_a_quote() {
+    for (heard, likely, quote) in [
+        ("15 uh", "15", "lend 15"),
+        ("uh chairs", "chairs", "chairs to Ben"),
+    ] {
+        let mut live = meeting("We lend 15 uh chairs to Ben.");
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_reloaded_answer(&mut live, quote, quote);
+    }
+}
+
+#[test]
+fn a_moved_number_in_spaceless_text_does_not_keep_its_anchor() {
+    for (heard, likely) in [
+        ("椅子十五把桌子六十张", "椅子六十把桌子十五张"),
+        ("我们十五和六十个", "我们六十和十五个"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        for quote in ["六十", "十五"] {
+            let reply = live.board(json!([answer(quote)]));
+            assert_eq!(
+                reply["results"][0]["code"], "ambiguous_quote",
+                "{heard} {reply}"
+            );
+            assert!(live.topics.topics[0].questions[0].pending());
+        }
+    }
+}
+
+#[test]
+fn unchanged_spaceless_prefixes_and_suffixes_still_support_quotes() {
+    let raw = "椅子十五把桌子六十张";
+    for (likely, quote) in [
+        ("椅子十五把桌子七十张", "十五"),
+        ("椅子五把桌子六十张", "六十"),
+    ] {
+        let mut live = meeting(raw);
+        assert_eq!(edit(&mut live, raw, likely)["status"], "ok");
+        check_reloaded_answer(&mut live, quote, quote);
+    }
+}
+
+#[test]
+fn a_now_unique_number_keeps_both_physical_anchors_after_reload() {
+    for (first, replacement, bare) in [
+        ("15 chairs", "50 chairs", "60"),
+        ("15 tables", "60 tables", "50"),
+    ] {
+        let mut live = meeting("We have 15 chairs and 15 tables.");
+        assert_eq!(edit(&mut live, first, replacement)["status"], "ok");
+        assert_eq!(edit(&mut live, "15", bare)["status"], "ok");
+        assert_eq!(
+            live.rows[1].display_text,
+            "We have 50 chairs and 60 tables."
+        );
+        check_reloaded_answer(&mut live, "60 tables", "15 tables");
+        check_reloaded_answer(&mut live, "50 chairs", "15 chairs");
+        assert_eq!(edit(&mut live, "60", "65")["status"], "ok");
+        check_reloaded_answer(&mut live, "65 tables", "15 tables");
+        check_reloaded_answer(&mut live, "50 chairs", "15 chairs");
+    }
+}
+
+#[test]
+fn a_repeated_number_can_use_unchanged_context_on_its_left() {
+    let mut live = meeting("Chairs 15 and tables 15.");
+    assert_eq!(edit(&mut live, "Chairs 15", "Chairs 50")["status"], "ok");
+    assert_eq!(edit(&mut live, "15", "60")["status"], "ok");
+    check_reloaded_answer(&mut live, "tables 60", "tables 15");
+    check_reloaded_answer(&mut live, "Chairs 50", "Chairs 15");
+}
+
+#[test]
+fn a_repeated_number_cannot_take_context_from_a_neighboring_edit() {
+    let mut live = meeting("15 chairs and 15 chairs.");
+    assert_eq!(
+        edit(&mut live, "chairs and 15", "chairs and 60")["status"],
+        "ok"
+    );
+    assert_eq!(edit(&mut live, "15", "50")["status"], "ok");
+    assert_eq!(live.rows[1].display_text, "50 chairs and 60 chairs.");
+    for quote in ["50 chairs", "60 chairs"] {
+        let reply = live.board(json!([answer(quote)]));
+        assert_eq!(reply["results"][0]["code"], "quote_not_found", "{reply}");
+        assert!(live.topics.topics[0].questions[0].pending());
+    }
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
