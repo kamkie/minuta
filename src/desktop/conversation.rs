@@ -443,6 +443,71 @@ pub(super) fn sync_questions(item: &mut Topic) {
     }
 }
 
+struct ChangeTarget {
+    title: String,
+    key: String,
+    id: Option<String>,
+}
+
+impl ChangeTarget {
+    fn resolve(change: &Value, text: &str, topics: &[Topic], memory: &Value) -> Option<Self> {
+        let mut title = field(change, "title", 180);
+        if title.is_empty() {
+            title = text.to_owned();
+        }
+        let key = hint_key(&title);
+        let alias = super::merge::alias(memory, &key);
+        let proposed = change["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(alias.as_deref());
+        let id = proposed
+            .map(|id| super::merge::destination(memory, id))
+            .filter(|id| {
+                !super::merge::reserved(memory, id)
+                    || topics.iter().any(|t| super::board::topic_key(t) == *id)
+            });
+        if id.is_none() && proposed.is_some() && !topics.iter().any(|t| hint_key(&t.title) == key) {
+            return None;
+        }
+        Some(Self {
+            title,
+            key,
+            id: id.map(str::to_owned),
+        })
+    }
+
+    fn matches(&self, topic: &Topic) -> bool {
+        match self.id.as_deref() {
+            Some(id) => topic.fields.get("id").is_some_and(|v| *v == id),
+            None => !self.key.is_empty() && hint_key(&topic.title) == self.key,
+        }
+    }
+}
+
+// Classify against the initial questions, before a new question can reopen
+// the topic or a successful answer can replace the original deferral.
+fn proposed_returns(
+    changes: &[Value],
+    topics: &[Topic],
+    memory: &Value,
+) -> std::collections::BTreeSet<usize> {
+    changes
+        .iter()
+        .filter(|c| matches!(c["state"].as_str(), Some("answered" | "negative")))
+        .filter_map(|change| {
+            let target =
+                ChangeTarget::resolve(change, &field(change, "text", 480), topics, memory)?;
+            let i = topics.iter().position(|t| target.matches(t))?;
+            topics[i]
+                .questions
+                .iter()
+                .any(|q| q.state == AnswerState::Deferred && change["intent"] == q.intent)
+                .then_some(i)
+        })
+        .collect()
+}
+
 pub(super) fn merge(
     state: &mut MeetingTopics,
     before: &[Topic],
@@ -534,6 +599,7 @@ pub(super) fn merge(
     let prior_len = state.topics.len();
     let mut updated = std::collections::BTreeSet::new();
     let mut answered = std::collections::BTreeSet::new();
+    let returns = proposed_returns(changes, &state.topics, memory);
     // Hold early additions until a real answer has passed every check. A
     // proposed answer alone cannot unlock a deferred topic.
     let mut held = std::collections::BTreeMap::<usize, Vec<_>>::new();
@@ -563,40 +629,13 @@ pub(super) fn merge(
         if text.is_empty() && change["kind"] == "question" {
             text = field(change, "question_text", 600);
         }
-        let title = field(change, "title", 180);
-        let title = if title.is_empty() {
-            text.clone()
-        } else {
-            title
-        };
-        let key = hint_key(&title);
-        let alias = super::merge::alias(memory, &key);
-        let explicit = change["id"].as_str().filter(|s| !s.is_empty());
-        let proposed = explicit.or(alias.as_deref());
-        let id = proposed
-            .map(|id| super::merge::destination(memory, id))
-            .filter(|id| {
-                !super::merge::reserved(memory, id)
-                    || state
-                        .topics
-                        .iter()
-                        .any(|t| super::board::topic_key(t) == *id)
-            });
-        if id.is_none()
-            && proposed.is_some()
-            && !state.topics.iter().any(|t| hint_key(&t.title) == key)
-        {
+        let Some(target) = ChangeTarget::resolve(change, &text, &state.topics, memory) else {
             continue;
-        }
-        let matches = |t: &Topic| match id {
-            Some(id) => t.fields.get("id").is_some_and(|v| *v == id),
-            None => !key.is_empty() && hint_key(&t.title) == key,
         };
-        let old = before.iter().find(|t| matches(t));
-        let current = state.topics.iter().position(matches);
-        if let Some(i) = retry
-            && (current != Some(i) || !answered.contains(&i))
-        {
+        let explicit = change["id"].as_str().filter(|s| !s.is_empty());
+        let old = before.iter().find(|t| target.matches(t));
+        let current = state.topics.iter().position(|t| target.matches(t));
+        if retry.is_some() && current != retry {
             continue;
         }
         let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
@@ -605,21 +644,28 @@ pub(super) fn merge(
         // Keep checking its earlier commitments against the actual answer,
         // while allowing the new pending question to progress independently.
         let was_deferred = old.is_some_and(|t| matches!(t.status, TopicStatus::Deferred));
-        let automatic = current.map(|i| &state.topics[i]).filter(|item| {
-            let reopened = was_deferred
-                && open(item)
-                && current.is_some_and(|i| updated.contains(&i))
-                && (change["state"].as_str().is_none_or(str::is_empty)
-                    || item
-                        .questions
+        let automatic = current
+            .filter(|&i| {
+                let item = &state.topics[i];
+                let reopened = was_deferred && open(item) && updated.contains(&i);
+                let needs_answer = if change["state"]
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s == "open")
+                {
+                    returns.contains(&i)
+                } else {
+                    item.questions
                         .iter()
-                        .any(|q| change["intent"] == q.intent && q.state == AnswerState::Deferred));
-            (reopened || matches!(item.status, TopicStatus::Covered | TopicStatus::Deferred))
-                && item.fields.get("manual") == Some(&Value::Bool(false))
-                && valid_fact_kind
-                && !matches!(kind, Some(Kind::Question | Kind::Deferred))
-                && change["state"] != "deferred"
-        });
+                        .any(|q| change["intent"] == q.intent && q.state == AnswerState::Deferred)
+                };
+                (reopened && needs_answer
+                    || matches!(item.status, TopicStatus::Covered | TopicStatus::Deferred))
+                    && item.fields.get("manual") == Some(&Value::Bool(false))
+                    && valid_fact_kind
+                    && !matches!(kind, Some(Kind::Question | Kind::Deferred))
+                    && change["state"] != "deferred"
+            })
+            .map(|i| &state.topics[i]);
         let deferred = automatic.filter(|item| !matches!(item.status, TopicStatus::Covered));
         let revised_answer = matches!(change["state"].as_str(), Some("answered" | "negative"))
             && automatic.is_some_and(|item| {
@@ -706,7 +752,11 @@ pub(super) fn merge(
             {
                 continue;
             }
-        } else if old.is_some() || id.is_some() || key.is_empty() || removed(memory, &title) {
+        } else if old.is_some()
+            || target.id.is_some()
+            || target.key.is_empty()
+            || removed(memory, &target.title)
+        {
             continue;
         }
         // A later fact may update the evidence and summary of an
@@ -752,7 +802,7 @@ pub(super) fn merge(
             fields.insert("id".into(), json!(new_id(&state.topics, memory)));
             fields.insert("automatic_title".into(), json!(true));
             Topic {
-                title,
+                title: target.title,
                 status: TopicStatus::Open,
                 related: vec![],
                 questions: vec![],
@@ -860,7 +910,7 @@ pub(super) fn merge(
                     .related
                     .iter()
                     .any(|h| hint_key(&h.text) == hint_key(&text)));
-        if retry.is_some() && (replacement || !supplement) {
+        if retry.is_some() && replacement {
             continue;
         }
         let follow_up = replacement
@@ -1083,10 +1133,13 @@ pub(super) fn merge(
         if let Some(i) = current {
             if revised_answer {
                 answered.insert(i);
-                // Drain this topic before a subsequent question can reopen it.
-                if let Some(additions) = held.remove(&i) {
-                    ready.extend(additions);
-                }
+            }
+            // Without a proposed return, reopening alone releases ordinary
+            // facts. Otherwise even an early addition needs a verified answer.
+            if (revised_answer || open(&item) && !returns.contains(&i))
+                && let Some(additions) = held.remove(&i)
+            {
+                ready.extend(additions);
             }
             // The first accepted change checked the in-flight snapshot.
             // Further changes see our own closure or reopening in this batch.

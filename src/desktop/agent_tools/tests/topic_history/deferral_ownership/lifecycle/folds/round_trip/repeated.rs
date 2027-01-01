@@ -167,7 +167,46 @@ fn identical_action_metadata_changes_only_the_requested_entry_and_receipt() {
     }
 }
 
-fn batch_orders(valid: bool) {
+fn filing_question(live: &mut Live, a: &str) -> Value {
+    live.transcript
+        .push_str("\n[00:07] Ada · Who will file it?");
+    live.rows.push(TranscriptTurn::new(7, "Who will file it?"));
+    json!({"id":a,"kind":"question","state":"open","intent":"file","turn_id":7,"quote":"Who will file it?","text":"Who will file it?"})
+}
+
+fn reopened_addition(kind: Kind) {
+    let (mut live, a) = parked(false);
+    let q = filing_question(&mut live, &a);
+    let mut fact = send_policy(&a);
+    fact["kind"] = json!(kind);
+    fact["summary"] = json!("Policy renewed.");
+    fact["opportunity"] = json!({"kind":"ask","text":"Who gets the policy?","intent":"recipient"});
+    delta(&mut live, json!([q, fact]), false);
+    reload_and_export(&mut live);
+    let t = live.topic(&a);
+    assert!(matches!(t.status, TopicStatus::Open));
+    assert_eq!(t.questions[0].state, AnswerState::Deferred);
+    assert!(t.questions[1].pending());
+    assert!(
+        t.related
+            .iter()
+            .any(|h| h.kind == kind && h.text == "Send the policy.")
+    );
+    assert_eq!(t.fields["summary"], "Policy renewed.");
+    assert_eq!(live.topics.memory["history"][0]["intent"], "recipient");
+}
+
+#[test]
+fn reopened_question_accepts_an_action_without_an_answer() {
+    reopened_addition(Kind::Action);
+}
+
+#[test]
+fn reopened_question_accepts_an_observation_without_an_answer() {
+    reopened_addition(Kind::Observation);
+}
+
+fn batch_orders(valid: bool, explicit_open: bool) {
     for order in [
         [0, 1, 2],
         [0, 2, 1],
@@ -178,13 +217,16 @@ fn batch_orders(valid: bool) {
     ] {
         for late in [false, true] {
             let (mut live, a) = parked(false);
-            live.transcript.push_str(
-                "\n[00:07] Ada · Who will file it?\n[00:08] Ada · Helen confirmed again.",
-            );
-            live.rows.push(TranscriptTurn::new(7, "Who will file it?"));
+            let q = filing_question(&mut live, &a);
+            live.transcript
+                .push_str("\n[00:08] Ada · Helen confirmed again.");
             live.rows
                 .push(TranscriptTurn::new(8, "Helen confirmed again."));
-            let q = json!({"id":a,"kind":"question","state":"open","intent":"file","turn_id":7,"quote":"Who will file it?","text":"Who will file it?"});
+            let mut action = send_policy(&a);
+            if explicit_open {
+                action["state"] = json!("open");
+                action["intent"] = json!("send-policy");
+            }
             let mut ans = settle(&a);
             if late {
                 ans["turn_id"] = json!(8);
@@ -193,7 +235,7 @@ fn batch_orders(valid: bool) {
             if !valid {
                 ans["question_turn_ids"] = json!([99]);
             }
-            let changes = [send_policy(&a), q, ans];
+            let changes = [action, q, ans];
             delta(&mut live, json!(order.map(|i| changes[i].clone())), false);
             reload_and_export(&mut live);
             let t = live.topic(&a);
@@ -211,12 +253,22 @@ fn batch_orders(valid: bool) {
 
 #[test]
 fn held_action_and_new_question_survive_all_six_orders() {
-    batch_orders(true);
+    batch_orders(true, false);
 }
 
 #[test]
 fn rejected_answer_never_releases_the_held_action_in_any_order() {
-    batch_orders(false);
+    batch_orders(false, false);
+}
+
+#[test]
+fn explicit_open_action_survives_all_six_accepted_orders() {
+    batch_orders(true, true);
+}
+
+#[test]
+fn explicit_open_action_waits_in_all_six_rejected_orders() {
+    batch_orders(false, true);
 }
 
 #[test]
