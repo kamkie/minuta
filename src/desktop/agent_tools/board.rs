@@ -1031,6 +1031,7 @@ fn split(
     let mut target = board.topics.remove(new);
     let item = &mut board.topics[at];
     conversation::deferral::clear_candidates(item);
+    let owner = merge::history::card_owner(item);
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut item.questions)
         .into_iter()
         .partition(|q| ids.contains(&q.question_id));
@@ -1063,7 +1064,7 @@ fn split(
     if let Some(next) = item.fields.get("next_entry") {
         target.fields.insert("next_entry".into(), next.clone());
     }
-    merge::history::split(item, &mut target);
+    merge::history::split(item, &mut target, owner);
     conversation::deferral::prune(item);
     conversation::deferral::prune(&mut target);
     conversation::sync_questions(&mut target);

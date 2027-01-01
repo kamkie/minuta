@@ -719,6 +719,113 @@ fn check_neighboring_sources(quote: &str, original: &str) {
     }
 }
 
+fn check_saved_and_fresh_answer(live: &mut Live, quote: &str, original: &str) {
+    use crate::{desktop::citations::Citations, store};
+    let dir = tempfile::tempdir().unwrap();
+    store::save_topics(dir.path(), &live.topics).unwrap();
+    store::save_turns(dir.path(), &live.rows).unwrap();
+    live.topics = store::topics(dir.path()).unwrap();
+    live.rows = store::load_turns(dir.path(), &live.transcript).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+    assert_eq!(proof["quote"], original);
+    assert_eq!(
+        Citations::new(&live.rows).resolution(proof),
+        Some((quote.into(), Some(1)))
+    );
+    check_reloaded_answer(live, quote, original);
+}
+
+#[test]
+fn reverting_the_first_count_keeps_the_corrected_desk_source() {
+    let mut live = meeting("15 chairs and 15 tables.");
+    for (from, to) in [
+        ("15 chairs and", "50 chairs and"),
+        ("tables", "desks"),
+        ("15", "60"),
+    ] {
+        assert_eq!(edit(&mut live, from, to)["status"], "ok");
+    }
+    check_reloaded_answer(&mut live, "60 desks", "15 tables");
+    assert_eq!(
+        edit(&mut live, "50 chairs and", "15 chairs and")["status"],
+        "ok"
+    );
+    assert_eq!(live.rows[1].visible(), "15 chairs and 60 desks.");
+    check_saved_and_fresh_answer(&mut live, "60 desks", "15 tables");
+    // Older boards retained the bare repeated count. Only the display
+    // distinguishes its position from the earlier occurrence.
+    let count = &mut live.rows[1].memory_edits[0];
+    count.heard = "15".into();
+    count.likely = "60".into();
+    check_saved_and_fresh_answer(&mut live, "60 desks", "15 tables");
+}
+
+#[test]
+fn reverting_the_second_count_keeps_the_chair_and_name_sources() {
+    for (heard, likely, remaining) in [
+        ("chairs and 15", "chairs and 60", "50"),
+        ("15 chairs and", "50 chairs and", "60"),
+    ] {
+        for name_first in [true, false] {
+            let mut live = meeting("15 chairs and 15 tables on Friday for Ben.");
+            if name_first {
+                assert_eq!(edit(&mut live, "Ben", "Beth")["status"], "ok");
+            }
+            assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+            assert_eq!(edit(&mut live, "15", remaining)["status"], "ok");
+            check_reloaded_answer(&mut live, "50 chairs", "15 chairs");
+            assert_eq!(edit(&mut live, "60", "15")["status"], "ok");
+            check_saved_and_fresh_answer(&mut live, "50 chairs", "15 chairs");
+            if !name_first {
+                assert_eq!(edit(&mut live, "Ben", "Beth")["status"], "ok");
+            }
+            assert_eq!(
+                live.rows[1].visible(),
+                "50 chairs and 15 tables on Friday for Beth."
+            );
+            assert_eq!(
+                live.rows[1].memory_edits[0].heard,
+                if remaining == "50" {
+                    "15 chairs"
+                } else {
+                    heard
+                }
+            );
+            check_saved_and_fresh_answer(&mut live, "50 chairs", "15 chairs");
+            check_reloaded_answer(&mut live, "15 tables", "15 tables");
+            check_reloaded_answer(&mut live, "for Beth", "for Ben");
+        }
+    }
+}
+
+#[test]
+fn saved_components_need_one_complete_replay() {
+    let mut live = meeting("15 and 15 and 15 tables for Ben.");
+    assert_eq!(
+        edit(&mut live, "15 and 15 and 15", "15 and 15")["status"],
+        "ok"
+    );
+    assert_eq!(edit(&mut live, "Ben", "Beth")["status"], "ok");
+    let combined = live.rows[1].correction.as_mut().unwrap();
+    combined.heard = "15 and 15 and 15 tables for Ben".into();
+    combined.likely = "15 and 15 tables for Beth".into();
+    let deletion = &mut live.rows[1].memory_edits[0];
+    deletion.heard = "15 and 15".into();
+    deletion.likely = "15".into();
+    // Two placements produce exactly the same display.
+    let reply = live.board(json!([answer("for Beth")]));
+    assert_eq!(reply["results"][0]["code"], "quote_not_found", "{reply}");
+    // Only the second position now produces the saved display.
+    live.rows[1].memory_edits[0].likely = "60".into();
+    live.rows[1].display_text = "15 and 60 tables for Beth.".into();
+    live.rows[1].correction.as_mut().unwrap().likely = "15 and 60 tables for Beth".into();
+    live.transcript = live
+        .transcript
+        .replace("15 and 15 tables", "15 and 60 tables");
+    check_reloaded_answer(&mut live, "for Beth", "for Ben");
+}
+
 #[test]
 fn matching_neighbors_cannot_move_a_count_between_spaceless_phrases() {
     check_moved_count("已经有八十把椅子还缺六十把凳子他们还要二十四把木椅");
@@ -768,6 +875,37 @@ fn check_legacy_repetition(likely: &str) {
     check_stool_source(&mut live);
     let reply = live.board(json!([answer("Need")]));
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
+}
+
+#[test]
+fn spaceless_substitutions_keep_the_unchanged_suffix() {
+    for (heard, likely, quote) in [
+        ("十二月", "二月", "二月"),
+        ("十五把", "五把", "五把"),
+        ("我们需要十五把椅子", "我们需要五把椅子", "五把椅子"),
+        ("150", "50", "50"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_ambiguous_across_reload(&mut live, quote);
+    }
+    let mut live = meeting("我们买椅子");
+    assert_eq!(edit(&mut live, "我们买椅子", "我们租椅子")["status"], "ok");
+    check_reloaded_answer(&mut live, "椅子", "椅子");
+}
+
+#[test]
+fn spaceless_transpositions_keep_the_unchanged_edges() {
+    for (heard, likely, quote) in [
+        ("我们需要十五把椅子", "我们需要五十把椅子", "我们需要"),
+        ("我们需要十五把椅子", "我们需要五十把椅子", "把椅子"),
+        ("椅子十五把", "椅子五十把", "椅子"),
+        ("星期五给小明十五把", "星期五给小明五十把", "星期五给小明"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_reloaded_answer(&mut live, quote, quote);
+    }
 }
 
 #[test]

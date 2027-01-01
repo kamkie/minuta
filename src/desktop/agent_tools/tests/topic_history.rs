@@ -516,6 +516,63 @@ fn rephrased_folded_questions_keep_matching_board_entries() {
 }
 
 #[test]
+fn gaps_only_reopen_restores_answered_card() {
+    reopen_gap(false, false);
+}
+
+#[test]
+fn gaps_only_reopen_restores_partial_card() {
+    reopen_gap(true, false);
+}
+
+#[test]
+fn gaps_only_reopen_recovers_mixed_legacy_card() {
+    reopen_gap(false, true);
+    reopen_gap(true, true);
+}
+
+fn reopen_gap(partial: bool, legacy: bool) {
+    let quote = "In the 940s";
+    let mut live = aligned(&["When and where?", quote]);
+    let [a, _] = topics(&mut live);
+    let year = ask(&mut live, &a, "When?", "year", 1);
+    let site = ask(&mut live, &a, "Where?", "site", 1);
+    let mut first = answer(&year, 2, quote);
+    if partial {
+        first["state"] = json!("partial");
+        first["gaps"] = json!(["Exact year"]);
+    }
+    apply(&mut live, first);
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":site,"state":"partial",
+            "gaps":["Exact location"],"answer_turn_id":2,"answer_quote":quote}),
+    );
+    if legacy {
+        live.topics.topics[0]
+            .fields
+            .insert("known".into(), json!(quote));
+    } else {
+        assert_eq!(live.topic(&a).fields["known"], "");
+    }
+    reload_and_export(&mut live);
+    apply(
+        &mut live,
+        json!({"op":"update_question","question_id":site,"state":"open"}),
+    );
+    let notes = reload_and_export(&mut live);
+    let card = live.topic(&a);
+    let detail = if partial { "Exact year" } else { quote };
+    assert_eq!(card.detail, detail);
+    assert_eq!(card.fields["known"], quote);
+    assert_eq!(card.fields["intent"], "year");
+    assert_eq!(card.fields["gaps"], json!(card.questions[0].gaps));
+    assert_eq!(card.fields["evidence"]["turn_id"], 2);
+    assert!(notes.contains(&format!("  - {detail}")), "{notes}");
+    assert!(!notes.contains("  - Exact location"), "{notes}");
+}
+
+#[test]
 fn shared_answer_quote_survives_withdrawing_either_question_or_asking_again() {
     for i in [0usize, 1] {
         for reask in [false, true] {
@@ -644,6 +701,54 @@ fn withdrawal_survives_reusing_a_previously_withdrawn_quote() {
 }
 
 #[test]
+fn undo_keeps_the_source_entry_when_the_destination_entry_is_already_gone() {
+    let mut live = aligned(&["When?", "When again?"]);
+    let [a, b] = topics(&mut live);
+    ask(&mut live, &a, "When?", "year", 1);
+    ask(&mut live, &b, "When?", "year", 2);
+    merge_topics(&mut live, &a, &b);
+    // A board saved by an earlier release after losing the destination caption.
+    live.topics.topics[0].questions.clear();
+    live.topics.topics[0].related.clear();
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    let notes = reload_and_export(&mut live);
+    assert_eq!(live.topic(&a).related[0].entry_id, "e1-0");
+    assert!(notes.contains("**Timber** (Open)\n  - When?"), "{notes}");
+}
+
+#[test]
+fn muted_destination_keeps_the_folded_asking_turn_through_undo() {
+    let mut live = aligned(&["When?", "When again?"]);
+    let [a, b] = topics(&mut live);
+    let left = ask(&mut live, &a, "When?", "year", 1);
+    let right = ask(&mut live, &b, "When?", "year", 2);
+    merge_topics(&mut live, &a, &b);
+    live.transcript = live
+        .transcript
+        .replace("Ada · When again?", "Ja (muted) · When again?");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let merged = reload_and_export(&mut live);
+    let card = live.topic(&b);
+    assert_eq!(card.questions.len(), 1);
+    assert_eq!(card.questions[0].question_id, right);
+    assert_eq!(card.questions[0].sources[0]["turn_id"], 1);
+    assert_eq!(card.related[0].turn_id, 1);
+    assert_eq!(card.fields["evidence"]["turn_id"], 1);
+    assert!(merged.contains("  - When?"), "{merged}");
+    merge::undo(&mut live.topics).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    let notes = reload_and_export(&mut live);
+    let card = live.topic(&a);
+    assert_eq!(card.questions[0].question_id, left);
+    assert_eq!(card.related[0].entry_id, "e1-0");
+    assert_eq!(card.related[0].turn_id, 1);
+    assert!(live.topic(&b).questions.is_empty() && live.topic(&b).related.is_empty());
+    assert!(notes.contains("**Timber** (Open)\n  - When?"), "{notes}");
+    assert_eq!(notes.matches("  - When?").count(), 1, "{notes}");
+}
+
+#[test]
 fn rephrase_across_different_turns_stays_with_its_question_on_undo_and_split() {
     for answered in [false, true] {
         let mut live = aligned(&["When?", "When?", "Gate", "When exactly?", "943"]);
@@ -690,6 +795,63 @@ fn rephrase_across_different_turns_stays_with_its_question_on_undo_and_split() {
         assert_eq!(live.topic(&a).related[0].text, "East gate");
         assert_eq!(notes.matches("  - When exactly?").count(), 2, "{notes}");
         assert!(!notes.contains("  - When?"), "{notes}");
+    }
+}
+
+#[test]
+fn legacy_owner_follows_split() {
+    let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Who?"]);
+    live.topics = serde_json::from_str(include_str!("legacy_answer.json")).unwrap();
+    let result = apply(
+        &mut live,
+        json!({"op":"split_topic","source_topic_id":"item-1",
+        "new_title":"Location","move_entry_ids":["q-2"]}),
+    );
+    check_legacy_move(&mut live, result["topic_id"].as_str().unwrap());
+}
+
+#[test]
+fn legacy_owner_follows_undo() {
+    let mut live = aligned(&["When and where?", "In 941 at Hill Fort", "Who?"]);
+    live.topics = serde_json::from_str(include_str!("legacy_answer.json")).unwrap();
+    // Recreate a journal in which Site contributed the displayed answer.
+    let timber = &mut live.topics.topics[0];
+    let question = timber.questions.remove(1);
+    let entry = timber.related.remove(1);
+    timber.detail = "941".into();
+    timber.fields.insert("known".into(), json!("941"));
+    timber.fields.insert("intent".into(), json!("year"));
+    let site = &mut live.topics.topics[1];
+    site.questions.push(question);
+    site.related.push(entry);
+    merge::combine(&mut live.topics, "item-2", "item-1").unwrap();
+    let merged = &mut live.topics.topics[0];
+    merged.detail = "Hill Fort".into();
+    merged.fields.insert("known".into(), json!("Hill Fort"));
+    merged.fields.insert("intent".into(), json!("owner"));
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    check_legacy_move(&mut live, "item-2");
+}
+
+fn check_legacy_move(live: &mut Live, moved: &str) {
+    let notes = reload_and_export(live);
+    for (id, intent, detail) in [("item-1", "year", "941"), (moved, "site", "Hill Fort")] {
+        let card = live.topic(id);
+        assert_eq!(card.fields["intent"], intent);
+        assert_eq!(card.detail, detail);
+        assert_eq!(card.fields["known"], detail);
+        assert_eq!(card.fields["evidence"]["turn_id"], 2);
+        assert_eq!(card.quote, "In 941 at Hill Fort");
+        assert_eq!(
+            notes.matches(&format!("  - {detail}")).count(),
+            1,
+            "{notes}"
+        );
+        assert!(
+            notes.contains(&format!("**{}** (Open)\n  - {detail}", card.title)),
+            "{notes}"
+        );
     }
 }
 
@@ -752,6 +914,32 @@ fn withdrawn_then_reconfirmed_answer_reaches_both_aliases() {
             }
             assert!(!notes.contains("  - 941"), "{notes}");
         }
+    }
+}
+
+#[test]
+fn manual_merge_reask_retires_the_hidden_answer_on_undo() {
+    for reask in [false, true] {
+        let mut live = aligned(&["When?", "941", "When exactly?"]);
+        let [a, b] = topics(&mut live);
+        let left = ask(&mut live, &a, "When?", "year", 1);
+        ask(&mut live, &b, "When?", "year", 1);
+        apply(&mut live, answer(&left, 2, "941"));
+        merge::combine(&mut live.topics, &a, &b).unwrap();
+        assert!(live.topic(&b).questions[0].answer.is_none());
+        if reask {
+            ask(&mut live, &b, "When exactly?", "year", 3);
+        }
+        reload_and_export(&mut live);
+        merge::undo(&mut live.topics).unwrap();
+        let notes = reload_and_export(&mut live);
+        let card = live.topic(&a);
+        let q = &card.questions[0];
+        assert_eq!(q.text, if reask { "When exactly?" } else { "When?" });
+        assert_eq!(q.answer.is_none(), reask);
+        assert_eq!(q.known.is_empty(), reask);
+        assert_eq!(card.detail.is_empty(), reask);
+        assert_eq!(notes.contains("  - 941"), !reask, "{notes}");
     }
 }
 
@@ -853,6 +1041,42 @@ fn revise_folded_question(reword: bool, turn: u64) {
         assert_eq!(card.related[0].quote, expected);
     }
     assert!(!notes.contains("  - Exact year"), "{notes}");
+}
+
+#[test]
+fn overlapping_asking_turns_reanchor_the_original_entry_on_undo() {
+    let old = "When was the vally settled?";
+    let corrected = "When was the valley settled?";
+    let mut live = aligned(&[old, "Which year?"]);
+    let [a, b] = topics(&mut live);
+    ask(&mut live, &a, corrected, "year", 1);
+    apply(&mut live, summary(&a, "Old spelling"));
+    let right = apply(
+        &mut live,
+        json!({"op":"open_question","topic_id":b,"text":corrected,
+        "intent":"year","turn_ids":[1,2]}),
+    );
+    merge_topics(&mut live, &a, &b);
+    assert_eq!(live.topic(&b).related[0].turn_id, 2);
+    live.rows[0].edit_wording(corrected.into());
+    apply(
+        &mut live,
+        json!({"op":"revise_source","topic_id":b,"question_id":right["question_id"],
+        "turn_id":1,"quote":corrected,"reanchor":true}),
+    );
+    reload_and_export(&mut live);
+    merge::undo(&mut live.topics).unwrap();
+    reload_and_export(&mut live);
+    let card = live.topic(&a);
+    assert_eq!(card.questions[0].sources[0]["quote"], corrected);
+    assert_eq!(card.related[0].quote, corrected);
+    assert_eq!(card.related[0].entry_id, "e1-0");
+    assert_eq!(card.fields["evidence"]["quote"], corrected);
+    assert_eq!(card.quote, corrected);
+    assert!(!card.fields.contains_key("summary"));
+    let rows = card.fields["timeline"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["quote"], corrected);
 }
 
 #[test]

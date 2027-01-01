@@ -126,7 +126,7 @@ pub(super) fn suggest(state: &mut MeetingTopics, before: &[Topic], data: &Value)
     }
 }
 
-fn mirrors(h: &store::Highlight, q: &store::SpokenQuestion) -> bool {
+pub(super) fn mirrors(h: &store::Highlight, q: &store::SpokenQuestion) -> bool {
     h.kind == store::Kind::Question
         && q.text == h.text
         && q.sources
@@ -142,6 +142,39 @@ fn next_entry(topic: &Topic, turn: u64, counter: &mut u64) -> String {
             return key;
         }
     }
+}
+
+// A folded question can have a complete, independent asking turn in the
+// source snapshot. Borrow it only while its destination has lost support.
+pub(super) fn folded_sources(
+    memory: &mut Value,
+    q: &store::SpokenQuestion,
+    mut valid: impl FnMut(&mut Value) -> bool,
+) -> Option<Vec<Value>> {
+    let merges = memory.get_mut("merges")?.as_array_mut()?;
+    merges.iter_mut().rev().find_map(|entry| {
+        let pair = entry["folded_questions"]
+            .as_array()?
+            .iter()
+            .find(|pair| pair[1]["question_id"] == q.question_id)?;
+        let key = entry["facts"]
+            .as_array()?
+            .iter()
+            .find(|key| key[4] == pair[0])?;
+        if listed(&entry[MOVED_FACTS], key[1].as_str()?) {
+            return None;
+        }
+        let original = entry["source"]["questions"]
+            .as_array()?
+            .iter()
+            .find(|v| v["question_id"] == pair[0] && v["text"] == q.text)?;
+        let mut sources = original["sources"].as_array()?.clone();
+        if sources.is_empty() || !sources.iter_mut().all(&mut valid) {
+            return None;
+        }
+        entry["borrowed"][&q.question_id] = pair[0].clone();
+        Some(sources)
+    })
 }
 
 pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
@@ -523,12 +556,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 split_tasks.push((tasks::task_id(&source, h, n), h.clone(), &key[3]));
             }
             gone.extend(key[0].as_u64().map(|n| n as usize));
+        } else if key[4].is_string() {
+            // This entry has its own asking turn even if the destination
+            // lost its caption. Return later revisions with the question.
+            continue;
         } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
-            if key[4].is_string() {
-                // This question had its own asking turn. Only a re-ask
-                // should replace that entry, together with the question.
-                continue;
-            }
             let mut fact = if key[2] == true {
                 let Some(original) = key[0].as_u64().and_then(|n| source.related.get(n as usize))
                 else {
@@ -590,6 +622,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             gone.extend(key[0].as_u64().map(|n| n as usize));
         }
     }
+    let mut dest_owner = history::card_owner(dest);
     let mut questions = BTreeMap::new();
     for q in entry["questions"].as_array().into_iter().flatten() {
         if let Some(pos) = dest.questions.iter().position(|v| {
@@ -625,12 +658,17 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         else {
             continue;
         };
-        let Ok(before) = serde_json::from_value::<store::SpokenQuestion>(pair[1].clone()) else {
+        let Ok(mut before) = serde_json::from_value::<store::SpokenQuestion>(pair[1].clone())
+        else {
             continue;
         };
+        let borrowed = entry["borrowed"][&current.question_id] == pair[0];
+        if borrowed {
+            before.sources.clone_from(&source.questions[i].sources);
+        }
         // A new citation for the same answer only confirms the destination's
         // account. A changed answer applies through either alias.
-        let withdrawn = current.withdrawal_rev != before.withdrawal_rev
+        let mut withdrawn = current.withdrawal_rev != before.withdrawal_rev
             || current.withdrawal_rev.is_none()
                 && history::legacy_withdrawal(dest, &entry, &current.question_id);
         // A combined question can carry only one of the original links.
@@ -662,11 +700,6 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             }
         }
         let mut original = source.questions[i].clone();
-        // Open questions can gain partial information without an answer citation.
-        // Losing a citation alone cannot erase an independent answer.
-        let changed = withdrawn
-            || !history::same_content(&before, current)
-                && (current.answer.is_some() || original.answer.is_none());
         let mut reasked = before.text != current.text;
         if reasked {
             original.text.clone_from(&current.text);
@@ -697,11 +730,26 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 .chain(&before.sources)
                 .any(|s| same_turn(s) || history::same(s, proof))
             {
+                // Manual merges can leave an answer only in the snapshot.
+                // Apply the same chronology as a live re-ask, never a reanchor.
+                if current.answer.is_none()
+                    && let Some(answer) = &original.answer
+                    && let (Some(asked), Some(answered)) =
+                        (proof["index"].as_u64(), answer["index"].as_u64())
+                    && asked > answered
+                {
+                    withdrawn = true;
+                }
                 original.sources.push(proof.clone());
                 reasked = true;
             }
         }
-        if !changed && !reasked && reanchors.is_empty() {
+        // Open questions can gain partial information without an answer citation.
+        // Losing a citation alone cannot erase an independent answer.
+        let changed = withdrawn
+            || !history::same_content(&before, current)
+                && (current.answer.is_some() || original.answer.is_none());
+        if !borrowed && !changed && !reasked && reanchors.is_empty() {
             continue;
         }
         if reasked {
@@ -721,8 +769,43 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         history::return_question(&mut source, i, original);
         for (prior, proof) in reanchors {
             if let (Some(old), Some(new)) = (prior["quote"].as_str(), proof["quote"].as_str()) {
+                // A folded entry may still point at an earlier shared turn.
+                // Update it before checking who still cites the old quote.
+                for h in &mut source.related {
+                    if h.kind == store::Kind::Question
+                        && h.text == source.questions[i].text
+                        && prior["turn_id"] == h.turn_id
+                        && h.quote == old
+                    {
+                        h.quote = new.into();
+                        source.fields.remove("summary");
+                    }
+                }
                 conversation::revise_source(&mut source, proof, old, Some(new), false);
             }
+        }
+        if borrowed {
+            // Only later asks belong to the destination after Undo.
+            let id = &before.question_id;
+            dest.questions.retain_mut(|q| {
+                if q.question_id != *id {
+                    return true;
+                }
+                q.sources.retain(|s| {
+                    !before
+                        .sources
+                        .iter()
+                        .any(|old| old["turn_id"] == s["turn_id"])
+                });
+                if !q.sources.is_empty() {
+                    return true;
+                }
+                if dest_owner.as_ref().is_some_and(|owner| owner[0] == *id) {
+                    dest_owner = Some(asked(&source.questions[i]));
+                }
+                dest.related.retain(|h| !mirrors(h, &source.questions[i]));
+                false
+            });
         }
     }
     // An unnumbered question lent the source's ID gets its own one later.
@@ -750,6 +833,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 }
             })
     };
+    let source_owner = history::card_owner(&source);
     let (elsewhere, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut source.questions)
         .into_iter()
         .partition(left);
@@ -766,10 +850,10 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     source.related = kept;
     if !gone.is_empty() || !elsewhere.is_empty() {
         conversation::sync_questions(&mut source);
-        history::discard(&mut source, &facts, &elsewhere);
+        history::discard(&mut source, &facts, &elsewhere, source_owner);
     }
     let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
-    history::restore(&mut source, dest, &entry, &returned, &questions);
+    history::restore(&mut source, dest, &entry, dest_owner, &returned, &questions);
     conversation::deferral::prune(&mut source);
     conversation::deferral::prune(dest);
     if entry["reopened"] == true

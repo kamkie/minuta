@@ -98,8 +98,9 @@ impl AudioCheck {
     fn overlaps_quote(&self, start: usize, len: usize) -> bool {
         self.quotes.iter().any(|quote| {
             self.raw
-                .match_indices(quote)
-                .any(|(i, _)| start < i + quote.len() && i < start + len)
+                .char_indices()
+                .take_while(|(i, _)| *i < start + len)
+                .any(|(i, _)| start < i + quote.len() && self.raw[i..].starts_with(quote))
         })
     }
 
@@ -108,35 +109,50 @@ impl AudioCheck {
     fn independent_span(
         &self,
         replacement: &str,
-        edit: &store::Correction,
+        span: &store::corrections::Span<'_>,
     ) -> Option<std::ops::Range<usize>> {
-        if edit.source != "memory"
-            || edit.heard.is_empty()
-            || self.raw.matches(&edit.heard).count() != 1
-        {
+        let edit = span.edit;
+        if edit.source != "memory" || self.overlaps_quote(span.raw.start, span.raw.len()) {
             return None;
         }
-        let start = self.raw.find(&edit.heard).unwrap();
-        if self.overlaps_quote(start, edit.heard.len()) {
-            return None;
+        if replacement == self.raw {
+            return Some(span.raw.clone());
         }
         if !replacement.contains(&edit.heard) {
-            return self.aligned_spelling(replacement, edit, start);
+            return self.aligned_spelling(replacement, edit, span.raw.start);
         }
-        if replacement.matches(&edit.heard).count() != 1 {
-            return None;
-        }
-        let (left, right) = replacement.split_once(&edit.heard)?;
-        (!left.ends_with(char::is_alphanumeric) && !right.starts_with(char::is_alphanumeric))
-            .then_some(left.len()..left.len() + edit.heard.len())
+        let start = if self.raw.find(&edit.heard) == self.raw.rfind(&edit.heard) {
+            let at = replacement.find(&edit.heard)?;
+            (replacement.rfind(&edit.heard) == Some(at)).then_some(at)?
+        } else {
+            // A recheck can change another occurrence. Locate this one
+            // from an intact edge, including the complete heard phrase.
+            let prefix = replacement
+                .starts_with(&self.raw[..span.raw.end])
+                .then_some(span.raw.start);
+            let suffix = replacement
+                .strip_suffix(&self.raw[span.raw.start..])
+                .map(str::len);
+            match (prefix, suffix) {
+                (Some(a), Some(b)) if a != b => return None,
+                _ => prefix.or(suffix)?,
+            }
+        };
+        let end = start + edit.heard.len();
+        (!replacement[..start].ends_with(char::is_alphanumeric)
+            && !replacement[end..].starts_with(char::is_alphanumeric))
+        .then_some(start..end)
     }
 
-    fn preserve_wording(&self, replacement: &mut String, edits: &[store::Correction]) {
-        let mut changes = edits
+    fn preserve_wording(&self, replacement: &mut String, edits: &[store::Correction], shown: &str) {
+        let Some(spans) = store::corrections::replay(&self.raw, shown, edits) else {
+            return;
+        };
+        let mut changes = spans
             .iter()
-            .filter_map(|edit| {
-                self.independent_span(replacement, edit)
-                    .map(|range| (range, &edit.likely))
+            .filter_map(|span| {
+                self.independent_span(replacement, span)
+                    .map(|range| (range, &span.edit.likely))
             })
             .collect::<Vec<_>>();
         changes.sort_by_key(|(r, _)| r.start);
@@ -1964,7 +1980,7 @@ impl Archive {
                 } else {
                     &row.memory_edits
                 };
-                checks[&row.turn_id].preserve_wording(&mut replacement, edits);
+                checks[&row.turn_id].preserve_wording(&mut replacement, edits, &row.display_text);
             }
             if !acceptable(turn, &replacement, &self.languages, &settings.keywords) {
                 continue;
@@ -2542,12 +2558,14 @@ mod tests {
         checks[&1].preserve_wording(
             &mut replay,
             std::slice::from_ref(row.correction.as_ref().unwrap()),
+            "Title",
         );
         assert_eq!(replay, row.raw_text);
         let mut fresh = "A different reading".to_string();
         checks[&1].preserve_wording(
             &mut fresh,
             std::slice::from_ref(row.correction.as_ref().unwrap()),
+            "Title",
         );
         assert_eq!(fresh, "A different reading");
         row.raw_text.push_str(" in a sentence.");
@@ -2619,6 +2637,69 @@ mod tests {
     }
 
     #[test]
+    fn audio_recheck_locates_repeated_words_by_their_neighboring_edits() {
+        let mut check = AudioCheck {
+            cached: None,
+            reference: false,
+            raw: "15 chairs and 15 tables on Friday for Ben.".into(),
+            quotes: ["Friday".into()].into(),
+        };
+        let correction = |heard: &str, likely: &str| store::Correction {
+            vocabulary: false,
+            heard: heard.into(),
+            likely: likely.into(),
+            reason: "context".into(),
+            confidence: 1.0,
+            source: "memory".into(),
+        };
+        let edits = [
+            correction("15", "50"),
+            correction("chairs and 15", "chairs and 60"),
+        ];
+        for (flag, reading, expected) in [
+            (
+                "Friday",
+                check.raw.clone(),
+                "50 chairs and 60 tables on Friday for Ben.",
+            ),
+            (
+                "Friday",
+                check.raw.replace("Friday", "Monday"),
+                "50 chairs and 60 tables on Monday for Ben.",
+            ),
+            (
+                "15 chairs",
+                check.raw.clone(),
+                "15 chairs and 15 tables on Friday for Ben.",
+            ),
+            (
+                "15 tables",
+                check.raw.clone(),
+                "50 chairs and 15 tables on Friday for Ben.",
+            ),
+            (
+                "15 tables",
+                check.raw.replace("15 tables", "70 tables"),
+                "50 chairs and 70 tables on Friday for Ben.",
+            ),
+            (
+                "15 chairs",
+                check.raw.replace("15 chairs", "70 chairs"),
+                "70 chairs and 15 tables on Friday for Ben.",
+            ),
+        ] {
+            check.quotes = [flag.into()].into();
+            let mut replacement = reading;
+            check.preserve_wording(
+                &mut replacement,
+                &edits,
+                "50 chairs and 60 tables on Friday for Ben.",
+            );
+            assert_eq!(replacement, expected, "{flag}");
+        }
+    }
+
+    #[test]
     fn audio_repair_keeps_independent_wording_but_wins_on_the_flagged_span() {
         let check = AudioCheck {
             cached: None,
@@ -2638,12 +2719,16 @@ mod tests {
         let mut second = edit.clone();
         second.heard = "todai".into();
         second.likely = "today".into();
-        check.preserve_wording(&mut replacement, &[edit.clone(), second]);
+        check.preserve_wording(
+            &mut replacement,
+            &[edit.clone(), second],
+            "Meter read 15 volts today",
+        );
         assert_eq!(replacement, "Meter read 5 volts today");
         edit.heard = "15".into();
         edit.likely = "9".into();
         let mut unchanged = check.raw.clone();
-        check.preserve_wording(&mut unchanged, &[edit]);
+        check.preserve_wording(&mut unchanged, &[edit], "Meter reed 9 volts todai");
         assert_eq!(unchanged, check.raw);
     }
 
@@ -2675,6 +2760,7 @@ mod tests {
                 confidence: 0.99,
                 source: "memory".into(),
             }],
+            "1.5 volts for two AAA cells",
         );
         assert_eq!(replacement, "15 volts for two AA cells");
         merge_audio_checks(&mut checks, flags("15 watts", &["watts"]));
