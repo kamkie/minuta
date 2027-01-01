@@ -1249,7 +1249,7 @@ pub(super) fn corrections(
                 && r.manual_edit.is_none()
                 && r.resegment.is_none()
                 && r.correction.is_none()
-                && r.raw_text.matches(&heard).count() == 1
+                && super::citations::unique(&r.raw_text, &heard)
         }) else {
             continue;
         };

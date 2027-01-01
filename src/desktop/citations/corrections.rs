@@ -55,7 +55,7 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
 // The words distinguishing a repeated source locate the edit, but stay
 // unchanged. Keep their byte boundaries reversible in both directions.
 // Never split a changed token or treat an insertion as a substitution.
-fn context(edit: &Correction) -> (usize, usize) {
+fn context(a: &str, b: &str) -> (usize, usize) {
     fn shared(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
         let mut edge = 0;
         let mut bytes = 0;
@@ -70,7 +70,6 @@ fn context(edit: &Correction) -> (usize, usize) {
         }
         edge
     }
-    let (a, b) = (&edit.heard, &edit.likely);
     let prefix = shared(a.chars(), b.chars());
     let suffix = shared(a.chars().rev(), b.chars().rev());
     if prefix + suffix >= a.len().min(b.len()) {
@@ -92,7 +91,7 @@ fn translate(at: usize, spans: &[Span<'_>], to_raw: bool) -> Option<usize> {
             break;
         }
         if at < source.end {
-            let (prefix, suffix) = context(span.edit);
+            let (prefix, suffix) = context(&span.edit.heard, &span.edit.likely);
             if at - source.start <= prefix {
                 break;
             }
@@ -287,7 +286,15 @@ pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> boo
         return false;
     }
     let Some(spans) = spans(row) else {
-        return false;
+        // An older edit may have matched overlapping copies. Without a
+        // verified replay, trust only an unambiguous original excerpt in
+        // unchanged whole words outside the disputed range.
+        let raw = &row.raw_text;
+        let shown = &row.display_text;
+        let (prefix, suffix) = context(raw, shown);
+        return !unique(raw, quote)
+            || !unique(shown, quote)
+            || !(raw[..prefix].contains(quote) || raw[raw.len() - suffix..].contains(quote));
     };
     spans.iter().any(|span| {
         row.display_text

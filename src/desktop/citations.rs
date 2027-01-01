@@ -48,7 +48,7 @@ pub(super) struct Citations<'a> {
     positions: BTreeMap<u64, usize>,
 }
 
-fn unique(text: &str, quote: &str) -> bool {
+pub(super) fn unique(text: &str, quote: &str) -> bool {
     text.find(quote)
         .is_some_and(|at| Some(at) == text.rfind(quote))
 }

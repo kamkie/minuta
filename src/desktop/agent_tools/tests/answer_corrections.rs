@@ -539,6 +539,93 @@ fn check_answer_through_join(live: &mut Live, quote: &str, original: &str) {
 }
 
 #[test]
+fn overlapping_occurrences_cannot_authorize_an_edit() {
+    let raw = "Need 15 and 15 and 15 chairs, 60 stools.";
+    let mut live = meeting(raw);
+    let reply = edit(&mut live, "15 and 15", "60 and 15");
+    assert_eq!(reply["code"], "heard_not_unique", "{reply}");
+    assert_eq!(live.rows[1].visible(), raw);
+    check_reloaded_answer(&mut live, "60 stools", "60 stools");
+}
+
+#[test]
+fn a_batch_skips_overlapping_occurrences_and_keeps_a_disjoint_edit() {
+    let live = meeting("Need 15 and 15 and 15 chairs, 60 stools for Ben.");
+    let data = json!({"corrections":[
+        {"turn_id":2,"heard":"15 and 15","likely":"60 and 15","reason":"Audio","confidence":1.0},
+        {"turn_id":2,"heard":"Ben","likely":"Beth","reason":"Audio","confidence":1.0}
+    ]});
+    let rows = conversation::corrections(&data, &live.rows);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].visible(),
+        "Need 15 and 15 and 15 chairs, 60 stools for Beth."
+    );
+}
+
+fn check_ambiguous_across_reload(live: &mut Live, quote: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let codes = [false, true].map(|reload| {
+        if reload {
+            crate::store::save_turns(dir.path(), &live.rows).unwrap();
+            live.rows = crate::store::load_turns(dir.path(), &live.transcript).unwrap();
+        }
+        let reply = live.board(json!([answer(quote)]));
+        (
+            reply["results"][0]["code"].clone(),
+            live.topics.topics[0].questions[0].pending(),
+        )
+    });
+    assert_eq!(
+        codes,
+        [
+            (json!("ambiguous_quote"), true),
+            (json!("ambiguous_quote"), true)
+        ]
+    );
+}
+
+#[test]
+fn a_legacy_overlapping_edit_cannot_borrow_the_stool_count() {
+    let mut live = meeting("Need 60 and 15 and 15 chairs, 60 stools.");
+    let row = &mut live.rows[1];
+    row.raw_text = "Need 15 and 15 and 15 chairs, 60 stools.".into();
+    row.correction = Some(Correction {
+        heard: "15 and 15".into(),
+        likely: "60 and 15".into(),
+        confidence: 1.,
+        reason: "Audio".into(),
+        vocabulary: false,
+        source: "memory".into(),
+    });
+    check_ambiguous_across_reload(&mut live, "60");
+    let result = live.board(json!([answer("60 stools")]));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+    assert_eq!(proof["quote"], "60 stools");
+}
+
+#[test]
+fn a_unique_edit_cannot_borrow_the_stool_count() {
+    let mut live = meeting("Need 15 and 15 and 25 chairs, 60 stools.");
+    assert_eq!(edit(&mut live, "15 and 15", "60 and 15")["status"], "ok");
+    check_ambiguous_across_reload(&mut live, "60");
+    check_reloaded_answer(&mut live, "60 stools", "60 stools");
+}
+
+#[test]
+fn adjacent_rewrites_cannot_borrow_the_displaced_original_passage() {
+    let mut live = meeting("chairs chairs chairs 15");
+    assert_eq!(edit(&mut live, "chairs 15", "60 15")["status"], "ok");
+    assert_eq!(
+        edit(&mut live, "chairs chairs", "chairs 15")["status"],
+        "ok"
+    );
+    assert_eq!(live.rows[1].visible(), "chairs 15 60 15");
+    check_ambiguous_across_reload(&mut live, "chairs 15");
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
