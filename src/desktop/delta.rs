@@ -73,7 +73,7 @@ impl DeltaLive {
     fn published_hints(
         &mut self,
         request: u64,
-        requested: bool,
+        deliberate: bool,
         out: &agent_tools::Outcome,
         cards: &[Hint],
         topics: &store::MeetingTopics,
@@ -102,7 +102,7 @@ impl DeltaLive {
                 return true;
             }
             if !out.blocked_hints.contains(id)
-                && (requested || matches!(pending.retry, HintRetry::Automatic))
+                && (deliberate || matches!(pending.retry, HintRetry::Automatic))
             {
                 return false;
             }
@@ -500,7 +500,7 @@ impl Desktop {
                 {
                     delta.published_hints(
                         tag.request_id,
-                        run.requested,
+                        run.requested && !run.repair,
                         &out,
                         &self.hints,
                         &self.topics,
@@ -763,6 +763,7 @@ impl Desktop {
         }
         if let HintRetry::Requested { voice, priority } = retry {
             self.session.hint_requested = true;
+            self.session.hint_repair = true;
             self.session.voice_hint = voice;
             self.session.priority = priority;
         } else if self.prefs.automatic {

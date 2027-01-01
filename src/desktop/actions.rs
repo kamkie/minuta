@@ -2352,6 +2352,7 @@ impl Desktop {
                 if action == A::Hint {
                     self.log("hint_requested");
                     self.session.hint_requested = true;
+                    self.session.hint_repair = false;
                 }
                 if key == "memory" {
                     self.session.analysis_misses = 0;

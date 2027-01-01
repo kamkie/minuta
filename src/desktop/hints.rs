@@ -22,6 +22,9 @@ pub(super) struct HintRun {
     pub invited: bool,
     pub commentary: bool,
     pub requested: bool,
+    // A scheduled replacement still asks the model for a requested card,
+    // but does not signal a new choice by the user.
+    pub repair: bool,
     pub local_turns: Vec<u64>,
     pub dismissed_during: HashSet<String>,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,

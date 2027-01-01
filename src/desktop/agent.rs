@@ -501,6 +501,7 @@ impl Desktop {
             s.urgent || s.deferred_question,
             s.qa_due,
         );
+        let repair = s.hint_repair;
         let previous = self.session.hint_run.take();
         let Some(mut guidance) = self.guidance(kept.2.clone(), true, cx) else {
             self.session.hint_run = previous;
@@ -564,6 +565,9 @@ impl Desktop {
                     return;
                 }
                 // The next batch answers it.
+                if !v.session.hint_requested {
+                    v.session.hint_repair = repair;
+                }
                 v.session.hint_requested |= kept.0;
                 v.session.voice_hint = kept.1;
                 v.session.priority = kept.2;
