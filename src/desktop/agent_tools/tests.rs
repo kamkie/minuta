@@ -3343,6 +3343,58 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_withhold_partial_private_readings() {
+    for (reading, fragment) in [
+        ("The access code is 4821.", "The access code is 4821"),
+        (
+            "We pay Ada ten thousand dollars",
+            "We will pay Ada ten thousand dollars",
+        ),
+        (
+            "We pay Ada ten thousand dollars",
+            "We pay Ada ten, thousand dollars",
+        ),
+        (
+            "We pay Ada ten thousand dollars",
+            "We pay **Ada** ten thousand dollars",
+        ),
+        (
+            "We pay Ada ten thousand dollars",
+            "We pay Ada 10 000 dollars",
+        ),
+    ] {
+        let mut live = aligned(&[reading, "Shared"]);
+        live.rows[0].private_audio = true;
+        let sources = crate::desktop::citations::Citations::new(&live.rows);
+        for (next, expected) in [
+            ("\n\n- Public item\n### Next", "\n\n- Public item\n### Next"),
+            (" [[t2:Shared]] today.", "Shared (00:01–00:02) today."),
+        ] {
+            let body = format!("Before [[t1:{fragment}{next}");
+            assert_eq!(
+                sources.details(&body, &live.transcript),
+                format!("Before {expected}"),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn timeline_citations_balance_changed_private_wikilinks() {
+    let mut live = aligned(&["We pay Ada ten thousand dollars"]);
+    live.rows[0].private_audio = true;
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for link in ["[[Ada]]", "[[Ada|A.]]", "[[Ada]] and [[Ben]]"] {
+        let body = format!("A [[t1:We will pay {link} ten thousand dollars]] B");
+        let mut errors = Vec::new();
+        let rendered = sources.render_generated(&body, &live.transcript, true, &mut errors);
+        assert_eq!(rendered, "A  B");
+        assert_eq!(errors, [json!({"turn_id":1,"quote":""})]);
+    }
+}
+
+#[test]
 fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
     use crate::store;
     let mut live = aligned(&[
@@ -3379,6 +3431,11 @@ fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
     store::save_turns(dir, &live.rows).unwrap();
     for id in [1, 2] {
         for (marker, public) in [
+            (
+                "We will pay **Ada** 10 000 dollars\n- Public item",
+                "- Public item",
+            ),
+            ("We will pay [[Ada|A.]] ten thousand dollars]] B", " B"),
             ("We pay Ada\n\nten thousand dollars]] B", " B"),
             ("We pay Ada\r\n\r\nten thousand dollars]] B", " B"),
             ("We pay [[Ada]] ten thousand]] B", " B"),
@@ -3440,7 +3497,8 @@ fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
                     "{generated}"
                 );
                 for private in [
-                    "Ada", "ten", "thousand", "million", "dollars", "Hidden", "[[t",
+                    "We", "will", "pay", "Ada", "10 000", "ten", "thousand", "million", "dollars",
+                    "Hidden", "[[t",
                 ] {
                     assert!(
                         !generated.contains(private) && !reply.to_string().contains(private),
