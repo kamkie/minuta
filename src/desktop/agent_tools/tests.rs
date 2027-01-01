@@ -2405,6 +2405,136 @@ fn a_correction_that_was_taken_back_after_a_join_is_recognized() {
 }
 
 #[test]
+fn added_words_concern_the_captions_on_both_sides() {
+    let join = |words: &[&str]| boundary(&[1, 2], words);
+    let fix = |heard: &str, likely: &str| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99});
+    // Captions, edits, then captions that a hint in flight and a hint that was
+    // shown before the last edit can no longer rely on.
+    type Case<'a> = ([&'a str; 2], Vec<Value>, &'a [u64], &'a [u64]);
+    let cases: [Case; 9] = [
+        // The added word moves to the next caption.
+        (
+            ["we can", "ship Friday"],
+            vec![
+                join(&["we can ship", "Friday"]),
+                fix("can ship", "can not ship"),
+                join(&["we can", "not ship Friday"]),
+            ],
+            &[1, 2],
+            &[],
+        ),
+        (
+            ["we can", "ship Friday"],
+            vec![
+                join(&["we can ship", "Friday"]),
+                fix("can ship", "can not ship"),
+                fix("can not", "can"),
+                join(&["we can", "ship Friday"]),
+            ],
+            &[],
+            &[],
+        ),
+        // A removed word comes back, with or without words after it.
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "pay"),
+                fix("pay", "pay 20"),
+            ],
+            &[],
+            &[1],
+        ),
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "pay"),
+                fix("pay", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20"],
+            vec![
+                join(&["we pay 20"]),
+                fix("pay 20", "pay"),
+                fix("we", "they"),
+                fix("pay", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20 dollars now"],
+            vec![
+                join(&["we pay 20 dollars", "now"]),
+                fix("pay 20", "pay"),
+                join(&["we pay", "dollars now"]),
+                fix("pay", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        // Two words become one and come back.
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "salary"),
+                fix("salary", "pay 20"),
+            ],
+            &[],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "salary"),
+                fix("salary", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        // Without a removed or added word, only the corrected one counts.
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "owe 12"),
+                fix("owe 12", "pay 20"),
+                fix("20", "15"),
+            ],
+            &[2],
+            &[2],
+        ),
+    ];
+    for (before, ops, in_flight, shown) in cases {
+        let mut live = aligned(&before);
+        live.engine.separate_editor = true;
+        let read = live.rows.iter().map(|r| (r.turn_id, 0)).collect();
+        let case = format!("{before:?} {}", json!(ops));
+        let mut last = 0;
+        for op in ops {
+            last = live.edits.len();
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(statuses(&reply), ["ok"], "{case} {reply}");
+        }
+        let found = live.edits.outdated(&read, &live.rows);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), in_flight, "{case}");
+        let found = live.edits.corrected(last, &read);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), shown, "{case}");
+    }
+}
+
+#[test]
 fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
     for (before, after) in [
         (

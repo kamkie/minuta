@@ -16,9 +16,22 @@ pub(in crate::desktop) type Read = BTreeMap<u64, usize>;
 /// A character, and whether it is a letter as counted here.
 type Char = (char, bool);
 
-/// The old letters that a new one stands for. A word added between two
-/// captions stands for the letters on both sides.
-type Origin = Option<[usize; 2]>;
+/// Letters of one caption. What was added between two letters stands for both
+/// of them, and for whatever was removed there earlier.
+#[derive(Clone, PartialEq)]
+struct Place {
+    letters: Range<usize>,
+    added: bool,
+}
+
+impl Place {
+    fn at(at: usize) -> Self {
+        Self {
+            letters: at..at + 1,
+            added: false,
+        }
+    }
+}
 
 const SPACE: Char = (' ', false);
 /// Marks the edge of a caption's words where no space separates the next ones.
@@ -35,7 +48,10 @@ enum Change {
         /// The quoted letters and how many replaced them.
         span: Range<usize>,
         new: usize,
-        origin: Vec<Origin>,
+        /// The old letters that each new one stands for.
+        origin: Vec<Option<Place>>,
+        /// Letters in the whole caption before.
+        len: usize,
         /// Old letters whose change can affect what a hint should say.
         changed: BTreeSet<usize>,
     },
@@ -110,24 +126,26 @@ fn align<T>(old: &[T], new: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<Step> {
     steps
 }
 
-/// Added letters stand for the nearest old ones on both sides.
-fn fill(origin: &mut [Origin]) {
+/// Added letters stand for the nearest old ones, or else for those outside.
+fn fill(origin: &mut [Option<Place>], before: Option<usize>, after: Option<usize>) {
     let known = origin.to_vec();
     for (k, place) in origin.iter_mut().enumerate() {
         if place.is_none() {
-            let left = known[..k].iter().rev().flatten().next().map(|p| p[1]);
-            let right = known[k + 1..].iter().flatten().next().map(|p| p[0]);
-            *place = left
-                .or(right)
-                .zip(right.or(left))
-                .map(|(left, right)| [left, right]);
+            let left = known[..k].iter().rev().flatten().next();
+            let right = known[k + 1..].iter().flatten().next();
+            let left = left.map(|p| p.letters.end - 1).or(before);
+            let right = right.map(|p| p.letters.start).or(after);
+            *place = left.or(right).zip(right.or(left)).map(|(a, b)| Place {
+                letters: a..b + 1,
+                added: true,
+            });
         }
     }
 }
 
 /// Where the letters of `new` come from in `old`, whose first letter is at
 /// `at`, and the old letters that a difference touches.
-fn respell(old: &[Char], new: &[Char], mut at: usize) -> (Vec<Origin>, BTreeSet<usize>) {
+fn respell(old: &[Char], new: &[Char], mut at: usize) -> (Vec<Option<Place>>, BTreeSet<usize>) {
     let range = at..at + size(old);
     let (mut origin, mut word) = (vec![], vec![]);
     let mut changed = BTreeSet::new();
@@ -147,14 +165,14 @@ fn respell(old: &[Char], new: &[Char], mut at: usize) -> (Vec<Origin>, BTreeSet<
             changed.insert(at.saturating_sub(1).max(range.start));
         }
         if letter(b) {
-            word.push(letter(a).then_some([at, at]));
+            word.push(letter(a).then(|| Place::at(at)));
         } else if b == Some(SPACE) {
-            fill(&mut word);
+            fill(&mut word, None, None);
             origin.append(&mut word);
         }
         at += usize::from(letter(a));
     }
-    fill(&mut word);
+    fill(&mut word, None, None);
     origin.append(&mut word);
     changed.retain(|at| range.contains(at));
     (origin, changed)
@@ -194,35 +212,54 @@ impl Edit {
             if kept(&part[0]) {
                 // Case and punctuation can carry meaning too.
                 for k in 0..i - from {
-                    origin.extend((starts[from + k]..starts[from + k + 1]).map(|at| Some([at; 2])));
+                    origin.extend(
+                        (starts[from + k]..starts[from + k + 1]).map(|at| Some(Place::at(at))),
+                    );
                     changed.extend(respell(&old[from + k], &new[first + k], starts[from + k]).1);
                 }
                 continue;
             }
             let (a, b) = (old[from..i].join(&SPACE), new[first..j].join(&SPACE));
-            let (letters, differs) = respell(&a, &b, starts[from]);
-            origin.extend(letters);
-            match i - from {
-                // New words say something about the quoted words beside them.
-                0 => changed.extend([starts[from].saturating_sub(1), starts[from]]),
-                // Unspaced text can join two captions in one word.
-                1 => changed.extend(differs),
-                // Letters that different words share prove nothing.
-                _ => changed.extend(starts[from]..starts[i]),
+            if !material || i - from < 2 || same(&a, &b) {
+                let (letters, differs) = respell(&a, &b, starts[from]);
+                origin.extend(letters);
+                if i == from {
+                    // New words say something about the quoted words beside them.
+                    changed.extend([starts[from].saturating_sub(1), starts[from]]);
+                }
+                changed.extend(differs);
+            } else if i - from == j - first {
+                for k in 0..i - from {
+                    let (letters, differs) =
+                        respell(&old[from + k], &new[first + k], starts[from + k]);
+                    origin.extend(letters);
+                    changed.extend(differs);
+                }
+            } else {
+                // Nobody knows which of these words replaced which.
+                let place = Place {
+                    letters: starts[from]..starts[i],
+                    added: false,
+                };
+                changed.extend(place.letters.clone());
+                origin.resize(origin.len() + size(&b), Some(place));
             }
         }
-        fill(&mut origin);
+        let len = size(&was);
+        let after = (span.end < len).then_some(span.end);
+        fill(&mut origin, start.checked_sub(1), after);
         changed.retain(|at| material && span.contains(at));
         if material && changed.is_empty() {
             changed.extend(span.clone());
         }
-        let new = (size(&now) + size(quote)).saturating_sub(size(&was));
+        let new = (size(&now) + size(quote)).saturating_sub(len);
         Some(Self {
             before: vec![(turn_id, before)],
             change: Change::Corrected {
                 span,
                 new,
                 origin,
+                len,
                 changed,
             },
         })
@@ -247,34 +284,63 @@ impl Edit {
         }
     }
 
-    /// Where a letter was before this edit.
-    fn undo(&self, (id, at): (u64, usize)) -> [(u64, usize); 2] {
+    /// Where these letters of a caption were before this edit.
+    fn undo(&self, id: u64, place: Place, out: &mut Vec<(u64, Place)>) {
         let Some(row) = self.before.iter().position(|(other, _)| *other == id) else {
-            return [(id, at); 2];
+            out.push((id, place));
+            return;
         };
+        let Place { letters, mut added } = place;
         match &self.change {
             Change::Corrected {
-                span, new, origin, ..
+                span,
+                new,
+                origin,
+                len,
+                ..
             } => {
-                let places = if at < span.start {
-                    [at; 2]
-                } else if at >= span.start + new {
-                    [at - new + span.len(); 2]
-                } else {
-                    let place = origin.get(at - span.start).or(origin.last());
-                    place.copied().flatten().unwrap_or([span.start; 2])
+                let mut back = |at: usize| {
+                    if at < span.start {
+                        at..at + 1
+                    } else if at >= span.start + new {
+                        let at = at - new + span.len();
+                        at..at + 1
+                    } else {
+                        let place = origin.get(at - span.start).or(origin.last());
+                        let place = place.cloned().flatten();
+                        let place = place.unwrap_or_else(|| Place::at(span.start));
+                        added |= place.added;
+                        place.letters
+                    }
                 };
-                places.map(|at| (id, at))
+                let (mut start, mut end) = (back(letters.start).start, back(letters.end - 1).end);
+                // Something can have been removed at the edge of the caption.
+                if added && letters.start == 0 {
+                    start = 0;
+                }
+                if added && letters.end == len + new - span.len() {
+                    end = *len;
+                }
+                let letters = start..end;
+                out.push((id, Place { letters, added }));
             }
             Change::Moved { before, after } => {
-                let mut offset = at + after[..row].iter().sum::<usize>();
-                for ((other, _), len) in self.before.iter().zip(before) {
-                    if offset < *len {
-                        return [(*other, offset); 2];
-                    }
-                    offset -= len;
+                let base = after[..row].iter().sum::<usize>();
+                let total = after.iter().sum::<usize>();
+                let (mut start, mut end) = (base + letters.start, base + letters.end);
+                if added {
+                    start -= usize::from(letters.start == 0 && base > 0);
+                    end += usize::from(letters.end == after[row] && end < total);
                 }
-                [(id, at); 2]
+                let mut base = 0;
+                for ((id, _), len) in self.before.iter().zip(before) {
+                    let letters = start.max(base)..end.min(base + len);
+                    if !letters.is_empty() {
+                        let letters = letters.start - base..letters.end - base;
+                        out.push((*id, Place { letters, added }));
+                    }
+                    base += len;
+                }
             }
         }
     }
@@ -292,20 +358,20 @@ impl Edits {
         self.0.extend(edits);
     }
 
-    /// Captions that held a letter when they were read. It is at `place`
-    /// after the first `seen` edits.
-    fn readers(&self, place: (u64, usize), seen: usize, read: &Read) -> BTreeSet<u64> {
+    /// Captions that held a letter when they were read. It is letter `at` of
+    /// caption `id` after the first `seen` edits.
+    fn readers(&self, (id, at): (u64, usize), seen: usize, read: &Read) -> BTreeSet<u64> {
         let first = read.values().min().copied().unwrap_or(seen);
-        let mut places = vec![place];
+        let (mut places, mut earlier) = (vec![(id, Place::at(at))], vec![]);
         let mut found = BTreeSet::new();
         for seen in (first..=seen).rev() {
             let ids = places.iter().map(|(id, _)| *id);
             found.extend(ids.filter(|id| read.get(id) == Some(&seen)));
             if seen > first {
-                let edit = &self.0[seen - 1];
-                places = places.into_iter().flat_map(|p| edit.undo(p)).collect();
-                places.sort_unstable();
-                places.dedup();
+                for (id, place) in places.drain(..) {
+                    self.0[seen - 1].undo(id, place, &mut earlier);
+                }
+                std::mem::swap(&mut places, &mut earlier);
             }
         }
         found
@@ -340,12 +406,29 @@ impl Edits {
             let (now, _) = self.wording(*id, self.len(), read, rows);
             !(read[id]..=*first).any(|seen| {
                 let (words, places) = self.wording(*id, seen, read, rows);
-                let kept =
-                    |row: &&TranscriptTurn| self.text(row, seen) == self.text(row, self.len());
-                words == now || places.iter().all(kept)
+                // An added word can move to a caption next to these.
+                let group = self.group(places, read[id]);
+                let mut group = rows.iter().filter(|r| group.contains(&r.turn_id));
+                words == now || group.all(|r| self.text(r, seen) == self.text(r, self.len()))
             })
         });
         found.into_keys().collect()
+    }
+
+    /// These captions and all that shared words with them after the first
+    /// `seen` edits.
+    fn group(&self, mut ids: BTreeSet<u64>, seen: usize) -> BTreeSet<u64> {
+        loop {
+            let known = ids.len();
+            for edit in &self.0[seen..] {
+                if edit.before.iter().any(|(id, _)| ids.contains(id)) {
+                    ids.extend(edit.before.iter().map(|(id, _)| *id));
+                }
+            }
+            if ids.len() == known {
+                return ids;
+            }
+        }
     }
 
     /// A caption after the first `seen` edits.
@@ -357,17 +440,17 @@ impl Edits {
 
     /// What the words of a caption in `read` say after the first `seen` edits,
     /// and the captions that hold them.
-    fn wording<'a>(
+    fn wording(
         &self,
         id: u64,
         seen: usize,
         read: &Read,
-        rows: &'a [TranscriptTurn],
-    ) -> (Vec<String>, Vec<&'a TranscriptTurn>) {
+        rows: &[TranscriptTurn],
+    ) -> (Vec<String>, BTreeSet<u64>) {
         let first = read.values().min().copied().unwrap_or_default();
         let edits = self.0[first..].iter().flat_map(|edit| &edit.before);
         let edited: BTreeSet<_> = edits.map(|(id, _)| *id).collect();
-        let (mut words, mut places) = (String::new(), vec![]);
+        let (mut words, mut places) = (String::new(), BTreeSet::new());
         for row in rows.iter().filter(|r| edited.contains(&r.turn_id)) {
             let text = scan(self.text(row, seen));
             let mine: Vec<_> = (0..size(&text))
@@ -376,7 +459,7 @@ impl Edits {
             if !mine.contains(&true) {
                 continue;
             }
-            places.push(row);
+            places.insert(row.turn_id);
             words.push(' ');
             // Spaces and punctuation stay with the letter before them.
             let (mut letters, mut apart) = (0, true);
