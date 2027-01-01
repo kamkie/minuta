@@ -40,8 +40,9 @@ pub(super) fn trace_joins(turns: &mut [Value], rows: &[crate::store::TranscriptT
     }
 }
 
-/// Note when a quote may come from an earlier caption of its join. Words that
-/// no single caption holds count from the first one.
+/// Note where a quote was said if the joined caption showing it is not where
+/// its words came from. Repeated words give a range, and words that no single
+/// caption holds give the whole join.
 fn place(proof: &mut Value, joined: &Value, quote: &str) {
     let holds = |r: &&Value| {
         [&r[1], &r[2]]
@@ -49,19 +50,28 @@ fn place(proof: &mut Value, joined: &Value, quote: &str) {
             .any(|text| text.as_str().is_some_and(|s| s.contains(quote)))
     };
     let rows = joined.as_array().map(Vec::as_slice).unwrap_or_default();
-    let first = rows.iter().find(holds).or(rows.first());
-    if let Some(at) = first.and_then(|r| r[0].as_u64())
-        && proof["index"].as_u64().is_some_and(|own| at < own)
+    let first = rows.iter().find(holds).or(rows.first()).map(|r| &r[0]);
+    let last = rows.iter().rfind(holds).or(rows.last()).map(|r| &r[0]);
+    if let (Some(first), Some(last)) = (first, last)
+        && (*first != proof["index"] || *last != proof["index"])
     {
-        proof["said_index"] = json!(at);
+        proof["said"] = json!([first, last]);
     } else if let Some(fields) = proof.as_object_mut() {
-        fields.remove("said_index");
+        fields.remove("said");
     }
 }
 
-/// The earliest position at which cited words can have been said.
-pub(super) fn said(proof: &Value) -> Option<u64> {
-    proof["said_index"].as_u64().or(proof["index"].as_u64())
+/// The first and last positions at which cited words can have been said. One
+/// piece of evidence follows another only if it is later either way.
+pub(super) fn said(proof: &Value) -> Option<(u64, u64)> {
+    let own = proof["index"].as_u64();
+    let first = proof["said"][0].as_u64().or(own);
+    first.zip(proof["said"][1].as_u64().or(own))
+}
+pub(super) fn follows(later: &Value, earlier: &Value) -> bool {
+    said(later)
+        .zip(said(earlier))
+        .is_some_and(|((first, _), (_, last))| first > last)
 }
 pub(super) fn new_id(topics: &[Topic], memory: &Value) -> String {
     let mut n = topics.len() + 1;
@@ -173,13 +183,14 @@ fn answers_earlier_question(item: &Topic, change: &Value, turn: &Value) -> bool 
 /// chronological after inserting a missed turn. A verified reading can also
 /// revise what the same turn was taken to say.
 fn supersedes(turn: &Value, quote: &str, previous: &Value) -> bool {
-    previous["index"]
-        .as_u64()
-        .zip(said(&evidence(turn, quote)))
-        .is_some_and(|(previous, next)| next > previous)
+    let proof = evidence(turn, quote);
+    follows(&proof, previous)
         || ((turn["audio_verified"] == true || turn["user_verified"] == true)
             && turn["turn_id"].is_u64()
-            && previous["turn_id"] == turn["turn_id"])
+            && previous["turn_id"] == turn["turn_id"]
+            // Another caption's words are not a new reading of this one.
+            && proof["said"].is_null()
+            && previous["said"].is_null())
 }
 
 fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &str) -> bool {
@@ -375,6 +386,7 @@ fn update_question(
             s["index"]
                 .as_u64()
                 .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
+                && !follows(proof, s)
         }) {
             return false;
         }
@@ -532,11 +544,14 @@ fn link(
                 .take(32)
                 .any(|id| id == q.question_id)
         });
-    let asked = q.sources.first().and_then(|s| s["index"].as_u64());
+    let quote = change["quote"].as_str().unwrap_or_default();
+    let asked = q.sources.first().and_then(said);
     if let Some(id) = kept {
         id.to_owned()
     } else if q.state == AnswerState::Deferred
-        && asked.is_some_and(|i| turn["index"].as_u64().is_some_and(|now| i <= now))
+        && asked
+            .zip(said(&evidence(turn, quote)))
+            .is_some_and(|((asked, _), (_, now))| asked <= now)
     {
         q.question_id.clone()
     } else {

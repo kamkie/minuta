@@ -166,22 +166,22 @@ fn same_wording(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
-/// Whether one account of a question replaces another. A conclusion replaces a
-/// pending question, and later words replace earlier ones. A deferral stands
-/// unless the answer came after it.
+/// Whether one account of a question replaces another. It has to stand on words
+/// the user has not edited away. A conclusion replaces a pending question, and
+/// later words replace earlier ones. A deferral stands unless the answer
+/// followed it.
 fn replaces(new: &store::SpokenQuestion, old: &store::SpokenQuestion) -> bool {
-    let deferred = |q: &store::SpokenQuestion| q.state == store::AnswerState::Deferred;
+    let stands = |q: &store::SpokenQuestion| {
+        q.answer
+            .as_ref()
+            .is_none_or(|proof| proof["superseded"] != true)
+    };
     let at = |q: &store::SpokenQuestion| {
-        let said = q.answer.as_ref().and_then(|proof| {
-            if deferred(q) {
-                proof["index"].as_u64()
-            } else {
-                conversation::said(proof)
-            }
-        });
+        let said = q.answer.as_ref().and_then(conversation::said);
+        let said = said.map(|(first, last)| if deferred(q) { last } else { first });
         (said, deferred(q))
     };
-    !new.pending() && (old.pending() || at(new) > at(old))
+    !new.pending() && stands(new) && (old.pending() || !stands(old) || at(new) > at(old))
 }
 
 /// What a question holds, apart from positions that move with the transcript.
@@ -189,9 +189,24 @@ fn account(q: &store::SpokenQuestion) -> Value {
     let proof = q.answer.as_ref().map(|a| json!([a["turn_id"], a["quote"]]));
     json!([q.state, q.known, q.gaps, proof])
 }
+fn deferred(q: &store::SpokenQuestion) -> bool {
+    q.state == store::AnswerState::Deferred
+}
 fn parked(topic: &Topic) -> bool {
-    let mut questions = topic.questions.iter();
-    questions.any(|q| q.state == store::AnswerState::Deferred)
+    topic.questions.iter().any(deferred)
+}
+/// An automatic topic parked for a question is covered once that was answered
+/// and nothing else there is deferred.
+fn settle_parked(topic: &mut Topic, answered: bool) {
+    if answered
+        && matches!(topic.status, store::TopicStatus::Deferred)
+        && topic.fields.get("manual") == Some(&json!(false))
+        && !parked(topic)
+    {
+        topic.status = store::TopicStatus::Covered;
+        topic.fields.insert("progress".into(), json!(topic.status));
+    }
+    conversation::sync_questions(topic);
 }
 fn copy_account(from: &store::SpokenQuestion, to: &mut store::SpokenQuestion) {
     to.state = from.state;
@@ -294,17 +309,10 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let old_status = json!(dest.status);
     let old_progress = dest.fields.get("progress").cloned();
     // An answer that came with the source can settle what parked this topic.
-    if matches!(dest.status, store::TopicStatus::Deferred)
-        && dest.fields.get("manual") == Some(&json!(false))
-        && imported
-            .iter()
-            .any(|row| row["before"]["state"] == "deferred")
-        && !parked(dest)
-    {
-        dest.status = store::TopicStatus::Covered;
-        dest.fields.insert("progress".into(), json!(dest.status));
-    }
-    conversation::sync_questions(dest);
+    let answered = imported
+        .iter()
+        .any(|row| row["before"]["state"] == "deferred");
+    settle_parked(dest, answered);
     let merged_status = json!(dest.status);
     let reopened = merged_status != old_status;
     if !board.memory.is_object() {
@@ -397,6 +405,12 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     let mut source: Topic =
         serde_json::from_value(entry["source"].clone()).map_err(|e| e.to_string())?;
     let from = topic_key(&source);
+    let parked_for = source
+        .questions
+        .iter()
+        .filter(|q| deferred(q))
+        .map(|q| q.question_id.clone())
+        .collect::<Vec<_>>();
     let at = index(board, entry["to"].as_str().ok_or_else(unavailable)?).ok_or_else(unavailable)?;
     if index(board, &from).is_some() {
         return Err(unavailable());
@@ -521,9 +535,11 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         }
     }
     source.related = kept;
-    if !gone.is_empty() || !elsewhere.is_empty() {
-        conversation::sync_questions(&mut source);
-    }
+    let answered = source
+        .questions
+        .iter()
+        .any(|q| !q.pending() && !deferred(q) && parked_for.contains(&q.question_id));
+    settle_parked(&mut source, answered);
     if let Some(rows) = dest
         .fields
         .get_mut("timeline")
@@ -547,13 +563,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             dest.fields
                 .insert("progress".into(), entry["progress"].clone());
         }
-        // The topic was parked for a question whose later answer stays here.
-        if revised && matches!(dest.status, store::TopicStatus::Deferred) && !parked(dest) {
-            dest.status = store::TopicStatus::Covered;
-            dest.fields.insert("progress".into(), json!(dest.status));
-        }
     }
-    conversation::sync_questions(dest);
+    // A revised account stays here and can settle what parked the topic.
+    settle_parked(dest, revised);
     // The restored questions answer to their own IDs again.
     if let Some(aliases) = board
         .memory
@@ -1134,6 +1146,42 @@ mod tests {
                 combine(&mut board, from, to).unwrap();
                 assert_eq!(board.topics[0].questions.len(), count, "{a} {b}");
                 assert_eq!(done(&board), [count == 1, true], "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edited_away_answer_yields_to_one_that_stands() {
+        for (from, to) in DIRECTIONS {
+            for answered in [true, false] {
+                // B was answered at turn 4 in words the user has since changed.
+                let mut board = pair([("Who owns it?", answered), ("Who owns it?", true)]);
+                board.topics[1].questions[0].answer =
+                    Some(json!({"turn_id":4,"index":3,"quote":"Ben does","superseded":true}));
+                super::tasks::sync_follow_ups(&mut board);
+                let before = json!(board.topics);
+                assert_eq!(done(&board), [answered, false]);
+                combine(&mut board, from, to).unwrap();
+                let topic = &board.topics[0];
+                let (state, turn) = if answered {
+                    (store::AnswerState::Answered, 3)
+                } else {
+                    (store::AnswerState::Deferred, 2)
+                };
+                assert_eq!(topic.questions[0].state, state);
+                assert_eq!(topic.questions[0].answer.as_ref().unwrap()["turn_id"], turn);
+                let status = if answered { "covered" } else { "deferred" };
+                assert_eq!(json!(topic.status), status);
+                assert_eq!(done(&board), [answered, answered]);
+                board = serde_json::from_value(json!(board)).unwrap();
+                undo(&mut board).unwrap();
+                assert_eq!(done(&board), [answered, false]);
+                for old in before.as_array().unwrap() {
+                    let at = super::index(&board, old["id"].as_str().unwrap()).unwrap();
+                    let now = json!(board.topics[at]);
+                    assert_eq!(now["questions"], old["questions"]);
+                    assert_eq!(now["status"], old["status"]);
+                }
             }
         }
     }

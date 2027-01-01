@@ -197,10 +197,14 @@ pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
     let mut done = std::collections::BTreeMap::new();
     for topic in &board.topics {
         // Evidence positions stay current as captions are added or moved.
-        let said = |turn: u64| {
+        let recorded = |h: &store::Highlight| {
             let rows = topic.fields.get("timeline").and_then(Value::as_array);
-            let row = rows.into_iter().flatten().find(|r| r["turn_id"] == turn);
-            row.and_then(|r| r["index"].as_u64())
+            let mut rows = rows
+                .into_iter()
+                .flatten()
+                .filter(|r| r["turn_id"] == h.turn_id);
+            let any = rows.clone().next();
+            rows.find(|r| r["quote"] == h.quote).or(any)
         };
         for (i, h) in topic.related.iter().enumerate() {
             if h.kind == store::Kind::Action
@@ -210,8 +214,7 @@ pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
                 && matches!(q.state, Answered | Negative)
                 && let Some(proof) = &q.answer
                 && proof["superseded"] != true
-                && let Some((said, answered)) = said(h.turn_id).zip(conversation::said(proof))
-                && said < answered
+                && recorded(h).is_some_and(|row| conversation::follows(proof, row))
             {
                 let result = json!({"outcome":Outcome::Completed,"turn_id":proof["turn_id"],
                     "quote":proof["quote"],"question_id":h.follow_up});
