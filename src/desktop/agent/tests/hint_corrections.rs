@@ -468,6 +468,69 @@ fn assert_stale(v: &Desktop) {
 }
 
 #[gpui_kit::test]
+fn dismissing_a_corrected_preview_retries_a_stale_sibling(cx: &mut gpui_kit::TestAppContext) {
+    stale_sibling(cx, false);
+}
+
+#[gpui_kit::test]
+fn pinning_a_corrected_preview_retries_a_stale_sibling(cx: &mut gpui_kit::TestAppContext) {
+    stale_sibling(cx, true);
+}
+
+fn stale_sibling(cx: &mut gpui_kit::TestAppContext, pin: bool) {
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
+    let mut server = attach(&f, &agent, context.path());
+    let (finish, wait) = tokio::sync::oneshot::channel();
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("original").await;
+        let mut fields = card("Confirm space for 40 trays", json!([1]));
+        fields["hint_ops"][0]["requested"] = json!(false);
+        fields["hint_ops"][0]["intent"] = json!("capacity");
+        server.stream_cards("original", &fields).await;
+        wait.await.unwrap();
+        let answer = card("Can they deliver 40 trays?", json!([1]));
+        server.answer("original", &update(answer), 100).await;
+        let p = server.begin("repair").await;
+        let guidance = &state(&p)["guidance"];
+        assert_eq!(guidance["requested"], true);
+        assert_eq!(guidance["voice_request"], "Check delivery");
+        let mut answer = card("Can they deliver 14 trays?", json!([1]));
+        answer["board_ops"] = json!([]);
+        server.answer("repair", &update(answer), 200).await;
+        assert!(server.receive().await.is_none());
+    });
+    spin(&f);
+    act(&f, cx, |v, w, cx| {
+        v.prefs.automatic = false;
+        v.session.voice_hint = Some("Check delivery".into());
+        v.command(A::Hint, w, cx).unwrap();
+    });
+    f.until(cx, |v| !visible(v).is_empty());
+    act(&f, cx, |v, _, cx| {
+        v.hover = true;
+        correct_caption(v, cx, 1, "40", "14", false);
+        assert!(v.hints[0].retiring);
+        v.change_hint(0, pin, cx).unwrap();
+        assert!(!v.session.hint_run.as_ref().unwrap().voice_handled);
+    });
+    finish.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, w, cx| {
+        assert_stale(v);
+        assert!(v.session.hint_requested);
+        assert_eq!(v.session.voice_hint.as_deref(), Some("Check delivery"));
+        v.hover = false;
+        v.automate(Duration::ZERO, w, cx);
+    });
+    f.until(cx, idle);
+    no_repeat(&f, cx);
+    assert_eq!(task(&dir, "memory")["calls"], 2);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn corrected_preview_retries_once_after_release(cx: &mut gpui_kit::TestAppContext) {
     for case in [
         "manual",

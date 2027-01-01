@@ -16,7 +16,7 @@ const NOTE_INTERVAL_MS: u64 = 50_000;
 
 // Only an unfinished request carries its original guidance into a retry.
 // An accepted card is reconsidered separately, when it leaves the screen.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum HintRetry {
     Automatic,
     Requested {
@@ -755,18 +755,26 @@ impl Desktop {
         if !self.recording || self.session.finishing || self.session.stopping {
             return;
         }
-        if !run.corrected_previews.is_empty() {
-            self.retry_released_hints();
-            return;
-        }
-        let retry = if run.requested && run.timing.shown == 0 && !run.voice_handled {
+        let retry = if run.timing.shown == 0 {
             HintRetry::for_run(run)
-        } else if self.prefs.automatic {
-            HintRetry::Automatic
         } else {
-            return;
+            HintRetry::Automatic
         };
-        self.schedule_hint_retry(retry);
+        // Pinning or dismissing a preview cancels its retry. A different
+        // stale card in the final reply can still need the original request.
+        let covered = self.session.drafts.delta.as_ref().is_some_and(|delta| {
+            run.corrected_previews.iter().any(|id| {
+                delta
+                    .retries
+                    .get(id)
+                    .is_some_and(|pending| retry == HintRetry::Automatic || pending.retry == retry)
+            })
+        });
+        if covered {
+            self.retry_released_hints();
+        } else {
+            self.schedule_hint_retry(retry);
+        }
     }
 
     pub(super) fn retry_released_hints(&mut self) {

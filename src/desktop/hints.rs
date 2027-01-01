@@ -16,7 +16,7 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub preview_at: Option<u64>,
     pub source_changed: bool,
-    // These previews already own their retries, even if the final omits them.
+    // Keep the IDs even if a user action cancels a preview's pending retry.
     pub corrected_previews: HashSet<usize>,
     pub joined_sources: HashSet<u64>,
     pub preview_offset: usize,
