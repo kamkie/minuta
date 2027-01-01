@@ -352,7 +352,15 @@ fn check_restored_hint(cx: &mut gpui_kit::TestAppContext, case: &str) {
 
 #[gpui_kit::test]
 fn corrected_preview_retries_once_after_release(cx: &mut gpui_kit::TestAppContext) {
-    for case in ["manual", "auto", "voice", "steer", "coalesce"] {
+    for case in [
+        "manual",
+        "auto",
+        "voice",
+        "same_priority",
+        "new_priority",
+        "steer",
+        "coalesce",
+    ] {
         preview_action(cx, case);
     }
 }
@@ -377,13 +385,22 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Ephemeral);
     let mut server = attach(&f, &agent, context.path());
     let (release, wait) = tokio::sync::oneshot::channel();
-    let retry = matches!(case, "manual" | "auto" | "voice" | "steer" | "coalesce");
+    let priority = matches!(case, "voice" | "same_priority" | "new_priority");
+    let retry = priority || matches!(case, "manual" | "auto" | "steer" | "coalesce");
+    let replacement = if case == "new_priority" {
+        "Can the van carry 14 trays?"
+    } else {
+        "Can they deliver 14 trays?"
+    };
     let script = f.rt.spawn(async move {
         server.persist().await;
-        server.begin("count").await;
+        let initial = server.begin("count").await;
         let mut fields = card("Can they deliver 40 trays?", json!([1]));
-        if case == "voice" {
-            fields["board_ops"][0]["ref"] = json!("food");
+        if priority {
+            let guidance = &state(&initial)["guidance"];
+            assert_eq!(guidance["priority_topic_id"], "food", "initial request");
+            assert_eq!(guidance["voice_request"], "Check delivery");
+            fields["board_ops"] = json!([]);
             fields["hint_ops"][0]["topic_id"] = json!("food");
         }
         server.stream_cards("count", &fields).await;
@@ -402,12 +419,21 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
             let guidance = &state(&p)["guidance"];
             assert_eq!(guidance["live_hints"], true);
             assert_eq!(guidance["requested"] == true, case != "auto");
-            let mut answer = card("Can they deliver 14 trays?", json!([1]));
+            let mut answer = card(replacement, json!([1]));
             answer["board_ops"] = json!([]);
-            if case == "voice" {
-                assert_eq!(guidance["voice_request"], "Check delivery");
-                assert_eq!(guidance["priority_topic_id"], "item-1");
-                answer["hint_ops"][0]["topic_id"] = json!("item-1");
+            if priority {
+                let expected = if case == "new_priority" {
+                    "van"
+                } else {
+                    "food"
+                };
+                assert_eq!(guidance["priority_topic_id"], expected, "{case}");
+                if case == "voice" {
+                    assert_eq!(guidance["voice_request"], "Check delivery");
+                } else {
+                    assert!(guidance["voice_request"].is_null());
+                }
+                answer["hint_ops"][0]["topic_id"] = json!(expected);
             }
             server.answer("repair", &update(answer), 200).await;
         }
@@ -416,12 +442,19 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     spin(&f);
     act(&f, cx, |v, w, cx| {
         v.prefs.automatic = case == "auto";
-        v.session.hint_requested = case != "auto";
-        if case == "voice" {
+        if priority {
+            // Only existing open topics can be selected before the first turn.
+            v.topics = serde_json::from_value(json!({"topics":[
+                {"id":"food","title":"Food","status":"open"},
+                {"id":"van","title":"Transport","status":"open"}
+            ]}))
+            .unwrap();
             v.session.voice_hint = Some("Check delivery".into());
-            v.session.priority = "item-1".into();
+            v.click(A::Bring(0), w, cx);
+        } else {
+            v.session.hint_requested = case != "auto";
+            v.request_with("memory", None, true, w, cx).unwrap();
         }
-        v.request_with("memory", None, true, w, cx).unwrap();
     });
     f.until(cx, |v| !visible(v).is_empty());
     act(&f, cx, |v, w, cx| {
@@ -459,8 +492,11 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
             v.change_hint(0, case == "late_pin", cx).unwrap();
         }
         v.hover = false;
-        if case == "coalesce" {
-            v.click(A::Hint, w, cx);
+        match case {
+            "coalesce" => v.click(A::Hint, w, cx),
+            "same_priority" => v.click(A::Bring(0), w, cx),
+            "new_priority" => v.click(A::Bring(1), w, cx),
+            _ => (),
         }
         v.automate(Duration::ZERO, w, cx);
         assert_eq!(v.streams.contains_key("memory"), retry, "{case}");
@@ -468,7 +504,7 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
     f.until(cx, idle);
     act(&f, cx, |v, w, cx| {
         if retry {
-            assert_eq!(visible(v), ["Can they deliver 14 trays?"], "{case}");
+            assert_eq!(visible(v), [replacement], "{case}");
         } else {
             assert_eq!(
                 visible(v).len(),
