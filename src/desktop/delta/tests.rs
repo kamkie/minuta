@@ -1282,15 +1282,3 @@ fn delta_mode_is_opt_in_and_older_preferences_still_load() {
     assert!(new.astra_live_delta);
     assert!(!Listener::default().is_delta());
 }
-
-#[test]
-fn a_correction_counts_only_for_captions_the_request_has_read() {
-    let rows = [1, 2].map(|id| TranscriptTurn::new(id, "words"));
-    let mut reading = super::Reading::new(&rows[..1]);
-    // The second caption joins the request with its corrected wording.
-    reading.correct(&[2]);
-    reading.extend(&rows);
-    assert!(reading.corrected.is_empty());
-    reading.correct(&[2]);
-    assert_eq!(reading.corrected, [2].into());
-}

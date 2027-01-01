@@ -15,8 +15,10 @@ pub(super) struct Hint {
     pub intent: String,
     pub experiment: String,
     pub merge_targets: Vec<String>,
-    /// Captions the card relies on.
-    pub sources: Vec<u64>,
+    /// Captions the card relies on, as the model read them.
+    pub sources: agent_tools::Read,
+    /// It answers an explicit request by the user.
+    pub requested: bool,
     /// The audio editor corrected one of them after the model wrote the card.
     pub stale: bool,
     pub covered_follow_up: bool,
@@ -506,7 +508,9 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .into_iter()
             .flatten()
             .filter_map(Value::as_u64)
+            .map(|id| (id, 0))
             .collect(),
+        requested: false,
         stale: false,
         hidden: false,
         pinned: false,
@@ -530,7 +534,13 @@ pub(super) fn snapshot(h: &Hint) -> Value {
         row["subject"] = json!(h.subject);
     }
     if !h.sources.is_empty() {
-        row["source_turn_ids"] = json!(h.sources);
+        row["source_turn_ids"] = json!(h.sources.keys().collect::<Vec<_>>());
+    }
+    if h.requested {
+        row["requested"] = json!(true);
+    }
+    if h.stale {
+        row["stale"] = json!(true);
     }
     row
 }
@@ -666,6 +676,8 @@ impl Desktop {
             if let Some(mut hint) = hint_from(data) {
                 hint.hidden = true;
                 hint.record = Some(index);
+                hint.requested = data["requested"] == true;
+                hint.stale = data["stale"] == true;
                 hint.qa = data["qa"].as_u64().map(|n| n as usize);
                 self.hints.push(hint);
             }
@@ -3076,7 +3088,7 @@ impl Desktop {
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
-            self.repeat_stale_request(&run);
+            self.follow_up_refused_hints(&run);
             self.log_hint(&run, result);
         }
         self.log_fields(

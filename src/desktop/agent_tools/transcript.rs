@@ -1,6 +1,6 @@
 //! Reversible wording corrections proposed by the agent. The recognized text
 //! stays in raw_text, so evidence quotes survive every correction.
-use super::{Ledger, Mark, Meeting, Op, Reject, conversation, fingerprint};
+use super::{Edit, Ledger, Mark, Meeting, Op, Reject, conversation, fingerprint};
 use crate::store::{self, Attribution, Correction, Resegmentation, SpeakerPart, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -91,23 +91,6 @@ pub(super) fn mark(row: &TranscriptTurn, line: &str) -> Mark {
         )),
         speaker: named.then(|| fingerprint(&speaker)),
     }
-}
-
-/// Captions whose meaning a correction can change. A sentence moved between
-/// captions keeps its words, so a citation may name any caption of the group.
-pub(super) fn corrected(op: &TranscriptOp, rows: &[TranscriptTurn]) -> Vec<u64> {
-    let TranscriptOp::Correct {
-        turn_id,
-        spelling_only: false,
-        ..
-    } = op
-    else {
-        return vec![];
-    };
-    rows.iter()
-        .find(|r| r.turn_id == *turn_id)
-        .and_then(|r| r.resegment.as_ref())
-        .map_or_else(|| vec![*turn_id], |s| s.group.clone())
 }
 
 /// Only the agent's own corrections can be revised by another one.
@@ -860,7 +843,58 @@ fn resegment(
     Ok(json!({"rows":result}))
 }
 
+/// Apply one operation and note how it changed or moved the words.
 pub(super) fn apply(
+    m: &Meeting,
+    rows: &mut [TranscriptTurn],
+    op: TranscriptOp,
+    ledger: &Ledger,
+    base: u64,
+    edits: &mut Vec<Edit>,
+) -> Op {
+    let letters = |text: &str| Wording::from_rows(std::iter::once(text)).body.len();
+    let lengths = |rows: &[TranscriptTurn], ids: &[u64]| {
+        let found = ids.iter().filter_map(|id| {
+            let row = rows.iter().find(|r| r.turn_id == *id)?;
+            Some((*id, letters(row.visible())))
+        });
+        found.collect::<Vec<_>>()
+    };
+    let (ids, heard) = match &op {
+        TranscriptOp::Attribute { .. } => return patch(m, rows, op, ledger, base),
+        TranscriptOp::Resegment { turn_ids, .. } => (turn_ids.clone(), None),
+        TranscriptOp::Correct {
+            turn_id,
+            heard,
+            spelling_only,
+            ..
+        } => {
+            let row = rows.iter().find(|r| r.turn_id == *turn_id);
+            let heard = heard.trim();
+            let place = row.and_then(|r| {
+                let text = r.visible();
+                Some((letters(&text[..text.find(heard)?]), letters(heard)))
+            });
+            (vec![*turn_id], place.map(|p| (p, !spelling_only)))
+        }
+    };
+    let before = lengths(rows, &ids);
+    let result = patch(m, rows, op, ledger, base)?;
+    let after = lengths(rows, &ids);
+    edits.push(match heard {
+        Some(((start, old), material)) => Edit::Corrected {
+            turn_id: ids[0],
+            start,
+            old,
+            new: (after[0].1 + old).saturating_sub(before[0].1),
+            material,
+        },
+        None => Edit::Moved { before, after },
+    });
+    Ok(result)
+}
+
+fn patch(
     m: &Meeting,
     rows: &mut [TranscriptTurn],
     op: TranscriptOp,

@@ -14,6 +14,7 @@ pub(in crate::desktop) struct Live {
     pub run: Option<hints::HintRun>,
     pub hold: bool,
     pub stopping: bool,
+    pub edits: Edits,
     pub ms: u64,
     calls: u64,
 }
@@ -58,6 +59,7 @@ impl Live {
 
     pub fn serve(&mut self, call: &ToolCall) -> Value {
         let out = self.lend(|engine, m| engine.call(m, call));
+        self.edits.extend(out.edits);
         for row in out.transcript_changes {
             let at = self
                 .rows
@@ -2115,35 +2117,70 @@ fn delta_resegment_checks_every_revision_and_composes_with_correct() {
     assert_eq!(live.rows[5].raw_text, "and");
 }
 
+/// Captions read before edit number `seen` that a correction changed.
+fn changed(live: &Live, seen: usize) -> Vec<u64> {
+    let read = live.rows.iter().map(|r| (r.turn_id, seen)).collect();
+    live.edits.corrected(0, &read).into_iter().collect()
+}
+
 #[test]
-fn only_changed_words_count_as_corrected_for_every_caption_of_a_moved_sentence() {
-    let fix = json!({"op":"correct","turn_id":1,"heard":"20","likely":"12","reason":"Audio","confidence":0.99});
-    let mut spelling = fix.clone();
+fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
+    let fix = |id: u64, heard: &str, likely: &str| json!({"op":"correct","turn_id":id,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99});
+    let patch = |live: &mut Live, op: Value| {
+        live.engine.separate_editor = true;
+        let rev = live.rev("transcript_rev");
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    };
+    // Both captions survive and hold independent facts, with the same figure.
+    let before = ["We pay 20 euro. The launch", "is on 20 March"];
+    let moved = || boundary(&[1, 2], &["We pay 20 euro.", "The launch is on 20 March"]);
+
+    let mut live = aligned(&before);
+    patch(&mut live, moved());
+    assert!(changed(&live, 0).is_empty());
+    patch(&mut live, fix(2, "20", "12"));
+    assert_eq!(changed(&live, 0), [2]);
+    assert_eq!(changed(&live, 1), [2]);
+    // Read again after the correction, both are right.
+    assert!(changed(&live, 2).is_empty());
+
+    let mut live = aligned(&before);
+    patch(&mut live, moved());
+    // A longer and a shorter correction shift what follows them.
+    patch(&mut live, fix(1, "euro", "Swiss francs"));
+    patch(&mut live, fix(2, "launch", "gig"));
+    assert_eq!(changed(&live, 0), [1]);
+    assert_eq!(changed(&live, 1), [1, 2]);
+    patch(&mut live, fix(2, "March", "May"));
+    assert_eq!(changed(&live, 0), [1, 2]);
+
+    // The date itself moved. Its old caption is gone.
+    let mut live = aligned(&["The launch is on", "20 March"]);
+    patch(&mut live, boundary(&[1, 2], &["The launch is on 20 March"]));
+    patch(&mut live, fix(1, "20", "12"));
+    assert_eq!(changed(&live, 0), [2]);
+    assert_eq!(changed(&live, 1), [1]);
+    // One correction can span the former boundary.
+    let mut live = aligned(&["The launch is on", "20 March"]);
+    patch(&mut live, boundary(&[1, 2], &["The launch is on 20 March"]));
+    patch(&mut live, fix(1, "on 20", "after 12"));
+    assert_eq!(changed(&live, 0), [1, 2]);
+
+    let mut live = aligned(&before);
+    let mut spelling = fix(2, "March", "Marsh");
     spelling["spelling_only"] = json!(true);
-    let mut refused = fix.clone();
-    refused["confidence"] = json!(0.5);
-    for (last, expected) in [
-        (None, vec![]),
-        (Some(spelling), vec![]),
-        (Some(refused), vec![]),
-        (Some(fix), vec![1, 2]),
-    ] {
-        let mut live = aligned(&["The launch is on", "20 March"]);
-        let mut ops = vec![boundary(&[1, 2], &["The launch is on 20 March"])];
-        ops.extend(last);
-        let call = ToolCall {
-            thread_id: "thread".into(),
-            turn_id: "turn".into(),
-            call_id: "call".into(),
-            namespace: Some(NAMESPACE.into()),
-            tool: spec::TRANSCRIPT.into(),
-            arguments: json!({"base_rev":live.rev("transcript_rev"),"ops":ops}),
-            supported_result_format: None,
-        };
-        let out = live.lend(|engine, m| engine.call(m, &call));
-        assert_eq!(out.reply["results"][0]["status"], "ok", "{}", out.reply);
-        assert_eq!(out.corrected, expected);
-    }
+    patch(&mut live, spelling);
+    assert!(changed(&live, 0).is_empty());
+    // The agent's own corrections are no news to it.
+    live.engine.separate_editor = false;
+    let rev = live.rev("transcript_rev");
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":rev,"ops":[fix(2, "20", "12")]}),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(changed(&live, 0).is_empty());
 }
 
 #[test]

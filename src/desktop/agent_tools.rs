@@ -22,6 +22,7 @@ use std::{
 
 mod board;
 mod cues;
+mod edits;
 mod note;
 mod spec;
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub(super) mod tests;
 mod transcript;
 
 pub(super) use board::{ensure_ids, number, question};
+pub(super) use edits::{Edit, Edits, Read};
 pub(super) use note::Note;
 use spec::NAMESPACE;
 pub(super) use spec::{editor, functions, update};
@@ -206,8 +208,8 @@ pub(super) struct Outcome {
     pub note: bool,
     /// One atomic replacement set, including emptied source rows.
     pub transcript_changes: Vec<TranscriptTurn>,
-    /// Captions whose new wording can change what a hint should say.
-    pub corrected: Vec<u64>,
+    /// How those changes affect what somebody read before.
+    pub edits: Vec<Edit>,
 }
 
 type CallId = (String, String, String);
@@ -694,16 +696,22 @@ impl Engine {
             args,
             self.transcript.rev,
             |engine, base, op: transcript::TranscriptOp| {
-                let corrected = transcript::corrected(&op, &rows);
-                let result = transcript::apply(m, &mut rows, op, &engine.transcript, base)?;
-                out.corrected.extend(corrected);
-                Ok(result)
+                let ledger = &engine.transcript;
+                transcript::apply(m, &mut rows, op, ledger, base, &mut out.edits)
             },
         );
         let results = match results {
             Ok(results) => results,
             Err(reply) => return reply,
         };
+        if !self.separate_editor {
+            // The agent takes its own corrections into account.
+            for edit in &mut out.edits {
+                if let Edit::Corrected { material, .. } = edit {
+                    *material = false;
+                }
+            }
+        }
         out.transcript_changes = rows
             .iter()
             .zip(m.rows)

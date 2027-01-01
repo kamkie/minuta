@@ -994,6 +994,10 @@ impl Desktop {
             }
         }
         self.hints.retain(|h| h.pinned && !h.hidden);
+        // Edits are counted from the start of each recording.
+        for h in &mut self.hints {
+            h.sources.values_mut().for_each(|edits| *edits = 0);
+        }
         let old = std::mem::take(&mut self.session);
         self.session = MeetingSession {
             mode: old.mode,

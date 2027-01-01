@@ -1,12 +1,10 @@
 //! Opt-in Astra Live that patches the meeting through the `minuta` tools.
 //! Calls arrive from Tokio and run here, on the thread that owns the meeting.
 use super::{
-    agent_tools::{self, Engine, Meeting},
+    agent_tools::{self, Edits, Engine, Meeting, Read},
     *,
 };
-use crate::diagnostics::HintDecision;
 use crate::quality::{DrainReview, Listener, LiveInterruption, ToolCall, ToolSource};
-use std::collections::BTreeSet;
 use store::TranscriptTurn;
 
 #[cfg(test)]
@@ -16,29 +14,13 @@ pub(super) mod tests;
 
 const NOTE_INTERVAL_MS: u64 = 50_000;
 
-/// What one request knows about the captions, by turn ID.
+/// Another chance for a hint whose evidence was corrected.
 #[derive(Default)]
-pub(super) struct Reading {
-    captions: BTreeSet<u64>,
-    corrected: BTreeSet<u64>,
-}
-
-impl Reading {
-    fn new(rows: &[TranscriptTurn]) -> Self {
-        let mut reading = Self::default();
-        reading.extend(rows);
-        reading
-    }
-
-    /// The running request receives captions that arrived meanwhile.
-    pub fn extend(&mut self, rows: &[TranscriptTurn]) {
-        self.captions.extend(rows.iter().map(|r| r.turn_id));
-    }
-
-    fn correct(&mut self, ids: &[u64]) {
-        let known = ids.iter().filter(|id| self.captions.contains(id));
-        self.corrected.extend(known);
-    }
+struct FollowUp {
+    /// The user had asked for the withdrawn card.
+    requested: bool,
+    /// Voice and topic of an explicit request that is still unanswered.
+    unanswered: Option<(Option<String>, String)>,
 }
 
 #[derive(Default)]
@@ -57,14 +39,31 @@ pub(super) struct DeltaLive {
     pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
+    edits: Edits,
     // A private command can run while the next update waits for its turn.
-    pub update: Reading,
-    command: Reading,
-    // Corrected captions cost the user a hint. Ask once more, even in silence.
-    follow_up: bool,
+    update: Read,
+    command: Read,
+    // At most one is pending, however many hints a correction costs.
+    follow_up: Option<FollowUp>,
 }
 
 impl DeltaLive {
+    /// The running update has these captions in their current wording, unless
+    /// it received them earlier.
+    pub(super) fn read(&mut self, rows: &[TranscriptTurn]) {
+        for row in rows {
+            self.update.entry(row.turn_id).or_insert(self.edits.len());
+        }
+    }
+
+    fn follow_up(&mut self, next: FollowUp) {
+        let pending = self.follow_up.get_or_insert_default();
+        pending.requested |= next.requested;
+        if next.unanswered.is_some() {
+            pending.unanswered = next.unanswered;
+        }
+    }
+
     pub(super) fn note_due(
         &mut self,
         now: u64,
@@ -201,7 +200,12 @@ impl Desktop {
         let batch = self.orientation()?;
         let delta = self.session.drafts.delta.as_mut()?;
         delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
-        delta.update = Reading::new(&self.turns);
+        delta.update.clear();
+        delta.read(&self.turns);
+        // A newer request already works with the corrected captions.
+        if self.session.hint_run.as_ref().is_some_and(|r| r.requested) {
+            delta.follow_up = None;
+        }
         Some(batch)
     }
 
@@ -292,9 +296,10 @@ impl Desktop {
             if let Some(live) = &mut self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
                 if command {
-                    live.command = Reading::new(&self.turns);
+                    let edits = live.edits.len();
+                    live.command = self.turns.iter().map(|r| (r.turn_id, edits)).collect();
                 } else {
-                    live.update.extend(&self.turns);
+                    live.read(&self.turns);
                 }
             }
             if call.arguments["background"] == true {
@@ -338,6 +343,7 @@ impl Desktop {
         let mut run = if command {
             Some(hints::HintRun {
                 requested: true,
+                command: true,
                 invited: true,
                 goal: self.get("goal", cx),
                 prior: cards
@@ -351,12 +357,23 @@ impl Desktop {
             self.session.hint_run.clone()
         };
         if let Some(run) = &mut run {
-            let reading = if command {
+            let read = if command {
                 &delta.command
             } else {
                 &delta.update
             };
-            run.corrected.clone_from(&reading.corrected);
+            run.read.clone_from(read);
+            run.corrected = delta.edits.corrected(0, read);
+            if !command && let Some((_, rows)) = &delta.covered {
+                // A correction that was taken back leaves the request right.
+                let sent = |id| rows.iter().find(|r| r.turn_id == id);
+                let now = |id| self.turns.iter().find(|r| r.turn_id == id);
+                run.corrected.retain(|&id| {
+                    sent(id)
+                        .zip(now(id))
+                        .is_none_or(|(a, b)| a.visible() != b.visible())
+                });
+            }
         }
         let current = || {
             self.session
@@ -413,10 +430,6 @@ impl Desktop {
             return Value::Null;
         }
         let mut out = engine.call(&mut meeting, call);
-        let outdated = call.tool == "hint"
-            && run
-                .as_ref()
-                .is_some_and(|r| r.timing.decisions.iter().any(HintDecision::outdated));
         if out.board {
             let queued = cards
                 .iter()
@@ -437,7 +450,7 @@ impl Desktop {
         }
         // Ranking state follows the cards, so a failed save can be retried.
         if !command {
-            self.session.hint_run = run;
+            self.session.hint_run.clone_from(&run);
         }
         if !out.transcript_changes.is_empty() {
             let ids = out
@@ -448,10 +461,7 @@ impl Desktop {
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
             }
-            // The agent already took its own corrections into account.
-            if engine.separate_editor && !out.corrected.is_empty() {
-                self.mark_stale_hints(&out.corrected, cx);
-            }
+            self.mark_stale_hints(out.edits, cx);
             if !engine.separate_editor && self.agent().is_some() {
                 // The session records the wording that its thread chose.
                 out.reply["captions"] = assistant::turns(&self.transcript, &self.turns, 0)
@@ -506,7 +516,10 @@ impl Desktop {
                 }
             }
             delta.engine = engine;
-            delta.follow_up |= outdated;
+        }
+        // An update settles this once it is complete.
+        if command && let Some(run) = &run {
+            self.follow_up_refused_hints(run);
         }
         cx.notify();
         out.reply
@@ -613,15 +626,35 @@ impl Desktop {
         });
     }
 
-    fn mark_stale_hints(&mut self, corrected: &[u64], cx: &mut Context<Self>) {
-        if let Some(delta) = &mut self.session.drafts.delta {
-            delta.update.correct(corrected);
-            delta.command.correct(corrected);
-        }
+    fn mark_stale_hints(&mut self, edits: Vec<agent_tools::Edit>, cx: &mut Context<Self>) {
+        let Some(delta) = &mut self.session.drafts.delta else {
+            return;
+        };
+        let from = delta.edits.len();
+        delta.edits.extend(edits);
+        let mut found = false;
         for h in &mut self.hints {
-            h.stale |= h.sources.iter().any(|id| corrected.contains(id));
+            if h.stale || delta.edits.corrected(from, &h.sources).is_empty() {
+                continue;
+            }
+            h.stale = true;
+            found = true;
+            // A pinned card can outlast the recording.
+            let stage = h
+                .record
+                .and_then(|i| opportunities::history(&self.topics).get(i))
+                .and_then(opportunities::stage);
+            if let Some(stage) = stage {
+                opportunities::change(&mut self.topics, h, stage);
+            }
+        }
+        if !found {
+            return;
         }
         self.withdraw_stale_hints(cx);
+        if let Err(error) = self.save_topics(cx) {
+            self.message = error;
+        }
     }
 
     /// Hide cards that rely on superseded wording. One that is pinned or being
@@ -655,7 +688,10 @@ impl Desktop {
             if stage == Some(Stage::Live)
                 && let Some(delta) = &mut self.session.drafts.delta
             {
-                delta.follow_up = true;
+                delta.follow_up(FollowUp {
+                    requested: h.requested,
+                    unanswered: None,
+                });
             }
         }
         if withdrawn.is_empty() {
@@ -669,38 +705,46 @@ impl Desktop {
         }
     }
 
-    /// Nobody has to speak for the corrected wording to deserve a hint.
+    /// Nobody has to speak for the corrected wording to deserve a hint. Wait
+    /// until the user has finished reading.
     pub(super) fn follow_up_stale_hint(&mut self) {
         if self.hold_presentation() {
             return;
         }
-        let Some(delta) = &mut self.session.drafts.delta else {
+        let delta = self.session.drafts.delta.as_mut();
+        let Some(next) = delta.and_then(|d| d.follow_up.take()) else {
             return;
         };
-        if std::mem::take(&mut delta.follow_up) {
-            if self.prefs.automatic {
-                self.session.hint_due = Some(self.ms());
-            } else {
-                // In manual mode the user asked for every card.
-                self.session.hint_requested = true;
-            }
+        if self.session.hint_requested {
+            return;
+        }
+        if let Some((voice, priority)) = next.unanswered {
+            self.session.hint_requested = true;
+            self.session.voice_hint = voice;
+            self.session.priority = priority;
+        } else if self.prefs.automatic {
+            self.session.hint_due = Some(self.ms());
+        } else {
+            // On demand covers only what the user asked for.
+            self.session.hint_requested = next.requested;
         }
     }
 
-    /// An explicit request stays open if its card relied on superseded wording.
-    pub(super) fn repeat_stale_request(&mut self, run: &hints::HintRun) {
-        if run.requested
-            && !run.voice_handled
-            && !self.session.hint_requested
-            && run
-                .timing
-                .decisions
-                .iter()
-                .any(|d| d.outdated() && (d.requested() || run.timing.shown == 0))
-        {
-            self.session.hint_requested = true;
-            self.session.voice_hint.clone_from(&run.voice_request);
-            self.session.priority.clone_from(&run.priority);
+    /// A card was refused because its evidence was corrected meanwhile.
+    pub(super) fn follow_up_refused_hints(&mut self, run: &hints::HintRun) {
+        let refused = || run.timing.decisions.iter().filter(|d| d.outdated());
+        if refused().next().is_none() {
+            return;
+        }
+        let asked = refused().any(|d| d.requested());
+        // The user has the answer of a private command and can repeat it.
+        let open =
+            !run.command && run.requested && !run.voice_handled && (asked || run.timing.shown == 0);
+        if let Some(delta) = &mut self.session.drafts.delta {
+            delta.follow_up(FollowUp {
+                requested: asked,
+                unanswered: open.then(|| (run.voice_request.clone(), run.priority.clone())),
+            });
         }
     }
 

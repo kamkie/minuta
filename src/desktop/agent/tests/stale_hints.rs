@@ -97,7 +97,15 @@ fn silence(f: &Fixture, cx: &mut gpui_kit::TestAppContext) -> bool {
 /// the later turns that were asked for a hint.
 fn with_cards(
     cx: &mut gpui_kit::TestAppContext,
+    first: Value,
+) -> (Recording, Agent, tokio::task::JoinHandle<Vec<Value>>) {
+    with_requested_cards(cx, first, false)
+}
+
+fn with_requested_cards(
+    cx: &mut gpui_kit::TestAppContext,
     mut first: Value,
+    requested: bool,
 ) -> (Recording, Agent, tokio::task::JoinHandle<Vec<Value>>) {
     let (recording, agent) = record(cx, AgentAudio::Off);
     let f = &recording.f;
@@ -137,7 +145,7 @@ fn with_cards(
         turns
     });
     start(f, cx);
-    ask(f, cx, false);
+    ask(f, cx, requested);
     f.until(cx, idle);
     act(f, cx, |v, _, _| assert_eq!(shown(v), [STALE, OTHER]));
     (recording, agent, script)
@@ -203,8 +211,9 @@ fn a_correction_in_flight_blocks_the_stale_preview_and_card(cx: &mut gpui_kit::T
 
 #[gpui_kit::test]
 fn a_correction_withdraws_the_shown_card_and_asks_again(cx: &mut gpui_kit::TestAppContext) {
-    for automatic in [true, false] {
-        let (Recording { f, dir, .. }, agent, script) = with_cards(cx, cards(false));
+    for (requested, automatic) in [(false, true), (true, true), (true, false), (false, false)] {
+        let (Recording { f, dir, .. }, agent, script) =
+            with_requested_cards(cx, cards(requested), requested);
         act(&f, cx, |v, _, cx| {
             v.prefs.automatic = automatic;
             fix_date(v, cx);
@@ -214,15 +223,89 @@ fn a_correction_withdraws_the_shown_card_and_asks_again(cx: &mut gpui_kit::TestA
         });
         let saved = std::fs::read_to_string(dir.join("topics.json")).unwrap();
         assert!(saved.contains("withdrawn"));
-        assert!(silence(&f, cx));
+        // On demand nobody asked for an automatic card, so none replaces it.
+        let again = requested || automatic;
+        assert_eq!(silence(&f, cx), again, "{requested} {automatic}");
         f.until(cx, idle);
-        act(&f, cx, |v, _, _| assert_eq!(shown(v), [OTHER, FRESH]));
+        act(&f, cx, |v, _, _| {
+            let expected: &[&str] = if again { &[OTHER, FRESH] } else { &[OTHER] };
+            assert_eq!(shown(v), expected);
+        });
         assert!(!silence(&f, cx), "one correction asks once");
         f.until(cx, idle);
         end(&f, cx, agent);
         let turns = f.rt.block_on(script).unwrap();
-        assert_eq!(turns.len(), 1);
-        assert!(message(&turns[0]).contains("12 March"));
+        assert_eq!(turns.len(), usize::from(again));
+        if let Some(p) = turns.first() {
+            assert!(message(p).contains("12 March"));
+            assert_eq!(state(p)["guidance"]["requested"] == true, !automatic);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_correction_that_was_taken_back_leaves_the_card_in_flight(cx: &mut gpui_kit::TestAppContext) {
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let (corrected, wait) = oneshot::channel();
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("live").await;
+        wait.await.unwrap();
+        server.answer("live", &update(cards(false)), 100).await;
+        assert!(server.receive().await.is_none());
+    });
+    start(&f, cx);
+    ask(&f, cx, false);
+    f.until(cx, |_| agent.running());
+    act(&f, cx, |v, _, cx| {
+        fix_date(v, cx);
+        edit(v, "back", correct(4, "12", "20"), cx);
+        assert!(v.transcript.contains("20 March"));
+    });
+    corrected.send(()).unwrap();
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| assert_eq!(shown(v), [STALE, OTHER]));
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
+fn a_stale_pinned_card_is_still_stale_after_the_meeting_is_reopened(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for resume in [true, false] {
+        let (Recording { f, .. }, agent, script) = with_cards(cx, cards(false));
+        act(&f, cx, |v, _, cx| {
+            v.change_hint(0, true, cx).unwrap();
+            fix_date(v, cx);
+            assert_eq!(shown(v), [STALE, OTHER]);
+            // Stop, then read the meeting from disk again.
+            v.recording = false;
+            v.session.drafts.delta = None;
+        });
+        end(&f, cx, agent);
+        f.rt.block_on(script).unwrap();
+        act(&f, cx, |v, w, cx| {
+            v.hints.clear();
+            v.click(A::Open(ID.into()), w, cx);
+        });
+        f.until(cx, |v| v.pending == 0 && !v.hints.is_empty());
+        act(&f, cx, |v, w, cx| {
+            assert_eq!(shown(v), [STALE]);
+            if resume {
+                v.recording = true;
+                v.begin_session();
+                v.session.drafts.delta = Some(Default::default());
+            }
+            v.automate(Duration::ZERO, w, cx);
+            assert_eq!(shown(v), [STALE]);
+            let pinned = v.hints.iter().position(|h| h.pinned).unwrap();
+            v.change_hint(pinned, true, cx).unwrap();
+            v.automate(Duration::ZERO, w, cx);
+            assert!(shown(v).is_empty());
+            assert_eq!(stage(v, STALE), "withdrawn");
+        });
     }
 }
 
@@ -291,36 +374,39 @@ fn a_stale_card_stays_while_it_is_read_or_pinned(cx: &mut gpui_kit::TestAppConte
 
 #[gpui_kit::test]
 fn a_stale_preview_outlasts_its_update_only_while_it_is_read(cx: &mut gpui_kit::TestAppContext) {
-    for pin in [false, true] {
+    for (requested, pin) in [(false, false), (false, true), (true, false), (true, true)] {
         let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
         let mut server = attach(&f, &agent, context.path());
         let (release, wait) = oneshot::channel();
         let script = f.rt.spawn(async move {
             server.persist().await;
             server.begin("live").await;
-            let mut fields = cards(false);
+            let mut fields = cards(requested);
             fields["hint_ops"].as_array_mut().unwrap().pop();
             server.stream_cards("live", &fields).await;
             wait.await.unwrap();
             fields["note_ops"] = complete_note();
             server.answer("live", &update(fields), 100).await;
-            let mut asked = 0;
-            for id in ["t1", "t2"] {
-                let Some(mut request) = server.receive().await else {
-                    break;
-                };
+            let mut asked = vec![];
+            let mut count = 1;
+            while let Some(mut request) = server.receive().await {
                 let p = request["params"].take();
-                asked += usize::from(state(&p)["guidance"]["live_hints"] == true);
+                let guidance = state(&p)["guidance"].take();
+                if guidance["live_hints"] == true {
+                    asked.push(guidance["requested"] == true);
+                }
+                let id = format!("t{count}");
+                count += 1;
                 server
                     .send(json!({"id":request["id"],"result":{"turn":{"id":id}}}))
                     .await;
-                server.answer(id, &update(json!({})), 200).await;
+                server.answer(&id, &update(json!({})), count * 100).await;
             }
-            assert_eq!(asked, 1);
-            assert!(server.receive().await.is_none());
+            // One follow-up, which still answers the same request.
+            assert_eq!(asked, [requested]);
         });
         start(&f, cx);
-        ask(&f, cx, false);
+        ask(&f, cx, requested);
         f.until(cx, |v| !shown(v).is_empty());
         act(&f, cx, |v, _, cx| {
             v.hover = true;
@@ -329,8 +415,10 @@ fn a_stale_preview_outlasts_its_update_only_while_it_is_read(cx: &mut gpui_kit::
         });
         release.send(()).unwrap();
         f.until(cx, idle);
-        assert!(!silence(&f, cx));
-        f.until(cx, idle);
+        for _ in 0..2 {
+            assert!(!silence(&f, cx), "the user is still reading");
+            f.until(cx, idle);
+        }
         act(&f, cx, |v, _, cx| {
             assert_eq!(shown(v), [STALE]);
             if pin {
@@ -340,6 +428,8 @@ fn a_stale_preview_outlasts_its_update_only_while_it_is_read(cx: &mut gpui_kit::
             v.hover = false;
         });
         assert!(silence(&f, cx));
+        f.until(cx, idle);
+        assert!(!silence(&f, cx), "one correction asks once");
         f.until(cx, idle);
         act(&f, cx, |v, _, _| assert_eq!(shown(v).is_empty(), !pin));
         end(&f, cx, agent);

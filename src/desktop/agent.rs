@@ -522,7 +522,7 @@ impl Desktop {
         let mut next = std::mem::replace(&mut self.session.hint_run, previous);
         let batch = self.orientation().unwrap_or_default();
         if let Some(delta) = &mut self.session.drafts.delta {
-            delta.update.extend(&self.turns);
+            delta.read(&self.turns);
         }
         self.log_fields(json!({"kind":"agent_steer","request_id":request}));
         if let Some(live) = &mut self.session.drafts.agent {

@@ -37,11 +37,18 @@ pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
     if let Some(i) = h.record
         && let Some(row) = state.memory["history"].get_mut(i)
     {
-        row["state"] = json!(next);
+        // A stale card must not come back as a waiting one.
+        let withdrawn = h.stale && next == Stage::Unaddressed;
+        row["state"] = json!(if withdrawn { Stage::Withdrawn } else { next });
         row["id"] = json!(h.topic);
         row["qa"] = json!(h.qa);
-        if !h.sources.is_empty() {
-            row["source_turn_ids"] = json!(h.sources);
+        let now = snapshot(h);
+        for key in ["source_turn_ids", "requested", "stale"] {
+            if let Some(value) = now.get(key) {
+                row[key] = value.clone();
+            } else if let Some(row) = row.as_object_mut() {
+                row.remove(key);
+            }
         }
     }
 }
@@ -257,6 +264,8 @@ impl Desktop {
         self.ui.no_hints = false;
         if let Some(current) = self.hints.iter_mut().find(|v| v.record == Some(i)) {
             h.hint_id = current.hint_id;
+            h.requested = current.requested;
+            h.sources = std::mem::take(&mut current.sources);
             *current = h;
         } else {
             self.hints.push(h);

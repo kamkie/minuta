@@ -223,7 +223,7 @@ pub(in crate::desktop) fn editor() -> Vec<ToolSpec> {
             // Hints that cite the caption stay on screen only for these.
             f.input_schema["properties"]["ops"]["items"]["properties"]["spelling_only"] = json!({
                 "type":"boolean",
-                "description":"For correct: true only if the meaning, names and figures stay the same."
+                "description":"Set it on every correct. True if only the spelling changes. False if the meaning, a name or a figure changes."
             });
             ToolSpec::Function(f)
         })

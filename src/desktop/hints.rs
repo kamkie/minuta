@@ -22,8 +22,11 @@ pub(super) struct HintRun {
     pub requested: bool,
     pub local_turns: Vec<u64>,
     pub dismissed_during: HashSet<String>,
-    /// Captions the audio editor corrected after the model read them.
+    /// Captions the model read, and those the audio editor corrected since.
+    pub read: super::agent_tools::Read,
     pub corrected: std::collections::BTreeSet<u64>,
+    /// A private command. Not every card in its reply is what the user asked for.
+    pub command: bool,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
     pub voice_handled: bool,
     pub qa_handled: bool,
@@ -307,10 +310,15 @@ impl HintRun {
                 decision.reason = "dismissed_during_reply";
                 continue;
             }
-            if h.sources.iter().any(|id| self.corrected.contains(id)) {
+            if h.sources.keys().any(|id| self.corrected.contains(id)) {
                 decision.reason = crate::diagnostics::SOURCE_CHANGED;
                 continue;
             }
+            h.sources = h
+                .sources
+                .into_keys()
+                .filter_map(|id| Some((id, *self.read.get(&id)?)))
+                .collect();
             // A dictated card can be word-for-word identical to a whole transcript turn.
             let question = self
                 .qa
@@ -321,6 +329,8 @@ impl HintRun {
                 && (self.explore && question.is_some()
                     || turn_id.is_some_and(|id| self.fresh_turn(memory, id))
                     || turn_id.is_none() && self.voice_request.is_some());
+            h.requested =
+                requested_card || self.requested && (!self.command || item["requested"] == true);
             super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = question {
                 if h.topic.is_empty() && !requested_card {
@@ -378,6 +388,7 @@ impl HintRun {
             }
             if let Some((index, old)) = target {
                 decision.history = old.record;
+                h.requested |= old.requested;
                 if !old.experiment.is_empty()
                     && (old.experiment == h.experiment || h.intent == old.intent)
                 {
