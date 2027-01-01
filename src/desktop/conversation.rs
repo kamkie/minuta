@@ -417,6 +417,62 @@ pub(super) fn sync_questions(item: &mut Topic) {
             "progress".into(),
             json!(if partial { "partial" } else { "open" }),
         );
+    } else if matches!(item.status, TopicStatus::Covered)
+        && item
+            .questions
+            .iter()
+            .any(|q| q.state == AnswerState::Deferred)
+    {
+        // Answering one parked question leaves its siblings parked.
+        item.status = TopicStatus::Deferred;
+    }
+}
+
+/// The question an action follows up, by permanent ID. The question has to be
+/// deferred and asked by then. A revision keeps the link it already has.
+fn link(
+    memory: &mut Value,
+    item: &mut Topic,
+    change: &Value,
+    turn: &Value,
+    entry: &str,
+    text: &str,
+) -> String {
+    let Some(at) = item
+        .questions
+        .iter()
+        .position(|q| !q.intent.is_empty() && change["follow_up"] == q.intent)
+    else {
+        return String::new();
+    };
+    super::agent_tools::number(memory, item.questions[at..=at].iter_mut());
+    let q = &item.questions[at];
+    let kept = item
+        .related
+        .iter()
+        .find(|h| {
+            if entry.is_empty() {
+                hint_key(&h.text) == hint_key(text)
+            } else {
+                h.entry_id == entry
+            }
+        })
+        .map(|h| h.follow_up.as_str())
+        .filter(|id| {
+            // A merge may have folded the linked question into this one.
+            std::iter::successors(Some(*id), |id| memory["question_aliases"][id].as_str())
+                .take(32)
+                .any(|id| id == q.question_id)
+        });
+    let asked = q.sources.first().and_then(|s| s["index"].as_u64());
+    if let Some(id) = kept {
+        id.to_owned()
+    } else if q.state == AnswerState::Deferred
+        && asked.is_some_and(|i| turn["index"].as_u64().is_some_and(|now| i <= now))
+    {
+        q.question_id.clone()
+    } else {
+        String::new()
     }
 }
 
@@ -599,6 +655,16 @@ pub(super) fn merge(
                         })
                 })
             });
+        // An action can follow up a deferred question. Recording it leaves the
+        // question and its parked topic as they are.
+        let follow_up = current.is_some_and(|i| {
+            (parked || open(&state.topics[i]))
+                && kind == Some(Kind::Action)
+                && state.topics[i]
+                    .questions
+                    .iter()
+                    .any(|q| q.state == AnswerState::Deferred && change["follow_up"] == q.intent)
+        });
         let supplement = covered_fact && !revised_answer && !text.is_empty();
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
@@ -633,6 +699,7 @@ pub(super) fn merge(
             let item = &state.topics[i];
             let returning = supplement
                 || revised_answer
+                || follow_up
                 || change["kind"] == "question"
                     && item.fields.get("manual") != Some(&json!(true))
                     && (matches!(item.status, TopicStatus::Covered)
@@ -655,7 +722,11 @@ pub(super) fn merge(
         }
         // A later fact may update the evidence and summary of an
         // automatically covered topic without changing its settled question.
-        let resolution = if supplement { &Value::Null } else { change };
+        let resolution = if supplement || follow_up {
+            &Value::Null
+        } else {
+            change
+        };
         let status = field(resolution, "state", 16);
         let resolved = match status.as_str() {
             "answered" | "negative" | "deferred" => true,
@@ -793,6 +864,7 @@ pub(super) fn merge(
         // topic intact before attaching evidence or queuing an opportunity.
         if matches!(item.status, TopicStatus::Deferred)
             && !resolved
+            && !follow_up
             && !item.questions.iter().any(SpokenQuestion::pending)
         {
             continue;
@@ -868,9 +940,15 @@ pub(super) fn merge(
                 })
                 .map(|h| h.entry_id.clone())
                 .unwrap_or_default();
+            let follow_up = if kind == Kind::Action {
+                link(memory, &mut item, change, turn, &entry_id, &text)
+            } else {
+                String::new()
+            };
             super::board::attach(
                 &mut item,
                 Highlight {
+                    follow_up,
                     intent: if kind == Kind::Action {
                         change["intent"]
                             .as_str()
@@ -928,13 +1006,7 @@ pub(super) fn merge(
         }
         if resolved {
             item.fields.insert("manual".into(), json!(false));
-            // Answering one parked question leaves its siblings parked.
-            let parked = matches!(item.status, TopicStatus::Deferred)
-                && item
-                    .questions
-                    .iter()
-                    .any(|q| q.state == AnswerState::Deferred);
-            item.status = if status == "deferred" || parked {
+            item.status = if status == "deferred" {
                 TopicStatus::Deferred
             } else {
                 TopicStatus::Covered
@@ -954,6 +1026,7 @@ pub(super) fn merge(
         super::opportunities::propose(state, &topic, data, &proof, question);
     }
     super::tasks::apply(state, before, available, data);
+    super::tasks::sync_follow_ups(state);
     super::merge::suggest(state, before, data);
     Some(())
 }
@@ -1103,6 +1176,19 @@ pub(super) fn reconcile_turns(
                 q.state = AnswerState::Open;
                 changed = true;
             }
+            // The user can edit away the words of an answer that stays in
+            // history. Like any other outcome, it no longer completes a task.
+            if let Some(proof) = q.answer.as_mut().and_then(Value::as_object_mut) {
+                let stands = proof["quote"].as_str().is_some_and(|quote| {
+                    rows.iter()
+                        .any(|r| proof["turn_id"] == r.turn_id && r.supports_result(quote))
+                });
+                if stands {
+                    proof.remove("superseded");
+                } else {
+                    proof.insert("superseded".into(), json!(true));
+                }
+            }
             true
         });
         if changed {
@@ -1148,6 +1234,7 @@ pub(super) fn reconcile_turns(
         }
         sync_questions(topic);
     }
+    super::tasks::sync_follow_ups(state);
 }
 
 // A replacement may include words already outside its quoted span. Trim the
@@ -2599,13 +2686,16 @@ mod tests {
     #[test]
     fn a_later_answer_settles_an_automatically_deferred_topic_and_its_follow_up() {
         let turns = [
-            "Who covers first aid? Who chairs?",
-            "Later. I will ask HR and print the maps.",
-            "Maria covers first aid. Nobody chairs.",
+            ("Ada", "Who covers first aid? Who chairs?"),
+            ("Ada", "Later. I will ask HR and print the maps."),
+            ("Ada", "Maria covers first aid. Nobody chairs."),
+            ("Speaker 1 (?)", "I can cover first aid."),
         ]
         .iter()
         .enumerate()
-        .map(|(i, text)| json!({"turn_id":i + 1,"index":i,"speaker":"Ada","text":text}))
+        .map(
+            |(i, (speaker, text))| json!({"turn_id":i + 1,"index":i,"speaker":speaker,"text":text}),
+        )
         .collect::<Vec<_>>();
         let question = |intent: &str, text: &str| {
             json!({"id":"item-1","title":"Safety","kind":"question","turn_id":1,
@@ -2615,7 +2705,12 @@ mod tests {
             json!({"id":"item-1","kind":"observation","turn_id":2,"quote":"Later.",
             "intent":intent,"state":"deferred","known":"Later"})
         };
-        let action = |text: &str, quote: &str| json!({"id":"item-1","kind":"action","turn_id":2,"quote":quote,"text":text});
+        let outcomes = |board: &MeetingTopics| {
+            let rows = super::super::tasks::context(board);
+            assert_eq!(rows.len(), 2);
+            [0, 1].map(|i| rows[i]["outcome"].clone())
+        };
+        let open_tasks = [Value::Null, Value::Null];
         for (sibling, state, quote) in [
             (false, "answered", "Maria covers first aid."),
             (false, "negative", "Nobody"),
@@ -2624,15 +2719,16 @@ mod tests {
             let mut board = MeetingTopics::default();
             let mut asked = vec![question("first-aid", "Who covers first aid?")];
             asked[0]["id"] = Value::Null;
-            let mut parked = vec![
-                action("Ask HR", "ask HR"),
-                action("Print maps", "print the maps"),
-                defer("first-aid"),
-            ];
+            let mut parked = vec![defer("first-aid")];
             if sibling {
                 asked.push(question("chair", "Who chairs?"));
                 parked.push(defer("chair"));
             }
+            // The deferral parks the topic. Its follow-up is still recorded.
+            parked.push(
+                json!({"id":"item-1","kind":"action","turn_id":2,"quote":"ask HR",
+                "text":"Ask HR","intent":"ask-hr","state":"open","follow_up":"first-aid"}),
+            );
             merge(
                 &mut board,
                 &[],
@@ -2653,9 +2749,16 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(board.topics[0].status, TopicStatus::Deferred));
+            // An unrelated commitment in the same turn has no link.
+            let maps =
+                serde_json::from_value(json!({"kind":"action","turn_id":2,"text":"Print maps",
+                "quote":"print the maps"}))
+                .unwrap();
+            super::super::board::attach(&mut board.topics[0], maps, Value::Null);
             board = serde_json::from_value(json!(board)).unwrap();
             let before = board.topics.clone();
             let id = super::super::tasks::context(&board)[0]["id"].clone();
+            // A redundant action result cannot stand in for the answer.
             let data = json!({"changes":[{"id":"item-1","kind":"observation","turn_id":3,"quote":quote,
                     "intent":"first-aid","state":state,"known":quote,"gaps":[]}],
                 "action_results":[{"id":id,"outcome":"completed","turn_id":3,"quote":quote}]});
@@ -2666,14 +2769,22 @@ mod tests {
             let held = manual.topics.clone();
             merge(&mut manual, &held, &turns, 2..3, &data, Some("")).unwrap();
             assert_eq!(json!(manual.topics), json!(held));
+            assert_eq!(outcomes(&manual), open_tasks);
 
-            // An answer to some other question cannot reopen it either.
-            let mut other = board.clone();
+            // So does one that only an unconfirmed speaker or another question settles.
+            let mut provisional = data.clone();
+            for row in ["changes", "action_results"] {
+                provisional[row][0]["turn_id"] = json!(4);
+                provisional[row][0]["quote"] = json!("I can cover first aid.");
+            }
             let mut unknown = data.clone();
             unknown["changes"][0]["intent"] = json!("parking");
-            unknown["action_results"] = json!([]);
-            merge(&mut other, &before, &turns, 2..3, &unknown, Some("")).unwrap();
-            assert_eq!(json!(other.topics), json!(before));
+            for (range, refused) in [(3..4, provisional), (2..3, unknown)] {
+                let mut other = board.clone();
+                merge(&mut other, &before, &turns, range, &refused, Some("")).unwrap();
+                assert_eq!(json!(other.topics), json!(before));
+                assert_eq!(outcomes(&other), open_tasks);
+            }
 
             merge(&mut board, &before, &turns, 2..3, &data, Some("")).unwrap();
             let topic = &board.topics[0];
@@ -2682,10 +2793,24 @@ mod tests {
             // A question still parked keeps the topic parked.
             let expected = if sibling { "deferred" } else { "covered" };
             assert_eq!(json!(topic.status), expected);
-            let tasks = super::super::tasks::context(&board);
-            assert_eq!(tasks.len(), 2);
-            assert_eq!(tasks[0]["outcome"], "completed");
-            assert!(tasks[1]["outcome"].is_null());
+            assert_eq!(outcomes(&board), [json!("completed"), Value::Null]);
+
+            // Asking again withdraws the answer.
+            let before = board.topics.clone();
+            let mut again = question("first-aid", "cover first aid");
+            again["turn_id"] = json!(4);
+            again["question_turn_ids"] = json!([4]);
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                3..4,
+                &json!({"changes":[again]}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(board.topics[0].questions[0].pending());
+            assert_eq!(outcomes(&board), open_tasks);
         }
     }
 

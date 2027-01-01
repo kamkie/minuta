@@ -96,7 +96,7 @@ fn board() -> Value {
             "answer_turn_id":number("Turn containing answer_quote."),
             "answer_quote":text("Short contiguous substring copied from the answering turn's text field."),
             "speaker_independent":{"type":"boolean","description":"True only if the answer holds regardless of who said it. Needed when the speaker label ends with (?)."},
-            "completed_task_ids":list("string", "For answered or negative, task_id values listed under this deferred question that only waited for this answer. Leave out separate commitments and tasks with other work left.")
+            "follow_up_question_id":text("Only for an action that exists solely to get the answer to this deferred question. Minuta completes it when the answer is recorded. Leave it out for any other commitment, even one made in the same sentence, and for an action that involves more than getting this answer. Repeat it when revising the action.")
         }),
     )
 }
@@ -257,9 +257,9 @@ pub(in crate::desktop) fn update() -> Value {
             operation(p, "update_topic", &["topic_id"], &["title","status","summary"]),
             operation(p, "split_topic", &["source_topic_id","new_title","move_entry_ids"], &["new_summary","ref"]),
             operation(p, "merge_topics", &["source_topic_ids","target_topic_id"], &["combined_title"]),
-            operation(p, "add_fact", &["topic_id","kind","text","turn_id","quote"], &["replaces_entry_id","owner","deadline"]),
+            operation(p, "add_fact", &["topic_id","kind","text","turn_id","quote"], &["replaces_entry_id","owner","deadline","follow_up_question_id"]),
             operation(p, "open_question", &["topic_id","text","intent","turn_ids"], &["known","gaps","ref"]),
-            operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent","completed_task_ids"]),
+            operation(p, "update_question", &["question_id","state"], &["known","gaps","answer","answer_turn_id","answer_quote","speaker_independent"]),
             operation(p, "revise_source", &["topic_id","turn_id","quote"], &["question_id","entry_id","text","reanchor","retract"]),
         ]),
         "hint_ops":list(&hint(), &|p| vec![

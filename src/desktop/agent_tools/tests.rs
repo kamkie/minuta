@@ -3006,12 +3006,23 @@ fn cosmetic_source_reanchors_preserve_progress_until_the_question_changes() {
 }
 
 const FIRST_AID: &str = "[00:01] Ada · I will order the badges\n\
-[00:05] Ada · Who covers first aid?\n\
+[00:05] Ada · Who covers first aid? Who chairs?\n\
 [00:09] Ben · Let's come back to that. I will ask HR, and I will print the maps\n\
 [00:20] Ada · Maria covers first aid\n\
-[00:30] Ada · Actually nobody covers first aid";
+[00:30] Ada · Actually nobody covers first aid\n\
+[00:40] Speaker 1 (?) · I can cover first aid";
 
-/// A parked question with three open tasks. Only the HR one waits for its answer.
+fn first_aid(topic: &str) -> Value {
+    json!([
+        {"op":"open_question","topic_id":topic,"text":"Who covers first aid?","intent":"first-aid","turn_ids":[2],"ref":"first-aid"},
+        {"op":"update_question","question_id":"first-aid","state":"deferred","known":"Ask HR",
+            "answer_turn_id":3,"answer_quote":"come back to that"},
+        {"op":"add_fact","topic_id":topic,"kind":"action","text":"Ask HR about first aid","turn_id":3,
+            "quote":"I will ask HR","follow_up_question_id":"first-aid"}
+    ])
+}
+
+/// A parked question with three open tasks. Only the HR one follows it up.
 struct Parked {
     live: Live,
     topic: String,
@@ -3023,24 +3034,24 @@ struct Parked {
 impl Parked {
     fn new() -> Self {
         let mut live = Live::new(FIRST_AID);
-        let reply = live.board(json!([
-            {"op":"create_topic","title":"Safety","ref":"new-1"},
-            {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Order badges","turn_id":1,"quote":"order the badges"},
-            {"op":"open_question","topic_id":"new-1","text":"Who covers first aid?","intent":"first-aid","turn_ids":[2]},
-            {"op":"update_question","question_id":"q-1","state":"deferred","known":"Ask HR",
-                "answer_turn_id":3,"answer_quote":"come back to that"},
-            {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR about first aid","turn_id":3,"quote":"I will ask HR"},
-            {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Print maps","turn_id":3,"quote":"print the maps"}
-        ]));
+        let mut ops = vec![json!({"op":"create_topic","title":"Safety","ref":"new-1"})];
+        ops.extend(first_aid("new-1").as_array().unwrap().clone());
+        ops.extend([
+            // Nobody can follow up a question before it is asked.
+            json!({"op":"add_fact","topic_id":"new-1","kind":"action","text":"Order badges","turn_id":1,
+                "quote":"order the badges","follow_up_question_id":"first-aid"}),
+            json!({"op":"add_fact","topic_id":"new-1","kind":"action","text":"Print maps","turn_id":3,"quote":"print the maps"}),
+        ]);
+        let reply = live.board(json!(ops));
         assert_eq!(statuses(&reply), ["ok"; 6], "{reply}");
+        assert_eq!(reply["results"][3]["follow_up_question_id"], "q-1");
+        assert!(reply["results"][4]["follow_up_question_id"].is_null());
         let topic = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
         let task = |i: usize| {
-            format!(
-                "{topic}/{}",
-                reply["results"][i]["entry_id"].as_str().unwrap()
-            )
+            let entry = reply["results"][i]["entry_id"].as_str().unwrap();
+            format!("{topic}/{entry}")
         };
-        let (badges, hr, maps) = (task(1), task(4), task(5));
+        let (hr, badges, maps) = (task(3), task(4), task(5));
         Self {
             live,
             topic,
@@ -3050,7 +3061,7 @@ impl Parked {
         }
     }
 
-    fn answer(&mut self, state: &str, tasks: Value) -> Value {
+    fn answer(&mut self, state: &str) -> Value {
         let (turn, quote) = if state == "answered" {
             (4, "Maria covers first aid")
         } else {
@@ -3059,18 +3070,26 @@ impl Parked {
         let reply = self
             .live
             .board(json!([{"op":"update_question","question_id":"q-1",
-            "state":state,"answer":quote,"answer_turn_id":turn,"answer_quote":quote,
-            "completed_task_ids":tasks}]));
+            "state":state,"answer":quote,"answer_turn_id":turn,"answer_quote":quote}]));
         reply["results"][0].clone()
     }
 
-    fn outcomes(&self) -> [Value; 3] {
+    fn outcome(&self, id: &str) -> Value {
         let rows = tasks::context(&self.live.topics);
-        [&self.badges, &self.hr, &self.maps].map(|id| {
-            let found = rows.iter().filter(|r| r["id"] == **id).collect::<Vec<_>>();
-            assert_eq!(found.len(), 1, "{id}");
-            found[0]["outcome"].clone()
-        })
+        let found = rows.iter().filter(|r| r["id"] == id).collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{id}");
+        found[0]["outcome"].clone()
+    }
+
+    /// Whether the follow-up is completed. The other commitments never are.
+    fn done(&self) -> bool {
+        assert!(self.outcome(&self.badges).is_null());
+        assert!(self.outcome(&self.maps).is_null());
+        self.outcome(&self.hr) == "completed"
+    }
+
+    fn status(&self) -> Value {
+        json!(self.live.topic(&self.topic).status)
     }
 
     fn reload(&mut self) {
@@ -3084,7 +3103,7 @@ impl Parked {
 
 #[test]
 fn a_later_answer_settles_a_deferred_question_and_only_its_follow_up() {
-    for status in ["open", "deferred", "covered"] {
+    for status in ["open", "deferred"] {
         for state in ["answered", "negative"] {
             let mut p = Parked::new();
             if status != "open" {
@@ -3094,42 +3113,120 @@ fn a_later_answer_settles_a_deferred_question_and_only_its_follow_up() {
                 assert_eq!(statuses(&reply), ["ok"], "{reply}");
             }
             p.reload();
-            // The Agent can address the question and sees what was recorded since.
             assert_eq!(
                 p.briefing()["deferred_questions"],
-                json!([{"question_id":"q-1","topic_id":p.topic,"text":"Who covers first aid?","tasks":[
-                    {"task_id":p.hr,"text":"Ask HR about first aid"},{"task_id":p.maps,"text":"Print maps"}]}])
+                json!([{"question_id":"q-1","topic_id":p.topic,"text":"Who covers first aid?"}])
             );
-            // A task from before the question cannot be waiting for its answer.
-            let tasks = json!([p.hr, p.badges, "item-9/e3-0"]);
-            let reply = p.answer(state, tasks);
+            assert!(!p.done());
+            let reply = p.answer(state);
             assert_eq!(reply["status"], "ok", "{status} {state} {reply}");
-            assert_eq!(reply["completed_task_ids"], json!([p.hr]));
             p.reload();
             let q = &p.live.topic(&p.topic).questions[0];
             assert_eq!(json!(q.state), state);
-            assert_eq!(p.outcomes(), [Value::Null, json!("completed"), Value::Null]);
+            assert!(p.done());
             assert!(p.briefing()["deferred_questions"].is_null());
+            // A topic parked for this question is settled with it.
+            let expected = if status == "open" { "open" } else { "covered" };
+            assert_eq!(p.status(), expected);
         }
     }
 }
 
 #[test]
-fn an_answer_alone_or_a_refused_one_leaves_every_follow_up_open() {
+fn a_topic_stays_parked_until_its_last_deferred_question_is_answered() {
     let mut p = Parked::new();
-    let reply = p.answer("answered", Value::Null);
-    assert_eq!(reply["status"], "ok", "{reply}");
-    assert_eq!(p.outcomes(), [Value::Null, Value::Null, Value::Null]);
+    let reply = p.live.board(json!([
+        {"op":"open_question","topic_id":p.topic,"text":"Who chairs?","intent":"chair","turn_ids":[2]},
+        {"op":"update_question","question_id":"q-2","state":"deferred","known":"Later",
+            "answer_turn_id":3,"answer_quote":"come back to that"},
+        {"op":"update_topic","topic_id":p.topic,"status":"covered"},
+        {"op":"update_topic","topic_id":p.topic,"status":"deferred"}
+    ]));
+    assert_eq!(reply["results"][2]["code"], "questions_deferred", "{reply}");
+    assert_eq!(p.status(), "deferred");
+    assert_eq!(p.answer("answered")["status"], "ok");
+    assert!(p.done());
+    assert_eq!(p.status(), "deferred");
+    let reply = p.live.board(
+        json!([{"op":"update_question","question_id":"q-2","state":"negative","answer":"Nobody",
+        "answer_turn_id":5,"answer_quote":"nobody"}]),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(p.status(), "covered");
+}
 
+#[test]
+fn only_a_deferred_question_on_the_same_topic_can_have_a_follow_up() {
+    let mut live = Live::new(FIRST_AID);
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Safety","ref":"new-1"},
+        {"op":"create_topic","title":"Venue","ref":"new-2"},
+        {"op":"open_question","topic_id":"new-1","text":"Who covers first aid?","intent":"first-aid","turn_ids":[2]},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Print maps","turn_id":3,
+            "quote":"print the maps","follow_up_question_id":"q-1"},
+        {"op":"update_question","question_id":"q-1","state":"deferred","known":"Later",
+            "answer_turn_id":3,"answer_quote":"come back to that"},
+        {"op":"add_fact","topic_id":"new-2","kind":"action","text":"Ask HR","turn_id":3,
+            "quote":"ask HR","follow_up_question_id":"q-1"},
+        {"op":"update_question","question_id":"q-1","state":"answered","answer":"Maria",
+            "answer_turn_id":4,"answer_quote":"Maria covers first aid"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 7], "{reply}");
+    let rows = tasks::context(&live.topics);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["outcome"].is_null()), "{rows:?}");
+}
+
+#[test]
+fn a_follow_up_can_be_recorded_on_a_parked_topic_and_revised() {
+    let mut p = Parked::new();
+    let entry = p.hr.rsplit_once('/').unwrap().1.to_owned();
+    let revise = |text: &str, link: Value| {
+        json!({"op":"add_fact","kind":"action","text":text,"turn_id":3,"quote":"I will ask HR",
+            "replaces_entry_id":entry,"follow_up_question_id":link})
+    };
+    let mut keep = revise("Ask HR by Friday", json!("q-1"));
+    keep["topic_id"] = json!(p.topic);
+    let reply = p.live.board(json!([
+        {"op":"update_topic","topic_id":p.topic,"status":"deferred"}, keep
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    assert_eq!(p.status(), "deferred");
+    p.answer("answered");
+    assert!(p.done());
+    // A detail added after the answer keeps the link. A new commitment drops it.
+    for (text, link, done) in [
+        ("Ask HR by Monday", json!("q-1"), true),
+        ("Thank HR", Value::Null, false),
+    ] {
+        let mut op = revise(text, link);
+        op["topic_id"] = json!(p.topic);
+        let reply = p.live.board(json!([op]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(p.done(), done, "{text}");
+    }
+}
+
+#[test]
+fn a_refused_answer_leaves_the_follow_up_open() {
     // The user's own deferral wins.
     let mut p = Parked::new();
-    let at = p.live.topics.topics.len() - 1;
-    let _ = crate::desktop::A::Later(at).set_topic_status(&mut p.live.topics);
+    let _ = crate::desktop::A::Later(0).set_topic_status(&mut p.live.topics);
     assert!(p.briefing()["deferred_questions"].is_null());
-    let tasks = json!([p.hr]);
-    let reply = p.answer("answered", tasks);
+    let reply = p.answer("answered");
     assert_eq!(reply["code"], "closed_by_user", "{reply}");
-    assert_eq!(p.outcomes(), [Value::Null, Value::Null, Value::Null]);
+    assert!(!p.done());
+
+    let mut p = Parked::new();
+    let reply = p.live.board(
+        json!([{"op":"update_question","question_id":"q-1","state":"answered",
+        "answer":"Someone","answer_turn_id":6,"answer_quote":"I can cover first aid"}]),
+    );
+    assert_eq!(
+        reply["results"][0]["code"], "speaker_unconfirmed",
+        "{reply}"
+    );
+    assert!(!p.done());
 }
 
 #[test]
@@ -3140,17 +3237,10 @@ fn a_later_answer_keeps_task_results_the_user_set() {
             assert!(tasks::toggle(&mut p.live.topics, &p.hr));
         }
         let before = p.live.topics.memory["task_results"].clone();
-        assert_eq!(
-            p.briefing()["deferred_questions"][0]["tasks"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        let tasks = json!([p.hr]);
-        let reply = p.answer("answered", tasks);
-        assert_eq!(reply["status"], "ok", "{reply}");
-        assert_eq!(reply["completed_task_ids"], json!([]));
+        assert_eq!(p.answer("answered")["status"], "ok");
+        assert_eq!(p.live.topics.memory["task_results"], before);
+        p.live
+            .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
         assert_eq!(p.live.topics.memory["task_results"], before);
     }
 }
@@ -3158,42 +3248,50 @@ fn a_later_answer_keeps_task_results_the_user_set() {
 #[test]
 fn a_follow_up_reopens_when_its_answer_is_withdrawn_or_loses_its_evidence() {
     let mut p = Parked::new();
-    let tasks = json!([p.hr]);
-    p.answer("answered", tasks);
+    p.answer("answered");
     // A revised answer carries the follow-up along.
-    assert_eq!(p.answer("negative", Value::Null)["status"], "ok");
+    assert_eq!(p.answer("negative")["status"], "ok");
     assert_eq!(p.live.topics.memory["task_results"][&p.hr]["turn_id"], 5);
-    assert_eq!(p.outcomes()[1], "completed");
+    assert!(p.done());
 
     let mut edited = p.live.topics.clone();
     let mut rows = p.live.rows.clone();
     rows[4].manual_edit = Some("Maria does".into());
     conversation::reconcile_turns(&mut edited, &p.live.transcript, &rows);
     assert!(edited.memory["task_results"][&p.hr].is_null());
+    tasks::sync_follow_ups(&mut edited);
+    assert!(edited.memory["task_results"][&p.hr].is_null());
+    // Undoing the edit brings the result back.
+    conversation::reconcile_turns(&mut edited, &p.live.transcript, &p.live.rows);
+    assert_eq!(edited.memory["task_results"][&p.hr]["turn_id"], 5);
 
     let reply = p
         .live
         .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    assert_eq!(p.outcomes(), [Value::Null, Value::Null, Value::Null]);
-
-    // A result the user confirmed is theirs.
-    let mut p = Parked::new();
-    let tasks = json!([p.hr]);
-    p.answer("answered", tasks);
-    for _ in 0..2 {
-        tasks::toggle(&mut p.live.topics, &p.hr);
-    }
-    p.live
-        .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
-    assert_eq!(p.outcomes()[1], "completed");
+    assert!(!p.done());
 }
 
 #[test]
-fn a_deferred_follow_up_keeps_its_identity_through_merge_split_and_undo() {
-    for split in [false, true] {
+fn asking_the_question_again_reopens_its_follow_up() {
+    let mut p = Parked::new();
+    p.answer("answered");
+    assert!(p.done());
+    let reply = p.live.board(
+        json!([{"op":"open_question","topic_id":p.topic,"text":"Who covers first aid?",
+        "intent":"first-aid","turn_ids":[6]}]),
+    );
+    assert_eq!(reply["results"][0]["state"], "open", "{reply}");
+    assert_eq!(reply["results"][0]["question_id"], "q-1");
+    assert!(!p.done());
+}
+
+#[test]
+fn a_follow_up_keeps_its_identity_through_merge_split_and_undo() {
+    // Split nothing, the question with its follow-up, or the question alone.
+    for split in 0..3 {
         let mut p = Parked::new();
-        // The target has a task with the same text and its own completion.
+        // The target has an unrelated task with the same text.
         let reply = p.live.board(json!([
             {"op":"create_topic","title":"Venue","ref":"new-1"},
             {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR about first aid","turn_id":1,"quote":"I will order"},
@@ -3205,42 +3303,96 @@ fn a_deferred_follow_up_keeps_its_identity_through_merge_split_and_undo() {
             "{venue}/{}",
             reply["results"][1]["entry_id"].as_str().unwrap()
         );
-        let mut home = p.topic.clone();
-        if split {
-            let entry = p
-                .live
-                .topic(&venue)
-                .related
-                .iter()
-                .find(|h| h.turn_id == 3 && h.text.starts_with("Ask HR"))
-                .unwrap()
-                .entry_id
-                .clone();
+        if split > 0 {
+            let related = &p.live.topic(&venue).related;
+            let hr = related.iter().find(|h| !h.follow_up.is_empty()).unwrap();
+            let mut moved = vec![json!("q-1")];
+            if split == 1 {
+                moved.push(json!(hr.entry_id));
+            }
             let reply = p
                 .live
                 .board(json!([{"op":"split_topic","source_topic_id":venue,
-                "new_title":"First aid","move_entry_ids":["q-1",entry]}]));
+                "new_title":"First aid","move_entry_ids":moved}]));
             assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            home = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
         }
         p.reload();
-        assert_eq!(
-            p.briefing()["deferred_questions"][0]["tasks"][0]["task_id"],
-            p.hr.as_str()
-        );
-        let tasks = json!([p.hr, other]);
-        let reply = p.answer("answered", tasks);
-        assert_eq!(reply["completed_task_ids"], json!([p.hr]), "{reply}");
+        assert_eq!(p.answer("answered")["status"], "ok");
+        assert!(p.done());
         p.reload();
         merge::undo(&mut p.live.topics).unwrap();
         p.reload();
-        assert_eq!(p.outcomes(), [Value::Null, json!("completed"), Value::Null]);
-        assert_eq!(
-            p.live.topic(&home).questions[0].state,
-            AnswerState::Answered
-        );
-        let rows = tasks::context(&p.live.topics);
-        let other = rows.iter().find(|r| r["id"] == other.as_str()).unwrap();
-        assert!(other["outcome"].is_null());
+        assert!(p.done(), "{split}");
+        assert!(p.outcome(&other).is_null());
     }
+}
+
+#[test]
+fn undoing_a_merge_of_identical_deferred_questions_restores_each_follow_up() {
+    for (source, target) in [(0, 1), (1, 0)] {
+        let mut live = Live::new(FIRST_AID);
+        let mut ids = Vec::new();
+        let mut tasks = Vec::new();
+        for (title, text) in [
+            ("Safety", "Ask HR about first aid"),
+            ("Venue", "Ask the venue"),
+        ] {
+            let made = live.board(json!([{"op":"create_topic","title":title}]));
+            let id = made["results"][0]["topic_id"].as_str().unwrap().to_owned();
+            let mut ops = first_aid(&id);
+            ops[2]["text"] = json!(text);
+            let reply = live.board(ops);
+            assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+            tasks.push(format!(
+                "{id}/{}",
+                reply["results"][2]["entry_id"].as_str().unwrap()
+            ));
+            ids.push(id);
+        }
+        let done = |live: &Live| {
+            let rows = tasks::context(&live.topics);
+            [0, 1].map(|i| {
+                let row = rows.iter().find(|r| r["id"] == tasks[i].as_str()).unwrap();
+                row["outcome"] == "completed"
+            })
+        };
+        let reply = live.board(
+            json!([{"op":"merge_topics","source_topic_ids":[ids[source]],"target_topic_id":ids[target]},
+            {"op":"update_question","question_id":format!("q-{}", source + 1),"state":"answered",
+                "answer":"Maria","answer_turn_id":4,"answer_quote":"Maria covers first aid"}]),
+        );
+        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        assert_eq!(done(&live), [true, true]);
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        merge::undo(&mut live.topics).unwrap();
+        // The source question is deferred again, and so is its follow-up.
+        assert_eq!(
+            live.topic(&ids[source]).questions[0].state,
+            AnswerState::Deferred
+        );
+        assert_eq!(done(&live), [target == 0, target == 1]);
+        // Each question answers for its own follow-up again.
+        let reply = live.board(
+            json!([{"op":"update_question","question_id":format!("q-{}", source + 1),
+            "state":"negative","answer":"Nobody","answer_turn_id":5,"answer_quote":"nobody"}]),
+        );
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(done(&live), [true, true]);
+    }
+}
+
+#[test]
+fn undoing_a_merge_that_parked_the_target_restores_its_status() {
+    let mut p = Parked::new();
+    let reply = p.live.board(json!([
+        {"op":"create_topic","title":"Venue","ref":"new-1"},
+        {"op":"add_fact","topic_id":"new-1","kind":"observation","text":"Badges","turn_id":1,"quote":"badges"},
+        {"op":"update_topic","topic_id":"new-1","status":"covered"},
+        {"op":"merge_topics","source_topic_ids":[p.topic],"target_topic_id":"new-1"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 4], "{reply}");
+    let venue = reply["results"][0]["topic_id"].as_str().unwrap();
+    assert_eq!(json!(p.live.topic(venue).status), "deferred");
+    merge::undo(&mut p.live.topics).unwrap();
+    assert_eq!(json!(p.live.topic(venue).status), "covered");
 }

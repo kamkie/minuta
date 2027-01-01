@@ -214,7 +214,8 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let old_status = json!(dest.status);
     let old_progress = dest.fields.get("progress").cloned();
     conversation::sync_questions(dest);
-    let reopened = json!(dest.status) != old_status;
+    let merged_status = json!(dest.status);
+    let reopened = merged_status != old_status;
     if !board.memory.is_object() {
         board.memory = json!({});
     }
@@ -288,9 +289,10 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"questions":questions,
-        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"status":old_status,"progress":old_progress
+        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"adopted":adopted,"reopened":reopened,"merged_status":merged_status,"status":old_status,"progress":old_progress
     }));
     board.memory["merge_offer"] = Value::Null;
+    tasks::sync_follow_ups(board);
     Ok(())
 }
 
@@ -397,7 +399,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     }
     if entry["reopened"] == true
         && dest.fields.get("manual") != Some(&Value::Bool(true))
-        && conversation::open(dest)
+        && json!(dest.status) == *entry.get("merged_status").unwrap_or(&json!("open"))
     {
         dest.status = serde_json::from_value(entry["status"].clone()).map_err(|e| e.to_string())?;
         if entry["progress"].is_null() {
@@ -408,6 +410,16 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         }
     }
     conversation::sync_questions(dest);
+    // The restored questions answer to their own IDs again.
+    if let Some(aliases) = board
+        .memory
+        .get_mut("question_aliases")
+        .and_then(Value::as_object_mut)
+    {
+        for q in &source.questions {
+            aliases.remove(&q.question_id);
+        }
+    }
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
     // An older merge into this topic refers to the same entries by its IDs.
@@ -456,6 +468,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             p["id"] = json!(from);
         }
     }
+    tasks::sync_follow_ups(board);
     Ok(())
 }
 impl Desktop {

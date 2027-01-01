@@ -44,6 +44,7 @@ pub(super) enum BoardOp {
         quote: String,
         owner: Option<String>,
         deadline: Option<String>,
+        follow_up_question_id: Option<String>,
     },
     OpenQuestion {
         topic_id: String,
@@ -74,7 +75,6 @@ pub(super) enum BoardOp {
         answer_turn_id: Option<u64>,
         answer_quote: Option<String>,
         speaker_independent: Option<bool>,
-        completed_task_ids: Option<Vec<String>>,
     },
 }
 
@@ -157,28 +157,34 @@ pub(super) fn fact_count(topic: &Topic) -> usize {
 
 /// Give every question a permanent address, including those saved earlier.
 pub(in crate::desktop) fn ensure_ids(board: &mut MeetingTopics) {
+    number(
+        &mut board.memory,
+        board.topics.iter_mut().flat_map(|t| &mut t.questions),
+    );
+}
+
+pub(in crate::desktop) fn number<'a>(
+    memory: &mut Value,
+    questions: impl Iterator<Item = &'a mut SpokenQuestion>,
+) {
     let missing = |q: &SpokenQuestion| q.question_id.is_empty();
-    if !board.topics.iter().flat_map(|t| &t.questions).any(missing) {
+    let mut questions = questions.filter(|q| missing(q)).peekable();
+    if questions.peek().is_none() {
         return;
     }
-    if !board.memory.is_object() {
-        board.memory = json!({});
+    if !memory.is_object() {
+        *memory = json!({});
     }
-    let mut next = board.memory["next_question"].as_u64().unwrap_or(1);
-    for q in board
-        .topics
-        .iter_mut()
-        .flat_map(|t| &mut t.questions)
-        .filter(|q| missing(q))
-    {
+    let mut next = memory["next_question"].as_u64().unwrap_or(1);
+    for q in questions {
         q.question_id = format!("q-{next}");
         next += 1;
     }
-    board.memory["next_question"] = json!(next);
+    memory["next_question"] = json!(next);
 }
 
 /// Follow a question that a merge folded into an identical one.
-fn question(board: &MeetingTopics, id: &str) -> Option<(usize, usize)> {
+pub(in crate::desktop) fn question(board: &MeetingTopics, id: &str) -> Option<(usize, usize)> {
     let mut id = id.trim().to_owned();
     for _ in 0..32 {
         for (i, topic) in board.topics.iter().enumerate() {
@@ -189,36 +195,6 @@ fn question(board: &MeetingTopics, id: &str) -> Option<(usize, usize)> {
         id = board.memory["question_aliases"][&id].as_str()?.to_owned();
     }
     None
-}
-
-/// A follow-up stays completed only while the answer that settled it stands.
-fn sync_follow_ups(board: &mut MeetingTopics, id: &str) {
-    let Some(found) = question(board, id) else {
-        return;
-    };
-    let q = &board.topics[found.0].questions[found.1];
-    let settled = matches!(q.state, AnswerState::Answered | AnswerState::Negative);
-    let answer = q.answer.clone().filter(|_| settled);
-    let linked = board.memory["task_results"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, row)| {
-            row["question_id"]
-                .as_str()
-                .is_some_and(|id| question(board, id) == Some(found))
-        })
-        .map(|(task, _)| task.clone())
-        .collect::<Vec<_>>();
-    for task in linked {
-        if let Some(proof) = &answer {
-            let row = &mut board.memory["task_results"][&task];
-            row["turn_id"] = proof["turn_id"].clone();
-            row["quote"] = proof["quote"].clone();
-        } else {
-            tasks::reopen(board, &task);
-        }
-    }
 }
 
 pub(super) fn topic(board: &MeetingTopics, id: &str) -> Result<usize, Reject> {
@@ -506,6 +482,17 @@ pub(super) fn apply(
                         "Settle or defer the topic's open questions first.",
                     ));
                 }
+                if matches!(status, TopicStatus::Covered)
+                    && item
+                        .questions
+                        .iter()
+                        .any(|q| q.state == AnswerState::Deferred)
+                {
+                    return Err(Reject::invalid(
+                        "questions_deferred",
+                        "Answer the topic's deferred questions first, or leave the topic deferred.",
+                    ));
+                }
                 if matches!(status, TopicStatus::Open) {
                     item.fields.remove("manual");
                 } else {
@@ -555,6 +542,7 @@ pub(super) fn apply(
             quote,
             owner,
             deadline,
+            follow_up_question_id,
         } => {
             let at = topic(board, &topic_id)?;
             let id = topic_key(&board.topics[at]);
@@ -585,6 +573,11 @@ pub(super) fn apply(
             }
             let mut change = json!({"id":id,"kind":kind,"text":text,"turn_id":turn_id,"quote":quote,
                 "owner":owner,"deadline":deadline});
+            if let Some((i, n)) = follow_up_question_id.and_then(|q| question(board, &q))
+                && i == at
+            {
+                change["follow_up"] = json!(board.topics[i].questions[n].intent);
+            }
             if let Some(entry) = replaces_entry_id
                 .as_deref()
                 .map(str::trim)
@@ -602,10 +595,15 @@ pub(super) fn apply(
                 .related
                 .iter()
                 .find(|h| h.turn_id == turn_id && h.text == text && h.quote == quote)
-                .map(|h| h.entry_id.clone())
+                .map(|h| (h.entry_id.clone(), h.follow_up.clone()))
                 .ok_or_else(rejected)?;
             anchor(item, kind, turn, quote);
-            Ok(json!({"topic_id":id,"entry_id":entry}))
+            let (entry, follow_up) = entry;
+            let mut reply = json!({"topic_id":id,"entry_id":entry});
+            if !follow_up.is_empty() {
+                reply["follow_up_question_id"] = json!(follow_up);
+            }
+            Ok(reply)
         }
         BoardOp::OpenQuestion {
             topic_id,
@@ -830,7 +828,6 @@ pub(super) fn apply(
             answer_turn_id,
             answer_quote,
             speaker_independent,
-            completed_task_ids,
         } => {
             let (at, n) = question(board, &question_id)
                 .ok_or_else(|| Reject::invalid("unknown_question", "Use a current question ID."))?;
@@ -848,7 +845,7 @@ pub(super) fn apply(
             let answer = text(answer, "answer")?;
             let missing = gaps(missing)?;
             let owner = topic_key(&board.topics[at]);
-            let mut reply = json!({"topic_id":owner,"question_id":id,"state":state});
+            let reply = json!({"topic_id":owner,"question_id":id,"state":state});
             if state == AnswerState::Open {
                 // Reopening withdraws the answer. Its evidence stays in history.
                 let item = &mut board.topics[at];
@@ -858,7 +855,6 @@ pub(super) fn apply(
                 q.known = known.unwrap_or_default();
                 q.gaps = missing.unwrap_or_default();
                 conversation::sync_questions(item);
-                sync_follow_ups(board, &id);
                 return Ok(reply);
             }
             let resolved = !matches!(
@@ -919,39 +915,21 @@ pub(super) fn apply(
             if !accepted {
                 return Err(rejected());
             }
-            // Settling one question leaves the subject under update_topic.
-            item.status = old.status;
-            for key in [MANUAL, PROGRESS] {
-                match old.fields.get(key) {
-                    Some(value) => item.fields.insert(key.into(), value.clone()),
-                    None => item.fields.remove(key),
-                };
+            // Settling one question leaves the subject under update_topic. A topic
+            // parked for its questions is covered once the last one has an answer.
+            if !matches!(old.status, TopicStatus::Deferred) {
+                item.status = old.status;
+                for key in [MANUAL, PROGRESS] {
+                    match old.fields.get(key) {
+                        Some(value) => item.fields.insert(key.into(), value.clone()),
+                        None => item.fields.remove(key),
+                    };
+                }
             }
             if !item.questions.iter().any(SpokenQuestion::pending) {
                 item.fields.insert(PROGRESS.into(), json!(item.status));
             }
             conversation::sync_questions(item);
-            sync_follow_ups(board, &id);
-            let named = completed_task_ids.unwrap_or_default();
-            if matches!(state, AnswerState::Answered | AnswerState::Negative) && !named.is_empty() {
-                let end = m
-                    .rows
-                    .iter()
-                    .position(|r| r.turn_id == turn_id)
-                    .unwrap_or_default();
-                // An unrelated task is left out of the reply. The answer stands.
-                let item = &board.topics[at];
-                let done = tasks::follow_ups(board, item, &item.questions[n], m.rows, end)
-                    .into_iter()
-                    .filter(|(task, _)| named.contains(task))
-                    .map(|(task, h)| (task, h.intent.clone()))
-                    .collect::<Vec<_>>();
-                let proof = conversation::evidence(turn, quote);
-                for (task, intent) in &done {
-                    tasks::answered(board, task, &id, &proof, &owner, intent);
-                }
-                reply["completed_task_ids"] = done.into_iter().map(|(task, _)| task).collect();
-            }
             Ok(reply)
         }
     }
@@ -1128,7 +1106,8 @@ fn join(
         // An identical question keeps the better-settled of both accounts.
         for q in source.iter().filter(|q| !q.pending()) {
             if let Some((i, j)) = question(board, &q.question_id)
-                && board.topics[i].questions[j].pending()
+                && (board.topics[i].questions[j].pending()
+                    || board.topics[i].questions[j].state == AnswerState::Deferred)
             {
                 let kept = &mut board.topics[i].questions[j];
                 kept.state = q.state;

@@ -176,6 +176,8 @@ pub(super) fn apply(
                     now.kind == store::Kind::Action
                         && now.entry_id == h.entry_id
                         && now.text == h.text
+                        // Only an accepted answer completes a follow-up.
+                        && now.follow_up.is_empty()
                 })
         }) {
             continue;
@@ -186,57 +188,50 @@ pub(super) fn apply(
     }
 }
 
-/// Open tasks that can be waiting for this question: recorded on its topic
-/// after it was asked and before row `end`. Which of them only wait for the
-/// answer is the model's call. Anything the user marked stays out.
-pub(super) fn follow_ups<'a>(
-    board: &store::MeetingTopics,
-    topic: &'a store::Topic,
-    question: &store::SpokenQuestion,
-    rows: &[store::TranscriptTurn],
-    end: usize,
-) -> Vec<(String, &'a store::Highlight)> {
-    let at = |id: u64| rows.iter().position(|r| r.turn_id == id);
-    let Some(asked) = question
-        .sources
-        .iter()
-        .filter_map(|s| at(s["turn_id"].as_u64()?))
-        .min()
-    else {
-        return vec![];
-    };
-    topic
-        .related
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| {
-            h.kind == store::Kind::Action
-                && at(h.turn_id).is_some_and(|i| (asked..end).contains(&i))
-        })
-        .map(|(i, h)| (task_id(topic, h, i), h))
-        .filter(|(id, _)| board.memory["task_results"][id].is_null())
-        .collect()
-}
-
-/// Complete a follow-up with the answer it was waiting for.
-pub(super) fn answered(
-    board: &mut store::MeetingTopics,
-    id: &str,
-    question: &str,
-    proof: &Value,
-    topic: &str,
-    intent: &str,
-) {
-    board.memory["task_results"][id] = json!({"outcome":Outcome::Completed,
-        "turn_id":proof["turn_id"],"quote":proof["quote"],"question_id":question});
-    close_cues(board, id, topic, intent);
-}
-
-pub(super) fn reopen(board: &mut store::MeetingTopics, id: &str) {
-    if let Some(results) = board.memory["task_results"].as_object_mut() {
-        results.remove(id);
+/// A linked action is completed exactly while its question has an answer. This
+/// follows the board, so a withdrawal, merge, split or undo needs no bookkeeping.
+/// Results set by the user or proven by other speech stay as they are.
+pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
+    use store::AnswerState::{Answered, Negative};
+    let mut done = std::collections::BTreeMap::new();
+    for topic in &board.topics {
+        for (i, h) in topic.related.iter().enumerate() {
+            if h.kind == store::Kind::Action
+                && !h.follow_up.is_empty()
+                && let Some((at, n)) = agent_tools::question(board, &h.follow_up)
+                && let q = &board.topics[at].questions[n]
+                && matches!(q.state, Answered | Negative)
+                && let Some(proof) = &q.answer
+                && proof["superseded"] != true
+            {
+                let result = json!({"outcome":Outcome::Completed,"turn_id":proof["turn_id"],
+                    "quote":proof["quote"],"question_id":h.follow_up});
+                let cue = (board::topic_key(topic), h.intent.clone());
+                done.insert(task_id(topic, h, i), (result, cue));
+            }
+        }
     }
-    reopen_cues(board, id);
+    let stale = board.memory["task_results"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, row)| row["question_id"].is_string() && !done.contains_key(*id))
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in stale {
+        if let Some(results) = board.memory["task_results"].as_object_mut() {
+            results.remove(&id);
+        }
+        reopen_cues(board, &id);
+    }
+    for (id, (result, (topic, intent))) in done {
+        let old = &board.memory["task_results"][&id];
+        if *old == result || !old.is_null() && !old["question_id"].is_string() {
+            continue;
+        }
+        board.memory["task_results"][&id] = result;
+        close_cues(board, &id, &topic, &intent);
+    }
 }
 
 fn reopen_cues(board: &mut store::MeetingTopics, id: &str) {
