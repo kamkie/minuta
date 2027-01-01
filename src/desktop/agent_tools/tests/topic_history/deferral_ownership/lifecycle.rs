@@ -1,5 +1,7 @@
 use super::*;
 
+mod folds;
+
 fn parked(sibling: bool) -> (Live, String) {
     let (mut live, a, _) = fixture();
     if sibling {

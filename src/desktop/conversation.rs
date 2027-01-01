@@ -525,7 +525,15 @@ pub(super) fn merge(
     let prior_len = state.topics.len();
     let mut updated = std::collections::BTreeSet::new();
     let mut answered = std::collections::BTreeSet::new();
-    for change in changes {
+    // Hold early additions until a real answer has passed every check. A
+    // proposed answer alone cannot unlock a deferred topic.
+    let mut held = std::collections::VecDeque::new();
+    let mut changes = changes.iter();
+    while let Some((change, retry)) = changes
+        .next()
+        .map(|c| (c, None))
+        .or_else(|| held.pop_front())
+    {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
         } else {
@@ -576,6 +584,11 @@ pub(super) fn merge(
         };
         let old = before.iter().find(|t| matches(t));
         let current = state.topics.iter().position(matches);
+        if let Some(i) = retry
+            && (current != Some(i) || !answered.contains(&i))
+        {
+            continue;
+        }
         let kind = serde_json::from_value::<Kind>(change["kind"].clone()).ok();
         let valid_fact_kind = change["kind"].is_null() || kind.is_some();
         let automatic = current.map(|i| &state.topics[i]).filter(|item| {
@@ -828,6 +841,9 @@ pub(super) fn merge(
                     .related
                     .iter()
                     .any(|h| hint_key(&h.text) == hint_key(&text)));
+        if retry.is_some() && (replacement || !supplement) {
+            continue;
+        }
         let follow_up = replacement
             .then(|| deferral::replacement(&item, change, &proof))
             .flatten();
@@ -836,11 +852,19 @@ pub(super) fn merge(
             && (parked || !deferral::shared_target(&item, change, &text, &proof));
         // A later commitment can stand on its own once this delta has answered
         // a question, even when another question keeps the topic deferred.
-        if parked
-            && supplement
-            && (!attach || !replacement && !current.is_some_and(|i| answered.contains(&i)))
-        {
-            continue;
+        if parked && supplement {
+            if !attach {
+                continue;
+            }
+            if !replacement
+                && let Some(i) = current
+                && !answered.contains(&i)
+            {
+                if !matches!(change["state"].as_str(), Some("answered" | "negative")) {
+                    held.push_back((change, Some(i)));
+                }
+                continue;
+            }
         }
         let timeline = item.fields.entry("timeline").or_insert(json!([]));
         if let Some(rows) = timeline.as_array_mut() {

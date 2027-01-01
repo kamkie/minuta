@@ -424,8 +424,17 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     }
     let mut gone = Vec::new();
     let mut returned = BTreeMap::new();
+    let mut folded_tasks = BTreeMap::new();
+    let mut split_tasks = Vec::new();
     for key in entry["facts"].as_array().into_iter().flatten() {
         if listed(&entry[MOVED_FACTS], key[1].as_str().unwrap_or_default()) {
+            if key[2] == true
+                && let Some(n) = key[0].as_u64().map(|n| n as usize)
+                && let Some(h) = source.related.get(n)
+                && h.kind == store::Kind::Action
+            {
+                split_tasks.push(tasks::task_id(&source, h, n));
+            }
             gone.extend(key[0].as_u64().map(|n| n as usize));
         } else if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
             if key[4].is_string() {
@@ -438,7 +447,16 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 else {
                     continue;
                 };
-                let fact = history::folded_fact(original, &dest.related[i], &key[3]);
+                let row = &dest.related[i];
+                // Remember which IDs were aliases before restoring each side's
+                // row. A combined answer can have either side's task ID.
+                if row.kind == store::Kind::Action {
+                    folded_tasks.insert(tasks::task_id(dest, row, i), row.entry_id.clone());
+                    for task in &row.folded_tasks {
+                        folded_tasks.insert(task.clone(), row.entry_id.clone());
+                    }
+                }
+                let fact = history::folded_fact(original, row, &key[3]);
                 dest.related[i].folded_tasks =
                     serde_json::from_value(key[3]["folded_tasks"].clone()).unwrap_or_default();
                 fact
@@ -514,6 +532,21 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let withdrawn = current.withdrawal_rev != before.withdrawal_rev
             || current.withdrawal_rev.is_none()
                 && history::legacy_withdrawal(dest, &entry, &current.question_id);
+        let folded = source.questions[i]
+            .follow_up
+            .as_ref()
+            .and_then(|id| folded_tasks.get(id));
+        if folded.is_some()
+            && (withdrawn
+                || current
+                    .follow_up
+                    .as_ref()
+                    .and_then(|id| folded_tasks.get(id))
+                    != folded)
+        {
+            // Evidence may have changed without changing the answer text.
+            source.questions[i].follow_up = None;
+        }
         let mut original = source.questions[i].clone();
         // Open questions can gain partial information without an answer citation.
         // Losing a citation alone cannot erase an independent answer.
@@ -569,7 +602,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
             original.state = current.state;
             original.known.clone_from(&current.known);
             original.answer.clone_from(&current.answer);
-            original.follow_up.clone_from(&current.follow_up);
+            if folded.is_none() {
+                original.follow_up.clone_from(&current.follow_up);
+            }
             original.gaps.clone_from(&current.gaps);
         }
         history::return_question(&mut source, i, original);
@@ -641,6 +676,9 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
     conversation::sync_questions(dest);
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
+    for task in split_tasks {
+        conversation::deferral::release_split(&mut board.topics, &task);
+    }
     // An older merge into this topic refers to the same entries by its IDs.
     let ids = facts.into_iter().map(|h| h.entry_id).collect::<Vec<_>>();
     moved_out(&mut board.memory, &from, &ids, &elsewhere);

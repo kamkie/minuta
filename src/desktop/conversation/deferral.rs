@@ -65,7 +65,40 @@ pub(in crate::desktop) fn prune(topic: &mut Topic) {
     }
 }
 
-fn other_revision(topic: &Topic, turn_id: u64, quote: &str, owner: &str) -> bool {
+// A row split out of the merged topic stays in its new home on Undo.
+// Retire this merge's alias there, leaving any earlier folds intact.
+pub(in crate::desktop) fn release_split(topics: &mut [Topic], task: &str) {
+    for topic in topics {
+        let Some(i) = topic
+            .related
+            .iter()
+            .position(|h| h.folded_tasks.iter().any(|id| id == task))
+        else {
+            continue;
+        };
+        let survivor = tasks::task_id(topic, &topic.related[i], i);
+        topic.related[i].folded_tasks.retain(|id| id != task);
+        let mut owners = topic.questions.iter_mut().filter(|q| {
+            q.follow_up
+                .as_deref()
+                .is_some_and(|id| id == task || id == survivor)
+        });
+        if let Some(first) = owners.next() {
+            if let Some(second) = owners.next() {
+                // Two distinct commitments still share a single moved row.
+                first.follow_up = None;
+                second.follow_up = None;
+                for q in owners {
+                    q.follow_up = None;
+                }
+            } else {
+                first.follow_up = Some(survivor);
+            }
+        }
+    }
+}
+
+fn other_revision(topic: &Topic, turn_id: u64, quote: &str, owns: impl Fn(&str) -> bool) -> bool {
     topic
         .fields
         .get("timeline")
@@ -75,7 +108,7 @@ fn other_revision(topic: &Topic, turn_id: u64, quote: &str, owner: &str) -> bool
         .filter(|row| row["turn_id"] == turn_id && row["quote"] == quote)
         .filter_map(|row| row["revisions"].as_array())
         .flatten()
-        .any(|v| v["question_id"].as_str().is_some_and(|id| id != owner))
+        .any(|v| v["question_id"].as_str().is_some_and(|id| !owns(id)))
 }
 
 pub(in crate::desktop) fn record(topic: &mut Topic, proof: &Value, added: bool) {
@@ -90,25 +123,43 @@ pub(in crate::desktop) fn record(topic: &mut Topic, proof: &Value, added: bool) 
     // A later answer moves the deferral into history. Metadata edits still
     // belong to the same question and must not count it as a second owner.
     let task = tasks::task_id(topic, action, index);
-    let mut questions = topic.questions.iter().enumerate().filter(|(_, q)| {
-        q.follow_up.as_ref() == Some(&task)
-            || q.answer.as_ref().is_some_and(|p| history::same(p, proof))
-    });
+    let linked = |q: &SpokenQuestion| {
+        q.follow_up
+            .as_ref()
+            .is_some_and(|id| *id == task || action.folded_tasks.contains(id))
+    };
+    let mut questions =
+        topic.questions.iter().enumerate().filter(|(_, q)| {
+            linked(q) || q.answer.as_ref().is_some_and(|p| history::same(p, proof))
+        });
     let owner = questions.next();
+    // A folded row represents independent, already linked actions. Keep
+    // those links suspended until Undo, without assigning another one.
+    let folded = !action.folded_tasks.is_empty();
     let shared = actions.next().is_some()
-        || questions.next().is_some()
-        || other_revision(
-            topic,
-            action.turn_id,
-            &action.quote,
-            owner.map_or("", |(_, q)| &q.question_id),
-        );
+        || if folded {
+            owner.into_iter().chain(questions).any(|(_, q)| !linked(q))
+                || other_revision(topic, action.turn_id, &action.quote, |id| {
+                    topic
+                        .questions
+                        .iter()
+                        .any(|q| q.question_id == id && linked(q))
+                })
+        } else {
+            questions.next().is_some()
+                || other_revision(topic, action.turn_id, &action.quote, |id| {
+                    owner.is_some_and(|(_, q)| q.question_id == id)
+                })
+        };
     if shared {
         for i in 0..topic.related.len() {
             if cites(&topic.related[i], proof) {
                 forget(topic, i);
             }
         }
+        return;
+    }
+    if folded {
         return;
     }
     let Some((n, q)) = owner else {
@@ -202,7 +253,9 @@ pub(super) fn replacement(topic: &Topic, change: &Value, proof: &Value) -> Optio
         .questions
         .iter()
         .any(|q| q.answer.as_ref().is_some_and(|p| cites(action, p)))
-        || other_revision(topic, action.turn_id, &action.quote, &owner.question_id)
+        || other_revision(topic, action.turn_id, &action.quote, |id| {
+            id == owner.question_id
+        })
     {
         return None;
     }
