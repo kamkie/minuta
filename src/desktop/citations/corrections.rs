@@ -162,6 +162,23 @@ pub(in crate::desktop) fn compose_edits(
     Some(parts)
 }
 
+// Remove the shared excerpt before aligning the surrounding text. Otherwise
+// a long moved phrase can dominate the alignment. The cut must have exactly
+// one best position in the other reading, even among tied edit paths.
+fn unique_cut(before: &str, after: &str, left: &str, right: &str) -> bool {
+    use crate::desktop::conversation::prefix_distances;
+    let mut other = left.chars().chain(right.chars()).collect::<Vec<_>>();
+    let head = prefix_distances(&before.chars().collect::<Vec<_>>(), &other);
+    other.reverse();
+    let tail = prefix_distances(&after.chars().rev().collect::<Vec<_>>(), &other);
+    let cut = left.chars().count();
+    let cost = head[cut] + tail[other.len() - cut];
+    head.iter()
+        .zip(tail.iter().rev())
+        .enumerate()
+        .all(|(i, (a, b))| i == cut || a + b > cost)
+}
+
 // Compare the exact words touched by a quote, including context between
 // two substitutions. A byte offset can shift even when the words did not.
 fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
@@ -197,10 +214,31 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
             && after.split_whitespace().count() == right.split_whitespace().count()
             && before.rsplit(char::is_whitespace).next() == left.rsplit(char::is_whitespace).next()
             && after.split(char::is_whitespace).next() == right.split(char::is_whitespace).next();
-        let anchored = (before == left || after == right)
-            && unique(&edit.heard, text)
-            && unique(&edit.likely, text);
-        whole(before, after) && (aligned || anchored)
+        if !whole(before, after) {
+            return false;
+        }
+        if aligned {
+            return true;
+        }
+        if !unique(&edit.heard, text) || !unique(&edit.likely, text) {
+            return false;
+        }
+        // A shared edge already fixes the location. For an interior passage
+        // in a spaceless run, check both adjacent letters and both mappings.
+        before == left
+            || after == right
+            || (left
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() && before.ends_with(c))
+                && right
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() && after.starts_with(c))
+                && edit.heard.chars().count() <= 600
+                && edit.likely.chars().count() <= 600
+                && unique_cut(before, after, left, right)
+                && unique_cut(left, right, before, after))
     })
 }
 

@@ -1388,7 +1388,7 @@ fn close_spelling(heard: &str, likely: &str) -> bool {
     matched[split.len()]
 }
 
-fn prefix_distances(word: &[char], text: &[char]) -> Vec<usize> {
+pub(super) fn prefix_distances(word: &[char], text: &[char]) -> Vec<usize> {
     let mut costs = (0..=text.len()).collect::<Vec<_>>();
     for (i, c) in word.iter().enumerate() {
         let mut diagonal = costs[0];

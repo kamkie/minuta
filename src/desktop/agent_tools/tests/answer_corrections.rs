@@ -376,6 +376,57 @@ fn unchanged_spaceless_prefixes_and_suffixes_still_support_quotes() {
 }
 
 #[test]
+fn spaceless_middle_phrase_keeps_its_original_location() {
+    check_spaceless_middle("桌子六十张");
+}
+
+#[test]
+fn spaceless_middle_number_keeps_its_original_location() {
+    check_spaceless_middle("六十");
+}
+
+fn check_spaceless_middle(quote: &str) {
+    for (heard, likely) in [
+        (
+            "椅子十五把桌子六十张凳子三十把",
+            "椅子五十把桌子六十张凳子四十把",
+        ),
+        (
+            "椅子五把桌子六十张凳子三十把",
+            "椅子五十把桌子六十张凳子四把",
+        ),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_reloaded_answer(&mut live, quote, quote);
+    }
+}
+
+#[test]
+fn a_repeated_or_moved_spaceless_quantity_is_not_a_stable_anchor() {
+    for (heard, likely) in [
+        (
+            "椅子十五把桌子六十张凳子三十把",
+            "椅子六十把桌子六十张凳子四十把",
+        ),
+        (
+            "椅子十五把桌子六十张凳子三十把",
+            "椅子六十把桌子五十张凳子四十把",
+        ),
+        ("甲有十五把乙有六十把", "甲有六十把乙有十五把"),
+    ] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        let reply = live.board(json!([answer("六十")]));
+        assert_eq!(
+            reply["results"][0]["code"], "ambiguous_quote",
+            "{heard} {reply}"
+        );
+        assert!(live.topics.topics[0].questions[0].pending());
+    }
+}
+
+#[test]
 fn a_now_unique_number_keeps_both_physical_anchors_after_reload() {
     for (first, replacement, bare) in [
         ("15 chairs", "50 chairs", "60"),
