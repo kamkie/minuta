@@ -3322,6 +3322,27 @@ fn timeline_citations_abstain_when_insertions_touch_a_join() {
 }
 
 #[test]
+fn timeline_citations_ignore_public_closers_after_a_broken_marker() {
+    let mut live = aligned(&["Private excerpt"]);
+    live.rows[0].private_audio = true;
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for (private, public) in [
+        ("Private excerpt", "\n\n- Keep the literal `]]` here."),
+        ("Hidden", "\n\nPublic one\n\nPublic two a]] end"),
+        ("Hidden", "\n### Header\nPublic a]] end"),
+        ("Hidden", "\n<!-- minuta:details -->\nPublic a]] end"),
+        ("Hidden", "\n<!-- minuta:note -->\nPublic a]] end"),
+        ("Private excerpt", "Keep ``a ` ]]`` here."),
+    ] {
+        let body = format!("Before [[t1:{private} {public}");
+        let mut errors = Vec::new();
+        let rendered = sources.render_generated(&body, &live.transcript, true, &mut errors);
+        assert_eq!(rendered, format!("Before {public}"), "{body}");
+        assert_eq!(errors, [json!({"turn_id":1,"quote":"","malformed":true})]);
+    }
+}
+
+#[test]
 fn timeline_citations_use_measured_parent_for_uneven_speaker_parts() {
     let mut live = aligned(&["A long and rapidly spoken first sentence. Yes."]);
     live.transcript = live.transcript.replace("Ada", "Speaker 1 (?)");
@@ -3374,6 +3395,58 @@ fn timeline_citations_cover_out_of_order_question_sources() {
 }
 
 #[test]
+fn timeline_citations_withhold_partial_private_readings() {
+    for (reading, fragment) in [
+        ("The access code is 4821.", "The access code is 4821"),
+        (
+            "We pay Ada ten thousand dollars",
+            "We will pay Ada ten thousand dollars",
+        ),
+        (
+            "We pay Ada ten thousand dollars",
+            "We pay Ada ten, thousand dollars",
+        ),
+        (
+            "We pay Ada ten thousand dollars",
+            "We pay **Ada** ten thousand dollars",
+        ),
+        (
+            "We pay Ada ten thousand dollars",
+            "We pay Ada 10 000 dollars",
+        ),
+    ] {
+        let mut live = aligned(&[reading, "Shared"]);
+        live.rows[0].private_audio = true;
+        let sources = crate::desktop::citations::Citations::new(&live.rows);
+        for (next, expected) in [
+            ("\n\n- Public item\n### Next", "\n\n- Public item\n### Next"),
+            (" [[t2:Shared]] today.", "Shared (00:01–00:02) today."),
+        ] {
+            let body = format!("Before [[t1:{fragment}{next}");
+            assert_eq!(
+                sources.details(&body, &live.transcript),
+                format!("Before {expected}"),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn timeline_citations_balance_changed_private_wikilinks() {
+    let mut live = aligned(&["We pay Ada ten thousand dollars"]);
+    live.rows[0].private_audio = true;
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for link in ["[[Ada]]", "[[Ada|A.]]", "[[Ada]] and [[Ben]]"] {
+        let body = format!("A [[t1:We will pay {link} ten thousand dollars]] B");
+        let mut errors = Vec::new();
+        let rendered = sources.render_generated(&body, &live.transcript, true, &mut errors);
+        assert_eq!(rendered, "A  B");
+        assert_eq!(errors, [json!({"turn_id":1,"quote":""})]);
+    }
+}
+
+#[test]
 fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
     use crate::store;
     let mut live = aligned(&[
@@ -3410,6 +3483,11 @@ fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
     store::save_turns(dir, &live.rows).unwrap();
     for id in [1, 2] {
         for (marker, public) in [
+            (
+                "We will pay **Ada** 10 000 dollars\n- Public item",
+                "- Public item",
+            ),
+            ("We will pay [[Ada|A.]] ten thousand dollars]] B", " B"),
             ("We pay Ada\n\nten thousand dollars]] B", " B"),
             ("We pay Ada\r\n\r\nten thousand dollars]] B", " B"),
             ("We pay [[Ada]] ten thousand]] B", " B"),
@@ -3471,7 +3549,8 @@ fn timeline_citations_protect_fragments_across_reflow_and_reading_changes() {
                     "{generated}"
                 );
                 for private in [
-                    "Ada", "ten", "thousand", "million", "dollars", "Hidden", "[[t",
+                    "We", "will", "pay", "Ada", "10 000", "ten", "thousand", "million", "dollars",
+                    "Hidden", "[[t",
                 ] {
                     assert!(
                         !generated.contains(private) && !reply.to_string().contains(private),
@@ -3522,14 +3601,62 @@ fn timeline_citations_keep_spelling_fixes_exact_beside_repeated_words() {
 }
 
 #[test]
-fn timeline_citations_reject_replaced_anchors_across_archived_readings() {
-    let mut live = aligned(&["We ordered ten", "trays of salmon"]);
+fn timeline_citations_inherit_ambiguous_anchors_when_a_join_grows() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon", "for dinner"]);
+    replace_join_anchor(
+        &mut live,
+        boundary(&[1, 2], &["We ordered ten trays of salmon"]),
+    );
+    let time = |live: &Live, quote| {
+        let sources = crate::desktop::citations::Citations::new(&live.rows);
+        let lines = live.transcript.lines().collect::<Vec<_>>();
+        sources.interval(1, quote, &lines).unwrap().label()
+    };
+    assert_eq!(time(&live, "trays"), "≈00:00");
+    let base = live.rev("transcript_rev");
+    let text = format!("{} for dinner", live.rows[0].visible());
+    let join = boundary(&[1, 3], &[&text]);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":[join]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(time(&live, "trays"), "≈00:00");
+    assert_eq!(time(&live, "dinner"), "00:02–00:03");
+}
+
+#[test]
+fn timeline_citations_check_archived_anchors_with_multiple_visible_rows() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon now", "and left"]);
+    replace_join_anchor(
+        &mut live,
+        boundary(
+            &[1, 2, 3],
+            &["We ordered ten trays of salmon", "now and left"],
+        ),
+    );
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    let lines = live.transcript.lines().collect::<Vec<_>>();
+    assert_eq!(
+        sources.interval(1, "trays", &lines).unwrap().label(),
+        "≈00:00"
+    );
+    assert_eq!(
+        sources.interval(2, "left", &lines).unwrap().label(),
+        "00:02–00:03"
+    );
+}
+
+fn replace_join_anchor(live: &mut Live, join: Value) {
     let rev = live.rev("transcript_rev");
-    let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
     let reply = live.call(spec::TRANSCRIPT,json!({"base_rev":rev,"ops":[join,
         {"op":"correct","turn_id":1,"heard":"ten","likely":"ten trays…","confidence":0.99,"reason":"Audio"},
         {"op":"correct","turn_id":1,"heard":"trays of","likely":"boxes of","confidence":0.99,"reason":"Audio"}]}));
     assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+}
+
+#[test]
+fn timeline_citations_reject_replaced_anchors_across_archived_readings() {
+    let mut live = aligned(&["We ordered ten", "trays of salmon"]);
+    let join = boundary(&[1, 2], &["We ordered ten trays of salmon"]);
+    replace_join_anchor(&mut live, join);
     // The correction tool trims literal overlaps. Check the same archive
     // without the ellipsis too, as after a direct edit of the joined row.
     let mut plain = live.rows.clone();
@@ -3592,6 +3719,30 @@ fn timeline_citations_keep_attached_words_and_units_together() {
     assert_eq!(
         sources.details("[[t1:Ada]]’", &live.transcript),
         "Ada (00:00–00:01)’"
+    );
+}
+
+#[test]
+fn timeline_citations_keep_nonbreaking_currency_suffixes_with_numbers() {
+    let live = aligned(&["500", "Approved"]);
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    for gap in ['\u{202f}', '\u{a0}'] {
+        for currency in ['€', '$', '£', '¥'] {
+            let body = format!("[[t1:500]]{gap}{currency}");
+            assert_eq!(
+                sources.details(&body, &live.transcript),
+                format!("00:00–00:01 · 500{gap}{currency}")
+            );
+        }
+        let body = format!("[[t2:Approved]]{gap}€");
+        assert_eq!(
+            sources.details(&body, &live.transcript),
+            format!("Approved (00:01–00:02){gap}€")
+        );
+    }
+    assert_eq!(
+        sources.details("[[t1:500]] €", &live.transcript),
+        "500 (00:00–00:01) €"
     );
 }
 

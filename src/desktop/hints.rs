@@ -16,7 +16,7 @@ pub(super) struct HintRun {
     pub preview: Vec<usize>,
     pub preview_at: Option<u64>,
     pub source_changed: bool,
-    // These previews already own their retries, even if the final omits them.
+    // Keep the IDs even if a user action cancels a preview's pending retry.
     pub corrected_previews: HashSet<usize>,
     pub joined_sources: HashSet<u64>,
     pub preview_offset: usize,
@@ -693,15 +693,39 @@ impl HintRun {
             live.push(h);
         }
     }
+
+    fn answers_voice(&self, has_turn: bool, has_qa: bool) -> bool {
+        // An older Q&A can inform a voice request without being its source.
+        self.voice_request.is_some() && !has_turn && !(self.explore && has_qa)
+    }
+
+    pub fn voice_preview(&self, h: &Hint) -> bool {
+        self.preview_requests
+            .get(&h.hint_id)
+            .is_some_and(|turns| self.answers_voice(!turns.is_empty(), h.qa.is_some()))
+    }
+
+    // A passive show in the same batch does not answer the voice request.
+    // Pair each operation with its own receipt after the save succeeds.
+    pub fn saved_voice_answer(&self, ops: &Value, results: &Value) -> bool {
+        ops.as_array()
+            .into_iter()
+            .flatten()
+            .zip(results.as_array().into_iter().flatten())
+            .any(|(op, result)| {
+                result["status"] == "ok"
+                    && op["op"] == "show"
+                    && op["requested"] == true
+                    && self.answers_voice(op["request_turn_id"].is_u64(), op["qa"].is_u64())
+            })
+    }
+
     // A user action commits a preview even if the remaining stream fails.
     pub fn accept_preview(&mut self, h: &Hint, state: &mut MeetingTopics) {
         self.preview.retain(|i| *i != h.hint_id);
+        self.voice_handled |= self.voice_preview(h);
         if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
-            // An older Q&A can inform a voice request without being its source.
-            let fresh_question = self.explore && h.qa.is_some();
-            self.qa_handled |= fresh_question;
-            self.voice_handled |=
-                self.voice_request.is_some() && turns.is_empty() && !fresh_question;
+            self.qa_handled |= self.explore && h.qa.is_some();
             for id in turns {
                 state.memory["handled_requests"][id.to_string()] = json!(true);
             }

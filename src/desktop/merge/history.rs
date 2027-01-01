@@ -126,11 +126,10 @@ fn projected_answer(topic: &Topic) -> Option<usize> {
         .enumerate()
         .filter(|(_, q)| {
             q.answer.as_ref().is_some_and(|proof| same(proof, evidence))
-                && topic
-                    .fields
-                    .get("known")
-                    .is_none_or(|value| *value == q.known)
                 && topic.detail == detail(q)
+                // Older gaps-only projections retained the previous answer's known value.
+                && ((q.known.is_empty() && !q.gaps.is_empty())
+                    || topic.fields.get("known").is_none_or(|value| *value == q.known))
         })
         .max_by_key(|(_, q)| topic.fields.get("intent").is_some_and(|id| *id == q.intent))
         .map(|(i, _)| i)
@@ -147,6 +146,7 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
     {
         return;
     }
+    let owner = projected_answer(topic);
     if let Some((i, _)) = topic.questions.iter().enumerate().find(|(i, other)| {
         *i != n
             && other
@@ -154,15 +154,16 @@ pub(in crate::desktop) fn withdraw_answer(topic: &mut Topic, n: usize) {
                 .as_ref()
                 .is_some_and(|proof| same(proof, answer))
     }) {
-        if let Some(owner) = projected_answer(topic) {
+        if let Some(owner) = owner {
             project_answer(topic, if owner == n { i } else { owner });
         }
         return;
     }
-    if topic
-        .fields
-        .get("known")
-        .is_some_and(|known| *known == q.known)
+    if owner == Some(n)
+        || topic
+            .fields
+            .get("known")
+            .is_some_and(|known| *known == q.known)
     {
         topic.fields.remove("known");
     }
@@ -332,19 +333,44 @@ pub(super) fn return_question(source: &mut Topic, i: usize, current: SpokenQuest
     }
 }
 
-// Only unwind the projection of the question that left. Another question
-// may have been answered on the destination since the merge.
-fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) {
-    let Some(q) = leaving.iter().find(|q| {
-        !q.intent.is_empty()
-            && topic
-                .fields
-                .get("intent")
-                .is_some_and(|intent| *intent == q.intent)
-            && !topic.questions.iter().any(|kept| kept.intent == q.intent)
-    }) else {
-        return;
-    };
+// Identify the card before partitioning questions. A legacy intent can
+// describe a later open question while the card shows an earlier answer.
+pub(in crate::desktop) fn card_owner(topic: &Topic) -> Option<Value> {
+    projected_answer(topic)
+        .map(|i| &topic.questions[i])
+        .or_else(|| {
+            let intent = topic.fields.get("intent")?;
+            topic
+                .questions
+                .iter()
+                .find(|q| !q.intent.is_empty() && *intent == q.intent)
+        })
+        .map(super::asked)
+}
+
+// Return the departing owner's position so its new card can show the answer.
+fn detach_answer(
+    topic: &mut Topic,
+    leaving: &[SpokenQuestion],
+    before: &Value,
+    owner: Option<Value>,
+) -> Option<usize> {
+    let owner = owner?;
+    if topic.questions.iter().any(|q| super::asked(q) == owner) {
+        return None;
+    }
+    let index = leaving.iter().position(|q| super::asked(q) == owner)?;
+    let q = &leaving[index];
+    if let Some(answer) = &q.answer
+        && let Some(i) = topic.questions.iter().position(|kept| {
+            kept.answer
+                .as_ref()
+                .is_some_and(|proof| same(proof, answer))
+        })
+    {
+        project_answer(topic, i);
+        return Some(index);
+    }
     // The journal tells us which question used to supply the card. Its
     // answer may have changed before the departing question took its place.
     let mut before = before.clone();
@@ -371,10 +397,11 @@ fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) 
         }
     }
     let mut keys = vec!["intent"];
-    if topic
-        .fields
-        .get("known")
-        .is_some_and(|known| *known == q.known)
+    if q.answer.is_some() && topic.detail == detail(q)
+        || topic
+            .fields
+            .get("known")
+            .is_some_and(|known| *known == q.known)
     {
         keys.push("known");
     }
@@ -400,6 +427,7 @@ fn detach_answer(topic: &mut Topic, leaving: &[SpokenQuestion], before: &Value) 
             topic.fields.insert(key.into(), before[key].clone());
         }
     }
+    q.answer.as_ref().map(|_| index)
 }
 
 /// A split or Undo already moved the current entries. Take their earlier
@@ -499,8 +527,8 @@ fn anchor(topic: &mut Topic, rows: &[Value]) {
     }
 }
 
-pub(in crate::desktop) fn split(source: &mut Topic, target: &mut Topic) {
-    detach_answer(source, &target.questions, &Value::Null);
+pub(in crate::desktop) fn split(source: &mut Topic, target: &mut Topic, owner: Option<Value>) {
+    let moved = detach_answer(source, &target.questions, &Value::Null, owner);
     let ids = target
         .related
         .iter()
@@ -515,7 +543,11 @@ pub(in crate::desktop) fn split(source: &mut Topic, target: &mut Topic) {
         |row| cited(target, row),
         |_| false,
     );
-    anchor(target, &rows);
+    if let Some(i) = moved {
+        project_answer(target, i);
+    } else {
+        anchor(target, &rows);
+    }
     target.fields.insert("timeline".into(), Value::Array(rows));
 }
 
@@ -528,8 +560,13 @@ fn question_ids(questions: &[SpokenQuestion]) -> BTreeMap<String, String> {
 }
 
 /// Remove snapshot readings that have since been split out or retracted.
-pub(super) fn discard(source: &mut Topic, gone: &[Highlight], elsewhere: &[SpokenQuestion]) {
-    detach_answer(source, elsewhere, &Value::Null);
+pub(super) fn discard(
+    source: &mut Topic,
+    gone: &[Highlight],
+    elsewhere: &[SpokenQuestion],
+    owner: Option<Value>,
+) {
+    detach_answer(source, elsewhere, &Value::Null, owner);
     let ids = gone
         .iter()
         .map(|h| (h.entry_id.clone(), h.entry_id.clone()))
@@ -554,6 +591,7 @@ pub(super) fn restore(
     source: &mut Topic,
     dest: &mut Topic,
     entry: &Value,
+    owner: Option<Value>,
     returned: &BTreeMap<String, String>,
     questions: &BTreeMap<String, String>,
 ) {
@@ -563,7 +601,15 @@ pub(super) fn restore(
         .filter(|q| questions.values().any(|id| *id == q.question_id))
         .cloned()
         .collect::<Vec<_>>();
-    detach_answer(dest, &leaving, &entry["answer_fields"]);
+    if let Some(i) = detach_answer(dest, &leaving, &entry["answer_fields"], owner)
+        && projected_answer(source).is_none()
+        && let Some(n) = source
+            .questions
+            .iter()
+            .position(|q| q.question_id == leaving[i].question_id)
+    {
+        project_answer(source, n);
+    }
     let mut rows = dest
         .fields
         .get_mut("timeline")
