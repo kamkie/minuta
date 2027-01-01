@@ -7,7 +7,7 @@ import runpy
 import struct
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 import weakref
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "cohere.py"
@@ -22,6 +22,63 @@ class Phrase:
         self.text = Word(" ".join(words))
         self.words = [MagicMock(text=Word(w), t0_ms=3000 * i, t1_ms=3000 * i + 2900)
                       for i, w in enumerate(words)]
+
+
+class Boundary(unittest.TestCase):
+    def setUp(self):
+        self.np = MagicMock()
+        with patch.dict(sys.modules, {"numpy": self.np}):
+            self.leading_word = runpy.run_path(str(SOURCE))["leading_word"]
+        self.audio = MagicMock()
+        self.speech = MagicMock()
+        self.words = [["Once", 1100, 1700], ["more", 1700, 2000]]
+        self.np.mean.return_value = 0.1
+        self.np.count_nonzero.return_value = 3
+        self.retry = [
+            MagicMock(text=" Again", t0_ms=550, t1_ms=1100),
+            MagicMock(text=" once", t0_ms=1500, t1_ms=2100),
+            MagicMock(text=" more", t0_ms=2100, t1_ms=2400),
+        ]
+        self.speech.run.return_value.words = self.retry
+
+    def test_only_a_late_start_with_early_activity_needs_a_retry(self):
+        for words in [[], [["early", 0, 500], *self.words]]:
+            self.assertIsNone(self.leading_word(self.audio, self.speech, words))
+        self.np.count_nonzero.return_value = 1
+        self.assertIsNone(self.leading_word(self.audio, self.speech, self.words))
+        self.speech.run.assert_not_called()
+
+    def test_onset_energy_and_retry_window_at_16_khz(self):
+        early, context = MagicMock(), MagicMock()
+        self.audio.__getitem__.side_effect = [early, context]
+        packets = early.reshape.return_value
+        power = MagicMock()
+        power.__gt__.return_value = [True, True] + [False] * 14
+        self.np.mean.return_value = power
+        self.np.count_nonzero.return_value = 2
+        self.assertIsNotNone(self.leading_word(self.audio, self.speech, self.words))
+        self.assertEqual(self.audio.__getitem__.call_args_list,
+                         [call(slice(None, 12800)), call(slice(None, 96000))])
+        early.reshape.assert_called_once_with(-1, 800)
+        packets.__pow__.assert_called_once_with(2)
+        self.np.mean.assert_called_once_with(packets.__pow__.return_value, axis=1)
+        power.__gt__.assert_called_once_with((115 / 32768) ** 2)
+        self.np.count_nonzero.assert_called_once_with(power.__gt__.return_value)
+        self.np.pad.assert_called_once_with(context, (6400, 0))
+        self.speech.run.assert_called_once_with(self.np.pad.return_value, timestamps="word")
+
+    def test_a_failed_retry_keeps_the_first_decode(self):
+        self.speech.run.side_effect = RuntimeError("decoder failed")
+        self.assertIsNone(self.leading_word(self.audio, self.speech, self.words))
+
+    def test_a_missing_word_needs_a_matching_timed_suffix(self):
+        self.assertEqual(self.leading_word(self.audio, self.speech, self.words),
+                         ["Again", 150, 700])
+        self.speech.run.assert_called_once_with(self.np.pad.return_value, timestamps="word")
+        for index, field, value in [(0, "t0_ms", 300), (0, "t1_ms", 1600),
+                                    (1, "t0_ms", 1650), (2, "text", "else")]:
+            with self.subTest(field=field, value=value), patch.object(self.retry[index], field, value):
+                self.assertIsNone(self.leading_word(self.audio, self.speech, self.words))
 
 
 class Cleanup(unittest.TestCase):

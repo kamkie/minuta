@@ -10,6 +10,35 @@ from contextlib import ExitStack
 import numpy as np
 
 
+def leading_word(audio, speech, words):
+    """Check for speech skipped before the first timestamp of a full window."""
+    if len(words) < 2 or words[0][1] < 1000:
+        return None
+    # Look for at least two active 50 ms packets before the first word.
+    packets = audio[:12800].reshape(-1, 800)
+    if np.count_nonzero(np.mean(packets ** 2, axis=1) > (115 / 32768) ** 2) < 2:
+        return None
+    # Give the onset 400 ms of silent pre-roll and less trailing context.
+    # Accept only one earlier word, anchored by the same two following
+    # words at the same times. Keep all original words and their timings.
+    try:
+        retry = speech.run(np.pad(audio[:6 * 16000], (6400, 0)), timestamps="word")
+    except RuntimeError:
+        # A failed optional decode must not discard the successful full one.
+        return None
+    if len(retry.words) < 3:
+        return None
+    for (word, start, _), other in zip(words[:2], retry.words[1:3]):
+        if (word.strip().casefold() != other.text.strip().casefold()
+                or abs(start - (other.t0_ms - 400)) > 50):
+            return None
+    first = retry.words[0]
+    start, end = first.t0_ms - 400, first.t1_ms - 400
+    if 0 <= start < end <= words[0][1] and len(first.text.split()) == 1:
+        return [first.text.strip(), start, end]
+    return None
+
+
 def answer(pipe, header, speech, turn):
     """Read and decode one phrase. Its words and audio go away with this call."""
     count, assess = struct.unpack("<IB", header)
@@ -26,6 +55,9 @@ def answer(pipe, header, speech, turn):
     result = speech.run(audio, timestamps="word" if timed else "none")
     text = result.text
     words = [[w.text, w.t0_ms, w.t1_ms] for w in result.words] if timed else []
+    if extra := leading_word(audio, speech, words):
+        words.insert(0, extra)
+        text = extra[0] + " " + text.lstrip()
     # A brief gap after a title or a short sentence can look the
     # same on paper. Ask Smart Turn about the audio up to the gap.
     continuations = []
