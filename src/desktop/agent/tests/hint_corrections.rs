@@ -400,12 +400,13 @@ fn preview_action(cx: &mut gpui_kit::TestAppContext, case: &'static str) {
             let p = server.begin("repair").await;
             assert!(message(&p).contains("14 trays"), "{}", message(&p));
             let guidance = &state(&p)["guidance"];
-            assert_eq!(guidance["requested"], case != "auto");
+            assert_eq!(guidance["live_hints"], true);
+            assert_eq!(guidance["requested"] == true, case != "auto");
             let mut answer = card("Can they deliver 14 trays?", json!([1]));
             answer["board_ops"] = json!([]);
             if case == "voice" {
                 assert_eq!(guidance["voice_request"], "Check delivery");
-                assert_eq!(guidance["priority"], "item-1");
+                assert_eq!(guidance["priority_topic_id"], "item-1");
                 answer["hint_ops"][0]["topic_id"] = json!("item-1");
             }
             server.answer("repair", &update(answer), 200).await;
