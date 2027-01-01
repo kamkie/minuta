@@ -2677,6 +2677,11 @@ impl Desktop {
             // A correction can leave a preview on screen for the reader
             // past the end of its run. A user action still commits it.
             preview |= h.retiring && h.record.is_none();
+            if (preview || !pin)
+                && let Some(delta) = &mut self.session.drafts.delta
+            {
+                delta.cancel_retry(h.hint_id);
+            }
             if pin {
                 h.pinned = !h.pinned;
                 if !h.pinned && !hints::subject_open(&self.topics, h) {

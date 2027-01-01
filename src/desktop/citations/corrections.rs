@@ -1,6 +1,6 @@
 //! Physical byte ranges for accepted caption corrections. Each component
 //! maps one unique original span to its position in the saved display.
-use super::{TranscriptTurn, unique};
+use super::{TranscriptTurn, agent_tools, unique};
 use crate::store::Correction;
 use std::ops::Range;
 
@@ -78,6 +78,7 @@ pub(in crate::desktop) fn compose_edits(
     row: &TranscriptTurn,
     edit: &Correction,
     display: &str,
+    combined: &mut Correction,
 ) -> Option<Vec<Correction>> {
     let spans = spans(row)?;
     let start = row.display_text.find(&edit.heard)?;
@@ -106,11 +107,52 @@ pub(in crate::desktop) fn compose_edits(
         });
     }
     parts.extend(spans[after..].iter().map(|s| s.edit.clone()));
+    // Trimming shared context can leave just a repeated numeral. The
+    // verified components still identify the original physical range.
+    if !unique(&row.raw_text, &combined.heard) {
+        let first = &parts.first()?.heard;
+        let last = &parts.last()?.heard;
+        let start = row.raw_text.find(first)?;
+        let end = row.raw_text.find(last)? + last.len();
+        let tail = row.raw_text.len() - end;
+        let likely = display.get(start..display.len().checked_sub(tail)?)?;
+        combined.heard = row.raw_text.get(start..end)?.into();
+        combined.likely = likely.into();
+    }
     Some(parts)
 }
 
-/// The same original quote can occur again inside a replacement. Unchanged
-/// context on either side keeps its ownership even when byte lengths shift.
+// Compare the exact words touched by a quote, including context between
+// two substitutions. A byte offset can shift even when the words did not.
+fn shared_words(edit: &Correction, range: Range<usize>) -> bool {
+    let text = &edit.likely[range.clone()];
+    let (Some(first), Some(last)) = (text.chars().next(), text.chars().next_back()) else {
+        return false;
+    };
+    let whole = |left: &str, right: &str| {
+        !agent_tools::joins_excerpt(first, left.chars().rev())
+            && !agent_tools::joins_excerpt(last, right.chars())
+    };
+    let left = &edit.likely[..range.start];
+    let right = &edit.likely[range.end..];
+    if !whole(left, right) {
+        return false;
+    }
+    edit.heard.match_indices(text).any(|(at, _)| {
+        let before = &edit.heard[..at];
+        let after = &edit.heard[at + text.len()..];
+        // Compare both word positions. If the word count changed, only an
+        // intact prefix or suffix gives a unique alignment.
+        let aligned = before.split_whitespace().count() == left.split_whitespace().count()
+            && after.split_whitespace().count() == right.split_whitespace().count();
+        let anchored = (before == left || after == right)
+            && unique(&edit.heard, text)
+            && unique(&edit.likely, text);
+        whole(before, after) && (aligned || anchored)
+    })
+}
+
+/// Check every occurrence, including overlapping copies within a numeral.
 pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
     if quote.is_empty()
         || row.manual_edit.is_some()
@@ -126,27 +168,18 @@ pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> boo
         return false;
     };
     spans.iter().any(|span| {
-        let raw = &span.edit.heard;
-        let shown = &span.edit.likely;
-        let prefix = raw
-            .bytes()
-            .zip(shown.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = raw
-            .bytes()
-            .rev()
-            .zip(shown.bytes().rev())
-            .take(raw.len().min(shown.len()) - prefix)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let left = span.shown.start + prefix;
-        let right = span.shown.end - suffix;
-        // Include overlapping copies and quotes crossing a deletion point.
         row.display_text
             .char_indices()
-            .take_while(|(i, _)| *i < right)
-            .any(|(i, _)| i + quote.len() > left && row.display_text[i..].starts_with(quote))
+            .take_while(|(i, _)| *i < span.shown.end)
+            .any(|(i, _)| {
+                let end = i + quote.len();
+                if end <= span.shown.start || !row.display_text[i..].starts_with(quote) {
+                    return false;
+                }
+                let start = i.saturating_sub(span.shown.start);
+                let stop = end.min(span.shown.end) - span.shown.start;
+                !shared_words(span.edit, start..stop)
+            })
     })
 }
 
