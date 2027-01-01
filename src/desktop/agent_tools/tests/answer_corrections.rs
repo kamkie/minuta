@@ -720,6 +720,25 @@ fn check_neighboring_sources(quote: &str, original: &str) {
 }
 
 #[test]
+fn matching_neighbors_cannot_move_a_count_between_spaceless_phrases() {
+    check_moved_count("已经有八十把椅子还缺六十把凳子他们还要二十四把木椅");
+}
+
+#[test]
+fn tied_alignments_cannot_move_a_count_between_spaceless_phrases() {
+    check_moved_count("有八十把椅子还缺六十把凳子他们还要二十四把木椅");
+}
+
+fn check_moved_count(shown: &str) {
+    let raw = "还缺六十把椅子他们说要二十四把凳子还要五把木椅";
+    for (heard, likely) in [(raw, shown), (shown, raw)] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_ambiguous_across_reload(&mut live, "六十");
+    }
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (

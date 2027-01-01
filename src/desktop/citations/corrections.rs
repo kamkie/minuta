@@ -204,9 +204,9 @@ pub(in crate::desktop) fn compose_edits(
     Some(parts)
 }
 
-// Remove the shared excerpt before aligning the surrounding text. Otherwise
-// a long moved phrase can dominate the alignment. The cut must have exactly
-// one best position in the other reading, even among tied edit paths.
+// Each alignment crosses this cut somewhere. Summing the cost on either
+// side gives the best alignment through each possible position. All optimal
+// alignments must agree on the requested position.
 fn unique_cut(before: &str, after: &str, left: &str, right: &str) -> bool {
     use crate::desktop::conversation::prefix_distances;
     let mut other = left.chars().chain(right.chars()).collect::<Vec<_>>();
@@ -279,8 +279,13 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
                     .is_some_and(|c| c.is_alphanumeric() && after.starts_with(c))
                 && edit.heard.chars().count() <= 600
                 && edit.likely.chars().count() <= 600
+                // Removing the excerpt prevents a long moved phrase from
+                // dominating the alignment. Then require both ends to agree
+                // in the complete readings too, even with repeated neighbors.
                 && unique_cut(before, after, left, right)
-                && unique_cut(left, right, before, after))
+                && unique_cut(left, right, before, after)
+                && unique_cut(before, &edit.heard[at..], left, &edit.likely[start..])
+                && unique_cut(&edit.heard[..at + text.len()], after, &edit.likely[..end], right))
     })
 }
 
