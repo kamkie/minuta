@@ -78,6 +78,7 @@ pub(in crate::desktop) fn compose_edits(
     row: &TranscriptTurn,
     edit: &Correction,
     display: &str,
+    combined: &mut Correction,
 ) -> Option<Vec<Correction>> {
     let spans = spans(row)?;
     let start = row.display_text.find(&edit.heard)?;
@@ -106,6 +107,18 @@ pub(in crate::desktop) fn compose_edits(
         });
     }
     parts.extend(spans[after..].iter().map(|s| s.edit.clone()));
+    // Trimming shared context can leave just a repeated numeral. The
+    // verified components still identify the original physical range.
+    if !unique(&row.raw_text, &combined.heard) {
+        let first = &parts.first()?.heard;
+        let last = &parts.last()?.heard;
+        let start = row.raw_text.find(first)?;
+        let end = row.raw_text.find(last)? + last.len();
+        let tail = row.raw_text.len() - end;
+        let likely = display.get(start..display.len().checked_sub(tail)?)?;
+        combined.heard = row.raw_text.get(start..end)?.into();
+        combined.likely = likely.into();
+    }
     Some(parts)
 }
 

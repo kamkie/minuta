@@ -215,6 +215,79 @@ fn a_refinement_keeps_the_compact_original_span() {
 }
 
 #[test]
+fn revised_numbers_keep_the_unique_raw_phrase_across_reload() {
+    for (raw, second, replacement) in [
+        ("We have 15 chairs and 15 tables.", "50 tables", "60 tables"),
+        ("We have 15 chairs and 15 tables.", "50", "60"),
+        ("We have 115 chairs and 15 tables.", "50", "60"),
+    ] {
+        let mut live = meeting(raw);
+        assert_eq!(edit(&mut live, "15 tables", "50 tables")["status"], "ok");
+        assert_eq!(edit(&mut live, second, replacement)["status"], "ok");
+        check_reloaded_answer(&mut live, "60 tables", "15 tables");
+    }
+}
+
+fn check_reloaded_answer(live: &mut Live, quote: &str, original: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    crate::store::save_turns(dir.path(), &live.rows).unwrap();
+    live.rows = crate::store::load_turns(dir.path(), &live.transcript).unwrap();
+    let mut op = answer(quote);
+    op["answer"] = json!(quote);
+    let result = live.board(json!([op]));
+    assert_eq!(statuses(&result), ["ok"], "{quote} {result}");
+    let row = &live.rows[1];
+    let combined = row.correction.as_ref().unwrap();
+    assert_eq!(
+        row.raw_text.find(&combined.heard),
+        row.raw_text.rfind(&combined.heard)
+    );
+    assert_eq!(
+        row.raw_text.replacen(&combined.heard, &combined.likely, 1),
+        row.display_text
+    );
+    let proof = live.topics.topics[0].questions[0].answer.as_ref().unwrap();
+    assert_eq!(proof["quote"], original);
+    let citation = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(citation.resolution(proof), Some((quote.into(), Some(1))));
+}
+
+#[test]
+fn reverting_an_independent_edit_keeps_the_remaining_number_anchored() {
+    let mut live = meeting("We have 15 chairs and 15 tables for Ben.");
+    assert_eq!(edit(&mut live, "15 tables", "50 tables")["status"], "ok");
+    assert_eq!(edit(&mut live, "Ben", "Beth")["status"], "ok");
+    assert_eq!(edit(&mut live, "Beth", "Ben")["status"], "ok");
+    check_reloaded_answer(&mut live, "50 tables", "15 tables");
+    assert_eq!(live.rows[1].correction.as_ref().unwrap().heard, "15 tables");
+}
+
+#[test]
+fn a_revised_number_cannot_borrow_the_original_stool_count() {
+    for revise in [true, false] {
+        let mut live = meeting("We have 15 chairs, 15 tables and 60 stools.");
+        if revise {
+            assert_eq!(edit(&mut live, "15 tables", "50 tables")["status"], "ok");
+        }
+        let heard = if revise { "50 tables" } else { "15 tables" };
+        assert_eq!(edit(&mut live, heard, "60 tables")["status"], "ok");
+        let result = live.board(json!([answer("60")]));
+        assert_eq!(result["results"][0]["code"], "ambiguous_quote", "{result}");
+        assert!(live.topics.topics[0].questions[0].pending());
+        check_reloaded_answer(&mut live, "60 tables", "15 tables");
+    }
+}
+
+#[test]
+fn disjoint_edits_keep_context_when_the_compact_span_repeats() {
+    let mut live = meeting("Red 15 chairs and 15 tables, blue 15 chairs and 15 tables.");
+    assert_eq!(edit(&mut live, "Red 15", "Red 50")["status"], "ok");
+    assert_eq!(edit(&mut live, "15 tables,", "60 tables,")["status"], "ok");
+    check_reloaded_answer(&mut live, "Red 50", "Red 15");
+    check_reloaded_answer(&mut live, "60 tables,", "15 tables,");
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
