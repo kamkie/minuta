@@ -373,83 +373,81 @@ fn decimal_mark(c: char) -> bool {
     matches!(c, '.' | ',' | ':')
 }
 
-/// Where the tokens of a corrected join can come from. Considers every way to
-/// keep the most words in place, since several can explain the same edit.
-struct Alignment {
-    rows: Vec<usize>,
-    // For each display token, the spoken ones it can be, and the gap among
-    // them that it can stand in if it was changed or added.
-    kept: Vec<Option<(usize, usize)>>,
-    gaps: Vec<Option<(usize, usize)>>,
-}
-
-impl Alignment {
+/// The first and last caption that each token of a corrected join can come from.
+/// Several ways to keep the most words in place can explain the same edit. Each
+/// is judged by itself, and a token can come from anywhere that one allows.
+fn origins(spoken: &[Token], display: &[Token]) -> Option<Vec<(usize, usize)>> {
     // A caption edited into a long text is not worth comparing in full.
     const LIMIT: usize = 4_000_000;
-
-    fn new(spoken: &[Token], display: &[Token]) -> Option<Self> {
-        let (n, width) = (display.len(), spoken.len() + 1);
-        let size = (n + 1).checked_mul(width).filter(|n| *n <= Self::LIMIT)?;
-        let (mut forward, mut backward) = (vec![0; size], vec![0; size]);
-        for i in 0..n {
-            for j in 0..spoken.len() {
-                forward[(i + 1) * width + j + 1] = if display[i].key == spoken[j].key {
-                    forward[i * width + j] + 1
-                } else {
-                    forward[i * width + j + 1].max(forward[(i + 1) * width + j])
-                };
-            }
-        }
-        for i in (0..n).rev() {
-            for j in (0..spoken.len()).rev() {
-                backward[i * width + j] = if display[i].key == spoken[j].key {
-                    backward[(i + 1) * width + j + 1] + 1
-                } else {
-                    backward[(i + 1) * width + j].max(backward[i * width + j + 1])
-                };
-            }
-        }
-        // Whether a best alignment passes here, using up `step` spoken tokens.
-        let best = |i: usize, j: usize, step: usize| {
-            forward[i * width + j] + backward[(i + 1) * width + j + step] + u32::from(step > 0)
-                == backward[0]
-        };
-        let ends = |places: Vec<usize>| places.first().copied().zip(places.last().copied());
-        let same = |i: usize, j: usize| display[i].key == spoken[j].key;
-        let kept = |i| {
-            ends(
-                (0..spoken.len())
-                    .filter(|&j| same(i, j) && best(i, j, 1))
-                    .collect(),
-            )
-        };
-        let gap = |i| ends((0..width).filter(|&j| best(i, j, 0)).collect());
-        Some(Self {
-            rows: spoken.iter().map(|t| t.row).collect(),
-            kept: (0..n).map(kept).collect(),
-            gaps: (0..n).map(gap).collect(),
-        })
-    }
-
-    /// The first and last caption that display token `i` can come from.
-    fn rows(&self, i: usize) -> Option<(usize, usize)> {
-        let changed = self.gaps[i].map(|(first, end)| {
-            let run = |gaps: &mut dyn Iterator<Item = &Option<_>>| {
-                gaps.take_while(|gap| gap.is_some()).count()
-            };
-            let added = run(&mut self.gaps[..i].iter().rev()) + run(&mut self.gaps[i..].iter());
-            // Words that replace at least as many others take their place.
-            // Added ones can belong to the captions on either side.
-            if end - first >= added {
-                (first, end - 1)
+    let (n, m) = (display.len(), spoken.len());
+    let width = m + 1;
+    let size = (n + 1).checked_mul(width).filter(|n| *n <= LIMIT)?;
+    let last = m.checked_sub(1)?;
+    let same = |i: usize, j: usize| display[i].key == spoken[j].key;
+    let (mut before, mut after) = (vec![0; size], vec![0; size]);
+    for i in 0..n {
+        for j in 0..m {
+            before[(i + 1) * width + j + 1] = if same(i, j) {
+                before[i * width + j] + 1
             } else {
-                (first.saturating_sub(1), end.min(self.rows.len() - 1))
-            }
-        });
-        let all = [self.kept[i], changed].into_iter().flatten();
-        all.map(|(first, last)| (self.rows[first], self.rows[last]))
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                before[i * width + j + 1].max(before[(i + 1) * width + j])
+            };
+        }
     }
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            after[i * width + j] = if same(i, j) {
+                after[(i + 1) * width + j + 1] + 1
+            } else {
+                after[(i + 1) * width + j].max(after[i * width + j + 1])
+            };
+        }
+    }
+    let mut out = vec![(last, 0); n];
+    let mut widen = |i: usize, first: usize, last: usize| {
+        out[i] = (out[i].0.min(first), out[i].1.max(last));
+    };
+    // Kept words by how many are kept before them, counted from one between
+    // the two ends of the text. Any two in order from neighboring groups
+    // follow each other in some best alignment.
+    let most = after[0];
+    let mut kept = vec![Vec::new(); most + 2];
+    kept[0].push((0, 0));
+    kept[most + 1].push((n + 1, m + 1));
+    for i in 0..n {
+        for j in 0..m {
+            let rank = before[i * width + j];
+            if same(i, j) && rank + 1 + after[(i + 1) * width + j + 1] == most {
+                kept[rank + 1].push((i + 1, j + 1));
+                widen(i, j, j);
+            }
+        }
+    }
+    let mut work = 0;
+    for pair in kept.windows(2) {
+        for &(from, start) in &pair[0] {
+            for &(to, end) in &pair[1] {
+                work += 1;
+                if to > from && end > start {
+                    let (added, removed) = (to - 1 - from, end - 1 - start);
+                    // Words that replace at least as many others take their
+                    // place. Added ones can belong to either side.
+                    let (first, until) = if removed >= added {
+                        (start, end.saturating_sub(2))
+                    } else {
+                        (start.saturating_sub(1), last.min(end - 1))
+                    };
+                    (from..to - 1).for_each(|i| widen(i, first, until));
+                    work += added;
+                }
+                if work > LIMIT {
+                    return None;
+                }
+            }
+        }
+    }
+    let row = |j: usize| spoken[j].row;
+    Some(out.iter().map(|&(a, b)| (row(a), row(b))).collect())
 }
 
 /// The physical captions, first to last, that the words quoted from one caption
@@ -497,18 +495,20 @@ pub(in crate::desktop) fn quoted_from(
         .iter()
         .filter(|(_, whole)| partial || *whole)
         .flat_map(|(hit, _)| hit.iter().copied());
-    let keys = |tokens: &'_ [Token]| tokens.iter().map(|t| t.key.clone()).collect::<Vec<_>>();
-    let rows = if keys(&spoken) == keys(&display) {
-        hits.map(|i| Some((spoken[i].row, spoken[i].row)))
-            .collect::<Option<Vec<_>>>()
+    let places = if spoken
+        .iter()
+        .map(|t| &t.key)
+        .eq(display.iter().map(|t| &t.key))
+    {
+        Some(spoken.iter().map(|t| (t.row, t.row)).collect())
     } else {
-        Alignment::new(&spoken, &display)
-            .filter(|_| !spoken.is_empty())
-            .and_then(|places| hits.map(|i| places.rows(i)).collect())
+        origins(&spoken, &display)
     };
-    rows.into_iter()
-        .flatten()
-        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    places
+        .and_then(|places| {
+            hits.map(|i| places[i])
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        })
         .unwrap_or(whole_join)
 }
 

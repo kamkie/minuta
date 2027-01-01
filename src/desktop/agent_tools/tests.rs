@@ -4018,6 +4018,15 @@ fn edits_to_a_join_leave_the_other_words_in_place() {
         ),
         (1, 1)
     );
+    // Either I can be the one that stayed. One reading adds the answer.
+    let lines = [
+        "Please",
+        "Park that. Ask HR",
+        "I suppose that I can help",
+        "Fine",
+    ];
+    let text = "Please Park that. Ask HR. Maria will. I can help Fine";
+    assert_eq!(from(&lines, &[text, "", "", ""], 0, "Maria will"), (1, 2));
     // An added answer may be the later one moved up, or be new.
     let lines = ["Ask HR", "Maria will not"];
     let text = "Ask HR Maria will. Maria will not";
@@ -4093,6 +4102,66 @@ fn any_quote_from_any_join_maps_to_valid_captions() {
     assert!(exact > 1000, "{exact}");
 }
 
+/// Every way to match `shown` to `spoken` in order, as the matched pairs.
+fn matchings(shown: &[char], spoken: &[char], at: (usize, usize)) -> Vec<Vec<(usize, usize)>> {
+    let mut out = vec![Vec::new()];
+    for i in at.0..shown.len() {
+        for j in at.1..spoken.len() {
+            if shown[i] == spoken[j] {
+                for mut rest in matchings(shown, spoken, (i + 1, j + 1)) {
+                    rest.insert(0, (i, j));
+                    out.push(rest);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_changed_word_covers_every_best_explanation_of_the_edit() {
+    let from = super::transcript::quoted_from;
+    let mut seed = 11_u64;
+    let mut next = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..1000 {
+        // One word per caption, so each place among them counts.
+        let mut letters = |n: usize| (0..n).map(|_| ['a', 'b'][next(2)]).collect::<Vec<_>>();
+        let (spoken, mut shown) = (letters(5), letters(4));
+        let at = next(shown.len() + 1);
+        shown.insert(at, 'x');
+        let all = matchings(&shown, &spoken, (0, 0));
+        let most = all.iter().map(Vec::len).max().unwrap();
+        let (mut first, mut last) = (spoken.len(), 0);
+        for kept in all.iter().filter(|kept| kept.len() == most) {
+            let left = kept.iter().rev().find(|(i, _)| *i < at);
+            let right = kept.iter().find(|(i, _)| *i > at);
+            let (from, start) = left.map_or((0, 0), |(i, j)| (i + 1, j + 1));
+            let (to, end) = right.copied().unwrap_or((shown.len(), spoken.len()));
+            let replaced = end - start >= to - from;
+            let (a, b) = if replaced {
+                (start, end - 1)
+            } else {
+                (start.saturating_sub(1), end.min(spoken.len() - 1))
+            };
+            (first, last) = (first.min(a), last.max(b));
+        }
+        let lines = spoken.iter().map(char::to_string).collect::<Vec<_>>();
+        let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        let text = shown
+            .iter()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = from(&lines, &[&text, "", "", "", ""], 0, "x");
+        assert_eq!(rows, (first, last), "{lines:?} {text}");
+    }
+}
+
 #[test]
 fn corrections_around_an_answer_keep_its_order() {
     for (lines, edits, cited, accepted) in [
@@ -4107,6 +4176,18 @@ fn corrections_around_an_answer_keep_its_order() {
         (
             ["Please", "Park that. Ask HR", "Next topic", "Fine"],
             &[("HR", "HR. Maria will")],
+            "Maria will",
+            false,
+        ),
+        // Also when a repeated word lets them pass for a replacement.
+        (
+            [
+                "Please",
+                "Park that. Ask HR",
+                "I suppose that I can help",
+                "Fine",
+            ],
+            &[("HR I suppose that", "HR. Maria will.")],
             "Maria will",
             false,
         ),
