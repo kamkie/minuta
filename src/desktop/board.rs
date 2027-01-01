@@ -72,8 +72,8 @@ fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
 
 pub(super) struct Ambiguous;
 
-// An ambiguous reference must not fall through to a weaker match or insert
-// a new entry. Independent actions can have identical text after Undo.
+// Independent actions can have identical text after Undo. Only competing
+// actions require an explicit ID. Other facts keep their first text match.
 pub(super) fn target(
     rows: &[Highlight],
     id: &str,
@@ -85,29 +85,30 @@ pub(super) fn target(
     {
         return Ok(Some(i));
     }
-    fn unique(mut matches: impl Iterator<Item = usize>) -> Result<Option<usize>, Ambiguous> {
-        let first = matches.next();
-        if matches.next().is_some() {
-            Err(Ambiguous)
-        } else {
-            Ok(first)
+    fn select(
+        rows: &[Highlight],
+        matches: impl Fn(&Highlight) -> bool,
+    ) -> Result<Option<usize>, Ambiguous> {
+        let mut first = None;
+        let mut saw_action = false;
+        for (i, row) in rows.iter().enumerate().filter(|(_, h)| matches(h)) {
+            first.get_or_insert(i);
+            if row.kind == super::store::Kind::Action {
+                if saw_action {
+                    return Err(Ambiguous);
+                }
+                saw_action = true;
+            }
         }
+        Ok(first)
     }
     if !replaces.is_empty()
-        && let Some(i) = unique(
-            rows.iter()
-                .enumerate()
-                .filter_map(|(i, h)| (h.text == replaces).then_some(i)),
-        )?
+        && let Some(i) = select(rows, |h| h.text == replaces)?
     {
         return Ok(Some(i));
     }
     let key = hint_key(text);
-    unique(
-        rows.iter()
-            .enumerate()
-            .filter_map(|(i, h)| (hint_key(&h.text) == key).then_some(i)),
-    )
+    select(rows, |h| hint_key(&h.text) == key)
 }
 
 pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {

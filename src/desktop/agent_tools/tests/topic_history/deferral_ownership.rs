@@ -102,6 +102,58 @@ fn settle(a: &str) -> Value {
         "gaps":[],"turn_id":5,"quote":RESULT})
 }
 
+fn duplicate_observations(change: Value) -> (Live, String) {
+    let (mut live, a, b) = fixture();
+    live.fact(&a, 2, "Insured?", OTHER);
+    live.fact(&b, 4, "Nobody is available.", OTHER);
+    merge_topics(&mut live, &a, &b);
+    assert_eq!(
+        live.topic(&b)
+            .related
+            .iter()
+            .filter(|h| h.text == OTHER)
+            .count(),
+        2
+    );
+    let mut fact =
+        json!({"id":b,"turn_id":6,"quote":"Policy renewed.","text":OTHER,"kind":"observation"});
+    fact.as_object_mut()
+        .unwrap()
+        .extend(change.as_object().unwrap().clone());
+    delta(&mut live, json!([fact]), false);
+    reload_and_export(&mut live);
+    (live, b)
+}
+
+#[test]
+fn merged_duplicate_observations_allow_text_replacement() {
+    let (live, b) =
+        duplicate_observations(json!({"text":"Insurance is renewed.","replaces":OTHER}));
+    assert!(
+        live.topic(&b)
+            .related
+            .iter()
+            .any(|h| h.turn_id == 6 && h.text == "Insurance is renewed.")
+    );
+}
+
+#[test]
+fn merged_duplicate_observations_refresh_one_citation() {
+    let (live, b) = duplicate_observations(json!({}));
+    let rows = &live.topic(&b).related;
+    assert_eq!(rows.iter().filter(|h| h.text == OTHER).count(), 2);
+    assert!(rows.iter().any(|h| h.turn_id == 6 && h.text == OTHER));
+}
+
+#[test]
+fn merged_duplicate_observations_allow_a_named_action() {
+    let (live, b) = duplicate_observations(json!({"kind":"action","owner":"Helen"}));
+    assert!(live.topic(&b).related.iter().any(|h| h.turn_id == 6
+        && h.kind == crate::store::Kind::Action
+        && h.text == OTHER
+        && h.owner == "Helen"));
+}
+
 #[test]
 fn combined_and_separate_changes_preserve_foreign_entries() {
     for separate in [false, true] {
