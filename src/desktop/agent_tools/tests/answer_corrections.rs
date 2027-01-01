@@ -658,6 +658,146 @@ fn a_tight_gap_does_not_discard_an_independent_name_edit() {
 }
 
 #[test]
+fn a_new_chair_count_cannot_borrow_the_following_stool_count() {
+    check_neighboring_counts(
+        "chairs chairs 60 stools from Ben on Friday for Sue.",
+        "chairs 60 stools from Ben",
+        "from Ben",
+        "order exactly 60 chairs",
+        "order exactly 60 chairs from Ben on Friday for Sue Smith.",
+    );
+}
+
+#[test]
+fn a_new_chair_count_cannot_borrow_the_preceding_stool_count() {
+    check_neighboring_counts(
+        "Sue ordered from Ben 60 stools chairs chairs.",
+        "from Ben 60 stools chairs",
+        "from Ben",
+        "60 chairs by Friday",
+        "Sue Smith ordered from Ben 60 chairs by Friday.",
+    );
+}
+
+fn check_neighboring_counts(raw: &str, heard: &str, kept: &str, order: &str, visible: &str) {
+    let mut live = meeting(raw);
+    for (from, to) in [("Sue", "Sue Smith"), (heard, kept), ("chairs", order)] {
+        assert_eq!(edit(&mut live, from, to)["status"], "ok");
+    }
+    assert_eq!(live.rows[1].visible(), visible);
+    check_ambiguous_across_reload(&mut live, "60");
+    check_reloaded_answer(&mut live, "60 stools", "60 stools");
+    check_reloaded_answer(&mut live, "Sue Smith", "Sue");
+    check_reloaded_answer(&mut live, "from Ben", "from Ben");
+    assert_eq!(edit(&mut live, "Sue Smith", "Sue Jones")["status"], "ok");
+    check_reloaded_answer(&mut live, "Sue Jones", "Sue");
+    let reply = live.board(json!([answer("60")]));
+    assert_eq!(reply["results"][0]["code"], "ambiguous_quote", "{reply}");
+}
+
+#[test]
+fn neighboring_edits_keep_their_own_chair_source() {
+    check_neighboring_sources("50 chairs", "15 chairs");
+}
+
+#[test]
+fn neighboring_edits_keep_their_own_table_source() {
+    check_neighboring_sources("60 tables", "15 tables");
+}
+
+fn check_neighboring_sources(quote: &str, original: &str) {
+    for (heard, likely, remaining) in [
+        ("15 chairs and", "50 chairs and", "60"),
+        ("chairs and 15", "chairs and 60", "50"),
+    ] {
+        let mut live = meeting("15 chairs and 15 tables on Friday for Ben.");
+        for (from, to) in [("Ben", "Beth"), (heard, likely), ("15", remaining)] {
+            assert_eq!(edit(&mut live, from, to)["status"], "ok");
+        }
+        check_answer_through_join(&mut live, quote, original);
+        check_reloaded_answer(&mut live, "for Beth", "for Ben");
+    }
+}
+
+#[test]
+fn matching_neighbors_cannot_move_a_count_between_spaceless_phrases() {
+    check_moved_count("已经有八十把椅子还缺六十把凳子他们还要二十四把木椅");
+}
+
+#[test]
+fn tied_alignments_cannot_move_a_count_between_spaceless_phrases() {
+    check_moved_count("有八十把椅子还缺六十把凳子他们还要二十四把木椅");
+}
+
+fn check_moved_count(shown: &str) {
+    let raw = "还缺六十把椅子他们说要二十四把凳子还要五把木椅";
+    for (heard, likely) in [(raw, shown), (shown, raw)] {
+        let mut live = meeting(heard);
+        assert_eq!(edit(&mut live, heard, likely)["status"], "ok");
+        check_ambiguous_across_reload(&mut live, "六十");
+    }
+}
+
+#[test]
+fn legacy_deletion_preserves_evidence_outside_every_possible_edit() {
+    check_legacy_repetition("15");
+}
+
+#[test]
+fn legacy_insertion_preserves_evidence_outside_every_possible_edit() {
+    check_legacy_repetition("15 and 15 and 15");
+}
+
+fn check_legacy_repetition(likely: &str) {
+    let raw = "Need 15 and 15 and 15 chairs, 60 stools.";
+    let heard = "15 and 15";
+    let mut live = meeting(&raw.replacen(heard, likely, 1));
+    let row = &mut live.rows[1];
+    row.raw_text = raw.into();
+    row.correction = Some(Correction {
+        heard: heard.into(),
+        likely: likely.into(),
+        source: "memory".into(),
+        confidence: 1.,
+        reason: "Audio".into(),
+        vocabulary: false,
+    });
+    for quote in ["15", "Need 15", "15 chairs"] {
+        check_ambiguous_across_reload(&mut live, quote);
+    }
+    check_stool_source(&mut live);
+    let reply = live.board(json!([answer("Need")]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+}
+
+#[test]
+fn a_shared_suffix_cannot_hide_a_shortened_spaceless_number() {
+    let mut live = meeting("我们需要十五把椅子。");
+    assert_eq!(
+        edit(&mut live, "我们需要十五把椅子", "我们需要五把椅子")["status"],
+        "ok"
+    );
+    check_ambiguous_across_reload(&mut live, "五把椅子");
+    check_reloaded_answer(&mut live, "椅子", "椅子");
+}
+
+#[test]
+fn a_shared_prefix_cannot_hide_a_shortened_spaceless_number() {
+    let mut live = meeting("椅子五十把");
+    assert_eq!(edit(&mut live, "椅子五十把", "椅子五把")["status"], "ok");
+    check_ambiguous_across_reload(&mut live, "椅子五");
+    check_reloaded_answer(&mut live, "椅子", "椅子");
+}
+
+#[test]
+fn a_shortened_digit_sequence_still_requires_a_complete_original_number() {
+    let mut live = meeting("115 chairs");
+    assert_eq!(edit(&mut live, "115 chairs", "15 chairs")["status"], "ok");
+    check_ambiguous_across_reload(&mut live, "15 chairs");
+    check_reloaded_answer(&mut live, "chairs", "chairs");
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (

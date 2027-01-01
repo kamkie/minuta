@@ -1,5 +1,5 @@
-//! Physical byte ranges for accepted caption corrections. Each component
-//! maps one unique original span to its position in the saved display.
+//! Physical byte ranges for accepted caption corrections. The ordered
+//! components must identify a single mapping from original to display.
 use super::{TranscriptTurn, agent_tools, unique};
 use crate::store::Correction;
 use std::ops::Range;
@@ -30,12 +30,11 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
     let (mut original, mut display) = (0, 0);
     let mut spans = Vec::with_capacity(edits.len());
     for edit in edits {
-        let at = raw.find(&edit.heard)?;
-        let gap = raw.get(original..at)?;
+        let at = original + raw[original..].find(&edit.heard)?;
+        let gap = &raw[original..at];
         let start = display + gap.len();
         if edit.heard.trim().is_empty()
             || edit.likely.trim().is_empty()
-            || raw.rfind(&edit.heard)? != at
             || shown.get(display..start)? != gap
             || !shown.get(start..)?.starts_with(&edit.likely)
         {
@@ -48,6 +47,16 @@ fn spans(row: &TranscriptTurn) -> Option<Vec<Span<'_>>> {
             shown: start..display,
             edit,
         });
+    }
+    // The forward scan found the earliest non-overlapping placements.
+    // Check the latest ones too. A repeated word is safe only when the
+    // other components force its position in both scans.
+    let mut limit = raw.len();
+    for span in spans.iter().rev() {
+        if raw[..limit].rfind(&span.edit.heard)? != span.raw.start {
+            return None;
+        }
+        limit = span.raw.start;
     }
     (raw[original..] == shown[display..]).then_some(spans)
 }
@@ -150,7 +159,7 @@ pub(in crate::desktop) fn compose_edits(
     let start = row.display_text.find(&edit.heard)?;
     let end = start + edit.heard.len();
     let first = spans.partition_point(|s| s.shown.end <= start);
-    let mut after = spans.partition_point(|s| s.shown.start < end);
+    let after = spans.partition_point(|s| s.shown.start < end);
     let overlaps = &spans[first..after];
     let left = overlaps.first().map_or(start, |s| start.min(s.shown.start));
     let right = overlaps.last().map_or(end, |s| end.max(s.shown.end));
@@ -168,23 +177,9 @@ pub(in crate::desktop) fn compose_edits(
         let hi = spans[after..]
             .first()
             .map_or(row.raw_text.len(), |s| s.raw.start);
-        let range = if let Some(range) = distinguish(&row.raw_text, a..b, lo..hi) {
-            range
-        } else {
-            // A tight gap cannot distinguish this occurrence on its own.
-            // Absorb just the nearer unique component and retain all others.
-            let prev = spans[..first].last();
-            let next = spans.get(after);
-            if let Some(prev) = prev
-                && next.is_none_or(|next| a - prev.raw.start <= next.raw.end - b)
-            {
-                parts.pop();
-                prev.raw.start..b
-            } else {
-                after += 1;
-                a..next?.raw.end
-            }
-        };
+        // A tight gap may need the neighboring edits to locate it. Keep
+        // those edits separate so their words cannot move between sources.
+        let range = distinguish(&row.raw_text, a..b, lo..hi).unwrap_or(a..b);
         let from = translate(range.start, &spans, false)?;
         let to = translate(range.end, &spans, false)? - edit.heard.len() + edit.likely.len();
         parts.push(Correction {
@@ -200,7 +195,7 @@ pub(in crate::desktop) fn compose_edits(
         let first = &parts.first()?.heard;
         let last = &parts.last()?.heard;
         let start = row.raw_text.find(first)?;
-        let end = row.raw_text.find(last)? + last.len();
+        let end = row.raw_text.rfind(last)? + last.len();
         let tail = row.raw_text.len() - end;
         let likely = display.get(start..display.len().checked_sub(tail)?)?;
         combined.heard = row.raw_text.get(start..end)?.into();
@@ -209,9 +204,9 @@ pub(in crate::desktop) fn compose_edits(
     Some(parts)
 }
 
-// Remove the shared excerpt before aligning the surrounding text. Otherwise
-// a long moved phrase can dominate the alignment. The cut must have exactly
-// one best position in the other reading, even among tied edit paths.
+// Each alignment crosses this cut somewhere. Summing the cost on either
+// side gives the best alignment through each possible position. All optimal
+// alignments must agree on the requested position.
 fn unique_cut(before: &str, after: &str, left: &str, right: &str) -> bool {
     use crate::desktop::conversation::prefix_distances;
     let mut other = left.chars().chain(right.chars()).collect::<Vec<_>>();
@@ -270,47 +265,65 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
         if !unique(&edit.heard, text) || !unique(&edit.likely, text) {
             return false;
         }
-        // A shared edge already fixes the location. For an interior passage
-        // in a spaceless run, check both adjacent letters and both mappings.
+        // Even a shared prefix or suffix can stop inside a longer number
+        // in a spaceless script. Check the attached letters at both ends.
+        let preceding = |s: &str| s.chars().next_back().filter(|c| c.is_alphanumeric());
+        let following = |s: &str| s.chars().next().filter(|c| c.is_alphanumeric());
+        let (prev, next) = (preceding(left), following(right));
+        if preceding(before) != prev || following(after) != next {
+            return false;
+        }
         before == left
             || after == right
-            || (left
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() && before.ends_with(c))
-                && right
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() && after.starts_with(c))
+            || (prev.is_some()
+                && next.is_some()
                 && edit.heard.chars().count() <= 600
                 && edit.likely.chars().count() <= 600
+                // Removing the excerpt prevents a long moved phrase from
+                // dominating the alignment. Then require both ends to agree
+                // in the complete readings too, even with repeated neighbors.
                 && unique_cut(before, after, left, right)
-                && unique_cut(left, right, before, after))
+                && unique_cut(left, right, before, after)
+                && unique_cut(before, &edit.heard[at..], left, &edit.likely[start..])
+                && unique_cut(&edit.heard[..at + text.len()], after, &edit.likely[..end], right))
     })
+}
+
+// A legacy correction may have matched overlapping copies. An insertion
+// or deletion can replay identically at more than one of those positions.
+// Only evidence outside every such placement is independent of the edit.
+fn outside_legacy_edit(row: &TranscriptTurn, edit: &Correction, quote: &str) -> bool {
+    let raw = &row.raw_text;
+    let shown = &row.display_text;
+    if !unique(raw, quote) || !unique(shown, quote) || edit.heard.trim().is_empty() {
+        return false;
+    }
+    let mut placements = raw.char_indices().filter_map(|(at, _)| {
+        let tail = raw[at..].strip_prefix(&edit.heard)?;
+        let replacement = shown.strip_prefix(&raw[..at])?.strip_suffix(tail)?;
+        (replacement == edit.likely).then_some(at..at + edit.heard.len())
+    });
+    let Some(first) = placements.next() else {
+        return false;
+    };
+    let end = placements.next_back().map_or(first.end, |last| last.end);
+    raw[..first.start].contains(quote) || raw[end..].contains(quote)
 }
 
 /// Check every occurrence, including overlapping copies within a numeral.
 pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
+    let Some(edit) = row.correction.as_ref() else {
+        return false;
+    };
     if quote.is_empty()
         || row.manual_edit.is_some()
         || row.resegment.is_some()
-        || row
-            .correction
-            .as_ref()
-            .is_none_or(|edit| edit.source != "memory")
+        || edit.source != "memory"
     {
         return false;
     }
     let Some(spans) = spans(row) else {
-        // An older edit may have matched overlapping copies. Without a
-        // verified replay, trust only an unambiguous original excerpt in
-        // unchanged whole words outside the disputed range.
-        let raw = &row.raw_text;
-        let shown = &row.display_text;
-        let (prefix, suffix) = context(raw, shown);
-        return !unique(raw, quote)
-            || !unique(shown, quote)
-            || !(raw[..prefix].contains(quote) || raw[raw.len() - suffix..].contains(quote));
+        return !outside_legacy_edit(row, edit, quote);
     };
     spans.iter().any(|span| {
         row.display_text
