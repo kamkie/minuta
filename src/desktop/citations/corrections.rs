@@ -289,28 +289,41 @@ fn shared_words(span: &Span<'_>, quote: Range<usize>) -> bool {
     })
 }
 
+// A legacy correction may have matched overlapping copies. An insertion
+// or deletion can replay identically at more than one of those positions.
+// Only evidence outside every such placement is independent of the edit.
+fn outside_legacy_edit(row: &TranscriptTurn, edit: &Correction, quote: &str) -> bool {
+    let raw = &row.raw_text;
+    let shown = &row.display_text;
+    if !unique(raw, quote) || !unique(shown, quote) || edit.heard.trim().is_empty() {
+        return false;
+    }
+    let mut placements = raw.char_indices().filter_map(|(at, _)| {
+        let tail = raw[at..].strip_prefix(&edit.heard)?;
+        let replacement = shown.strip_prefix(&raw[..at])?.strip_suffix(tail)?;
+        (replacement == edit.likely).then_some(at..at + edit.heard.len())
+    });
+    let Some(first) = placements.next() else {
+        return false;
+    };
+    let end = placements.next_back().map_or(first.end, |last| last.end);
+    raw[..first.start].contains(quote) || raw[end..].contains(quote)
+}
+
 /// Check every occurrence, including overlapping copies within a numeral.
 pub(in crate::desktop) fn answer_moved(row: &TranscriptTurn, quote: &str) -> bool {
+    let Some(edit) = row.correction.as_ref() else {
+        return false;
+    };
     if quote.is_empty()
         || row.manual_edit.is_some()
         || row.resegment.is_some()
-        || row
-            .correction
-            .as_ref()
-            .is_none_or(|edit| edit.source != "memory")
+        || edit.source != "memory"
     {
         return false;
     }
     let Some(spans) = spans(row) else {
-        // An older edit may have matched overlapping copies. Without a
-        // verified replay, trust only an unambiguous original excerpt in
-        // unchanged whole words outside the disputed range.
-        let raw = &row.raw_text;
-        let shown = &row.display_text;
-        let (prefix, suffix) = context(raw, shown);
-        return !unique(raw, quote)
-            || !unique(shown, quote)
-            || !(raw[..prefix].contains(quote) || raw[raw.len() - suffix..].contains(quote));
+        return !outside_legacy_edit(row, edit, quote);
     };
     spans.iter().any(|span| {
         row.display_text

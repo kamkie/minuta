@@ -739,6 +739,38 @@ fn check_moved_count(shown: &str) {
 }
 
 #[test]
+fn legacy_deletion_preserves_evidence_outside_every_possible_edit() {
+    check_legacy_repetition("15");
+}
+
+#[test]
+fn legacy_insertion_preserves_evidence_outside_every_possible_edit() {
+    check_legacy_repetition("15 and 15 and 15");
+}
+
+fn check_legacy_repetition(likely: &str) {
+    let raw = "Need 15 and 15 and 15 chairs, 60 stools.";
+    let heard = "15 and 15";
+    let mut live = meeting(&raw.replacen(heard, likely, 1));
+    let row = &mut live.rows[1];
+    row.raw_text = raw.into();
+    row.correction = Some(Correction {
+        heard: heard.into(),
+        likely: likely.into(),
+        source: "memory".into(),
+        confidence: 1.,
+        reason: "Audio".into(),
+        vocabulary: false,
+    });
+    for quote in ["15", "Need 15", "15 chairs"] {
+        check_ambiguous_across_reload(&mut live, quote);
+    }
+    check_stool_source(&mut live);
+    let reply = live.board(json!([answer("Need")]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+}
+
+#[test]
 fn a_correction_needs_an_unambiguous_complete_span() {
     for (raw, heard, likely, quote, edit_error, answer_error) in [
         (
