@@ -92,7 +92,7 @@ fn bounded_windows_stop_at_edits_gaps_exclusions_and_other_sources() {
     let dir = tempfile::tempdir().unwrap();
     let (mut c, archive) = fixture(dir.path(), 26);
     assert_eq!(windows(&archive, &c), [0..6, 6..12, 12..18, 18..24]);
-    for case in 0..7 {
+    for case in 0..8 {
         let mut a = archive.clone();
         let t = &mut a.sheet.turns[4];
         match case {
@@ -102,6 +102,7 @@ fn bounded_windows_stop_at_edits_gaps_exclusions_and_other_sources() {
             3 => t.source = 0,
             4 => t.start += 50,
             5 => t.filtered = Some("excluded".into()),
+            6 => t.live_checked = true,
             _ => t.manual = true,
         }
         assert_eq!(windows(&a, &c)[..2], [0..4, 5..11]);

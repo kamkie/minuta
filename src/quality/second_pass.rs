@@ -25,6 +25,7 @@ fn eligible(t: &Turn, c: &Captions, file: &str) -> bool {
         || t.private_audio
         || t.filtered.is_some()
         || t.estimated
+        || t.live_checked
         || t.repaired
         || row.private_audio
         || row.speaker_locked
@@ -130,7 +131,6 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
         if t.text() != text {
             t.apply_repair(text.clone());
         }
-        t.live_checked = false;
         let mut parts = Vec::new();
         let mut start = range.start;
         for i in range.clone() {
