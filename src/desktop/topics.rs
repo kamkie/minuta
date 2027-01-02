@@ -13,8 +13,38 @@ fn jump(row: &store::TranscriptTurn, span: Option<store::TurnSpan>) -> A {
 struct Proof<'a> {
     scope: String,
     quotes: Vec<&'a str>,
-    revisions: Vec<&'a str>,
+    earlier: Vec<Earlier<'a>>,
     facts: Vec<&'a str>,
+}
+
+/// A reading that later evidence replaced, with the words it came from.
+#[derive(PartialEq)]
+struct Earlier<'a> {
+    text: String,
+    quote: &'a str,
+}
+
+impl<'a> Earlier<'a> {
+    fn new(h: &'a store::Highlight) -> Self {
+        Self {
+            text: [&h.text, &h.owner, &h.deadline]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            quote: &h.quote,
+        }
+    }
+
+    fn label(&self, reveal: bool) -> String {
+        let label = format!("{} · {}", t("Earlier version"), self.text);
+        if reveal && !self.quote.is_empty() {
+            format!("{label}\n“{}”", self.quote)
+        } else {
+            label
+        }
+    }
 }
 
 // Keep the original indices for transcript jump controls, even when some
@@ -815,18 +845,6 @@ impl Desktop {
                 })
                 .or((item.questions.is_empty() && !item.detail.is_empty())
                     .then_some(item.detail.as_str()))
-                .or_else(|| {
-                    // Legacy boards without a timeline need their original rows.
-                    item.fields.get("timeline")?.as_array()?.first()?;
-                    item.related
-                        .iter()
-                        .rev()
-                        .find(|h| {
-                            h.kind == store::Kind::Observation
-                                && !conversation::duplicates_note(&h.text, &manual)
-                        })
-                        .map(|h| h.text.as_str())
-                })
                 .unwrap_or_default();
             let mut shown = vec![hint_key(&item.title)];
             let open = conversation::open(item);
@@ -989,7 +1007,14 @@ impl Desktop {
                 && !shown.contains(&hint_key(summary))
                 && summary != gaps.join(" · ")
             {
-                details = details.child(div().line_height(px(20.)).child(summary.to_owned()));
+                details = details.child(
+                    div()
+                        .id(("topic-summary", n))
+                        .aria_label(summary.to_owned())
+                        .test_support()
+                        .line_height(px(20.))
+                        .child(summary.to_owned()),
+                );
                 shown.push(hint_key(summary));
             }
             for gap in gaps {
@@ -1005,7 +1030,7 @@ impl Desktop {
             // contribute to several visible captions and vice versa.
             let mut proofs = BTreeMap::new();
             let mut legacy = vec![];
-            let mut unlinked_revisions = BTreeMap::<&str, Vec<&str>>::new();
+            let mut unlinked_earlier = BTreeMap::<&str, Vec<Earlier>>::new();
             let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
                 if let Some(index) = sources.resolve(fact.turn_id, &fact.quote) {
@@ -1018,6 +1043,26 @@ impl Desktop {
                     proof.facts.push(&fact.text);
                 } else if !legacy.contains(&fact.quote.as_str()) {
                     legacy.push(fact.quote.as_str());
+                }
+                // An earlier reading stays at the caption it came from.
+                for old in &fact.superseded {
+                    if let Some(index) = sources.resolve(old.turn_id, &old.quote) {
+                        let span = sources.span(index, old.turn_id, &old.quote);
+                        let proof = proofs.entry((index, span)).or_insert_with(|| Proof {
+                            scope: format!("topic-{n}/earlier-{}-{i}/", old.turn_id),
+                            ..Default::default()
+                        });
+                        proof.quotes.push(&old.quote);
+                        proof.earlier.push(Earlier::new(old));
+                    } else {
+                        if !legacy.contains(&old.quote.as_str()) {
+                            legacy.push(&old.quote);
+                        }
+                        unlinked_earlier
+                            .entry(&old.quote)
+                            .or_default()
+                            .push(Earlier::new(old));
+                    }
                 }
                 if conversation::duplicates_note(&fact.text, &manual)
                     || shown.contains(&hint_key(&fact.text))
@@ -1033,6 +1078,7 @@ impl Desktop {
                 shown.push(hint_key(&fact.text));
                 let fact_row = row()
                     .id(format!("topic-fact-{n}-{i}"))
+                    .aria_label(fact.text.clone())
                     .test_support()
                     .gap_1()
                     .items_start()
@@ -1108,7 +1154,7 @@ impl Desktop {
             }
             details = details.child(self.topic_opportunities(&sources, &key, expanded, open, cx));
             for (i, r, quote) in history_sources(item) {
-                let revisions = if let Some(index) = sources.proof(r) {
+                let earlier = if let Some(index) = sources.proof(r) {
                     let proof = proofs
                         .entry((index, sources.proof_span(index, r)))
                         .or_insert_with(|| Proof {
@@ -1116,15 +1162,21 @@ impl Desktop {
                             ..Default::default()
                         });
                     proof.quotes.push(quote);
-                    &mut proof.revisions
+                    &mut proof.earlier
                 } else {
                     if !legacy.contains(&quote) {
                         legacy.push(quote);
                     }
-                    unlinked_revisions.entry(quote).or_default()
+                    unlinked_earlier.entry(quote).or_default()
                 };
-                if let Some(previous) = r["revisions"].as_array() {
-                    revisions.extend(previous.iter().filter_map(Value::as_str));
+                // Older meetings list the replaced wording on its quote.
+                let revisions = r["revisions"].as_array().into_iter().flatten();
+                for text in revisions.filter_map(Value::as_str) {
+                    let text = text.to_owned();
+                    let old = Earlier { text, quote };
+                    if !earlier.contains(&old) {
+                        earlier.push(old);
+                    }
                 }
             }
             if !item.quote.is_empty()
@@ -1186,17 +1238,36 @@ impl Desktop {
                         };
                         let reveal = self.session.expanded_quotes.contains(&(scope.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
-                        let mut facts = proof.revisions;
+                        let mut facts = Vec::new();
                         for fact in proof.facts {
                             if !facts.contains(&fact) {
                                 facts.push(fact);
                             }
                         }
-                        let line = if facts.is_empty() {
-                            speaker.to_owned()
-                        } else {
-                            facts.join(" · ")
-                        };
+                        let mut account = column().pt_1().flex_1().min_w_0().whitespace_normal();
+                        if !facts.is_empty() || proof.earlier.is_empty() {
+                            let line = if facts.is_empty() {
+                                speaker.to_owned()
+                            } else {
+                                facts.join(" · ")
+                            };
+                            account = account.child(
+                                self.small(line.clone())
+                                    .id(format!("topic-{n}/current-{id}"))
+                                    .aria_label(line)
+                                    .test_support(),
+                            );
+                        }
+                        for (i, old) in proof.earlier.iter().enumerate() {
+                            let label = old.label(reveal);
+                            account = account.child(
+                                self.small(label.clone())
+                                    .id(format!("topic-{n}/earlier-{id}-{i}"))
+                                    .aria_label(label)
+                                    .test_support()
+                                    .text_color(c.muted_foreground),
+                            );
+                        }
                         let toggle = self
                             .control(
                                 A::TopicQuote(scope.clone(), id),
@@ -1217,13 +1288,7 @@ impl Desktop {
                                 .items_start()
                                 .gap_1()
                                 .child(toggle)
-                                .child(
-                                    self.small(line)
-                                        .pt_1()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .whitespace_normal(),
-                                )
+                                .child(account)
                                 .child(
                                     self.control_in(
                                         &proof.scope,
@@ -1258,10 +1323,13 @@ impl Desktop {
                         }
                     }
                     for (i, quote) in legacy.into_iter().enumerate() {
-                        if let Some(revisions) =
-                            unlinked_revisions.get(quote).filter(|r| !r.is_empty())
+                        if let Some(earlier) = unlinked_earlier.get(quote).filter(|r| !r.is_empty())
                         {
-                            let text = revisions.join(" · ");
+                            let text = earlier
+                                .iter()
+                                .map(|old| old.label(false))
+                                .collect::<Vec<_>>()
+                                .join("\n");
                             log = log.child(
                                 self.small(text.clone())
                                     .id(format!("topic-{n}/revisions-{i}"))

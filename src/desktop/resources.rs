@@ -823,6 +823,7 @@ pub(super) fn t(key: &str) -> &str {
         "Partial" => "Częściowo",
         "Still open" => "Do wyjaśnienia",
         "Discussion history" => "Historia dyskusji",
+        "Earlier version" => "Poprzednia wersja",
         "Hide history" => "Ukryj historię",
         "Pause timers" => "Wstrzymaj odliczanie",
         "Resume timers" => "Wznów odliczanie",

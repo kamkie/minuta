@@ -16,7 +16,7 @@ use crate::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     hash::Hasher,
 };
 
@@ -574,15 +574,19 @@ impl Engine {
         // A structured update cannot wait for new IDs. It names a new item with
         // ref and uses that name in later operations.
         let mut refs = board::Refs::default();
+        let mut rewritten = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
         let results = self.batch(args, self.board.rev, |engine, base, mut op: Value| {
-            refs.resolve(&mut op)?;
+            refs.resolve(&mut op, &current)?;
             engine.anchor_answer(m, &mut op, "answer_turn_id", "answer_quote");
             let name = op["ref"].as_str().map(str::to_owned);
             if let Some(name) = &name {
                 refs.reserve(name, &current)?;
             }
+            let adds = op["op"] == "add_fact";
             let op = board::BoardOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
+            let summarizes = op.summarizes();
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
             let mut undo = None;
@@ -606,23 +610,67 @@ impl Engine {
                 }
             }
             out.undo_status.extend(undo);
+            if adds {
+                replaced.extend(conversation::replaced_facts(&current.topics, &next.topics));
+            }
             current = next;
+            if summarizes
+                && result["existing"] != true
+                && let Some(id) = result["topic_id"].as_str()
+            {
+                rewritten.insert(id.to_owned());
+            }
             if let Some(name) = name {
-                let id = result["question_id"]
-                    .as_str()
-                    .or(result["topic_id"].as_str());
-                if let Some(id) = id {
+                let id = |key: &str| result[key].as_str();
+                if let (Some(topic), Some(entry)) = (id("topic_id"), id("entry_id")) {
+                    refs.name_fact(&name, topic, entry);
+                } else if let Some(id) = id("question_id").or(id("topic_id")) {
                     refs.name(&name, id);
                 }
                 result["ref"] = json!(name);
             }
             Ok(result)
         });
-        let results = match results {
+        let mut results = match results {
             Ok(results) => results,
             Err(reply) => return reply,
         };
         self.refs = refs;
+        // The order of operations in one call does not matter. A summary that
+        // changed after this batch was prepared is newer than the batch.
+        let base = args["base_rev"].as_u64().unwrap_or_default();
+        let mut retired = BTreeSet::new();
+        for topic in &mut current.topics {
+            let id = topic_key(topic);
+            if replaced.contains(&id)
+                && !rewritten.contains(&id)
+                && self.board.fresh(&board::summary_item(&id), base).is_ok()
+                && topic.fields.remove("summary").is_some()
+            {
+                retired.insert(id);
+            }
+        }
+        for row in results
+            .iter_mut()
+            .filter(|r| r["status"] == json!(Status::Ok))
+        {
+            let Some(id) = row["topic_id"].as_str() else {
+                continue;
+            };
+            if row["op"] == "add_fact" && retired.contains(id) {
+                row["summary"] = json!("removed");
+            } else if (row["op"] == "update_question"
+                || row["op"] == "add_fact" && replaced.contains(id))
+                && !rewritten.contains(id)
+                && current
+                    .topics
+                    .iter()
+                    .any(|t| topic_key(t) == id && t.fields.contains_key("summary"))
+            {
+                // Only the agent can tell if this summary still holds.
+                row["summary"] = json!("unchanged");
+            }
+        }
         if accepted(&results) > 0 {
             *m.topics = current;
             // Cards follow their topic across a merge.
@@ -773,7 +821,7 @@ impl Engine {
         }
         for mut op in prefix["hint_ops"].as_array().into_iter().flatten().cloned() {
             if op["op"] == "show"
-                && self.refs.resolve(&mut op).is_ok()
+                && self.refs.resolve(&mut op, m.topics).is_ok()
                 && let Ok(op) = cues::HintOp::deserialize(op)
             {
                 let _ = cues::apply(m, &self.hints, self.hints.rev, op, true);
@@ -783,7 +831,7 @@ impl Engine {
 
     fn hint(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
         let results = self.batch(args, self.hints.rev, |engine, base, mut op: Value| {
-            engine.refs.resolve(&mut op)?;
+            engine.refs.resolve(&mut op, m.topics)?;
             engine.anchor_answer(m, &mut op, "turn_id", "quote");
             let op = cues::HintOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;

@@ -97,24 +97,6 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
     }
     if let Some(index) = target {
         let old = &mut rows[index];
-        if old.text != h.text
-            && let Some(previous) = topic
-                .fields
-                .get_mut("timeline")
-                .and_then(Value::as_array_mut)
-                .and_then(|rows| {
-                    rows.iter_mut()
-                        .find(|v| v["turn_id"] == old.turn_id && v["quote"] == old.quote)
-                })
-        {
-            if !previous["revisions"].is_array() {
-                previous["revisions"] = json!([]);
-            }
-            previous["revisions"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(old.text));
-        }
         let tracked = topic.fields.contains_key("question")
             || topic.fields.contains_key("asked")
             || topic.fields.contains_key("known")
@@ -136,7 +118,13 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
             topic.fields.insert("evidence".into(), evidence);
             topic.quote.clone_from(&h.quote);
         }
-        *old = h;
+        // A restatement is the same reading. Anything else becomes history.
+        let same = h.restates(old);
+        h.superseded = std::mem::take(&mut old.superseded);
+        let earlier = std::mem::replace(old, h);
+        if !same {
+            old.superseded.push(earlier);
+        }
     } else {
         topic.related.push(h);
     }

@@ -969,6 +969,7 @@ impl Desktop {
                     v.summary = saved.document.summary;
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     board::import_notes(&mut v.topics, &v.turns, &v.transcript, &m.manual);
+                    merge::link_shared(&mut v.topics);
                     v.select_saved_notes(cx);
                     v.saved_transcript();
                     if !v.lines.is_empty() {
