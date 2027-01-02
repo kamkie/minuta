@@ -579,6 +579,7 @@ fn link(
     }
 }
 
+/// Returns the topics whose summary an accepted change wrote.
 pub(super) fn merge(
     state: &mut MeetingTopics,
     before: &[Topic],
@@ -586,7 +587,7 @@ pub(super) fn merge(
     new: Range<usize>,
     data: &Value,
     notes: Option<&str>,
-) -> Option<()> {
+) -> Option<BTreeSet<String>> {
     // {} acknowledges this batch. A malformed delta must leave the cursor retryable.
     let fields = data.as_object()?;
     let mut recognized = fields.is_empty();
@@ -669,6 +670,7 @@ pub(super) fn merge(
     let mut proposals = vec![];
     let prior_len = state.topics.len();
     let mut updated = BTreeSet::new();
+    let mut summarized = BTreeSet::new();
     // A summary that changed while this reply was prepared is newer than it.
     let newer = state
         .topics
@@ -1034,7 +1036,9 @@ pub(super) fn merge(
             rows.sort_by_key(|r| r["index"].as_u64());
         }
         let summary = field(change, "summary", 600);
-        if change["summary"].is_string() && !newer.contains(&super::board::topic_key(&item)) {
+        let id = super::board::topic_key(&item);
+        if change["summary"].is_string() && !newer.contains(&id) {
+            summarized.insert(id);
             if summary.is_empty() {
                 item.fields.remove("summary");
             } else {
@@ -1159,7 +1163,7 @@ pub(super) fn merge(
     super::tasks::apply(state, before, available, data);
     super::tasks::sync_follow_ups(state);
     super::merge::suggest(state, before, data);
-    Some(())
+    Some(summarized)
 }
 
 fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn]) -> bool {
@@ -1337,13 +1341,17 @@ pub(super) fn reconcile_turns(
                     && (r.supports(&h.quote) || r.visible().contains(&h.quote))
             })
         };
+        let stands = |h: &Highlight| {
+            rows.iter()
+                .any(|r| r.turn_id == h.turn_id && r.restores(&h.quote))
+        };
         let mut withdrawn = false;
         topic.related.retain_mut(|h| {
             h.superseded.retain(cited);
             cited(h) || {
-                let stands = h.withdraw();
-                withdrawn |= stands;
-                stands
+                let kept = h.withdraw(stands);
+                withdrawn |= kept;
+                kept
             }
         });
         if withdrawn {

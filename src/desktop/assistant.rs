@@ -394,7 +394,7 @@ fn merge_targeted(
     let mut turns = turns(transcript, &rows[..new.end], 0);
     conversation::trace_joins(&mut turns, rows);
     let prior = topics.topics.clone();
-    conversation::merge(
+    let rewritten = conversation::merge(
         topics,
         context.before,
         &turns,
@@ -403,14 +403,6 @@ fn merge_targeted(
         context.notes,
     )
     .ok_or(bad)?;
-    let rewritten = data["changes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|change| change["summary"].is_string())
-        .filter_map(|change| change["id"].as_str())
-        .map(|id| merge::destination(&topics.memory, id).to_owned())
-        .collect::<std::collections::BTreeSet<_>>();
     let replaced = conversation::replaced_facts(&prior, &topics.topics);
     for topic in &mut topics.topics {
         let id = board::topic_key(topic);
@@ -5793,6 +5785,34 @@ mod tests {
                     assert_eq!(item.related[0].superseded[0].text, "Date unknown");
                     assert_eq!(item.related[0].superseded[0].quote, "No date");
                     let shown = item.fields.get("summary").and_then(|s| s.as_str());
+                    assert_eq!(shown, expected);
+                }
+                // A refused change does not refresh the summary.
+                let sent: store::MeetingTopics = serde_json::from_value(board.clone()).unwrap();
+                for (quote, expected) in [("1922", None), ("It opened", Some("Opened in 1921."))] {
+                    let mut now = sent.clone();
+                    let changes = json!([
+                        {"id":"a","kind":"observation","replaces_id":"e1",
+                            "text":"Opened in 1921","turn_id":2,"quote":"1921"},
+                        {"id":"a","kind":"observation","text":"A late opening","turn_id":2,
+                            "quote":quote,"summary":"Opened in 1921."}
+                    ]);
+                    super::merge_memory(
+                        &mut now,
+                        &v.transcript,
+                        &v.turns,
+                        &json!({"phase":"discussion","changes":changes}).to_string(),
+                        1..2,
+                        super::MemoryContext {
+                            live: None,
+                            active: &[],
+                            before: &sent.topics,
+                            notes: Some(""),
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{e}"));
+                    assert_eq!(now.topics[0].related[0].text, "Opened in 1921");
+                    let shown = now.topics[0].fields.get("summary").and_then(|s| s.as_str());
                     assert_eq!(shown, expected);
                 }
                 // A summary written while the request was running stays.

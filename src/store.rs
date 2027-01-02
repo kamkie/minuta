@@ -223,14 +223,18 @@ impl Highlight {
     pub fn disown(&mut self, foreign: &[Highlight]) -> bool {
         let theirs = |h: &Highlight| foreign.iter().any(|f| f.same_reading(h));
         self.superseded.retain(|h| !theirs(h));
-        !theirs(self) || self.withdraw()
+        !theirs(self) || self.withdraw(|_| true)
     }
 
-    /// Without its evidence the latest earlier reading stands again under the
-    /// same entry ID. Returns false if there is none.
-    pub fn withdraw(&mut self) -> bool {
-        let Some(mut earlier) = self.superseded.pop() else {
-            return false;
+    /// Without its evidence the latest earlier reading that still stands
+    /// applies again under the same entry ID. Returns false if there is none.
+    pub fn withdraw(&mut self, stands: impl Fn(&Highlight) -> bool) -> bool {
+        let mut earlier = loop {
+            match self.superseded.pop() {
+                Some(h) if stands(&h) => break h,
+                Some(_) => {}
+                None => return false,
+            }
         };
         earlier.superseded = std::mem::take(&mut self.superseded);
         // A merge can have renumbered the entry since that reading.
@@ -938,6 +942,11 @@ impl TranscriptTurn {
         self.manual_edit
             .as_deref()
             .map_or_else(|| self.supports(quote), |s| s.contains(quote))
+    }
+    /// Whether a reading of this turn can apply again. A user edit can have
+    /// taken its words away. A correction by the agent is for it to review.
+    pub fn restores(&self, quote: &str) -> bool {
+        self.visible().contains(quote) || self.supports_result(quote)
     }
     pub fn supports(&self, quote: &str) -> bool {
         self.raw_text.contains(quote)

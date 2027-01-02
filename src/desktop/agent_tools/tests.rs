@@ -4392,6 +4392,70 @@ fn superseded_equal_follow_ups_keep_the_question_of_their_topic() {
 }
 
 #[test]
+fn superseded_undo_keeps_a_changed_follow_up_link() {
+    // The shared action loses its link, or follows up another question.
+    for relinked in [false, true] {
+        // The action can get new wording after that.
+        for reworded in [false, true] {
+            let mut live = Live::new(FIRST_AID);
+            let mut ids = Vec::new();
+            for title in ["Safety", "Venue"] {
+                let made = live.board(json!([{"op":"create_topic","title":title}]));
+                let id = made["results"][0]["topic_id"].as_str().unwrap().to_owned();
+                let reply = live.board(first_aid(&id));
+                assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+                ids.push(id);
+            }
+            let action = |live: &Live, id: &str| {
+                let rows = &live.topic(id).related;
+                let found = rows.iter().find(|h| h.kind == crate::store::Kind::Action);
+                found.unwrap().clone()
+            };
+            merge::combine(&mut live.topics, &ids[0], &ids[1]).unwrap();
+            let entry = action(&live, &ids[1]).entry_id;
+            let mut change = json!({"op":"add_fact","topic_id":ids[1],"kind":"action",
+                "text":"Ask HR about first aid","turn_id":3,"quote":"I will ask HR",
+                "replaces_entry_id":entry});
+            if relinked {
+                let reply = live.board(json!([
+                    {"op":"open_question","topic_id":ids[1],"text":"Who chairs?","intent":"chair","turn_ids":[2],"ref":"chair"},
+                    {"op":"update_question","question_id":"chair","state":"deferred","known":"Ask HR",
+                        "answer_turn_id":3,"answer_quote":"come back to that"}
+                ]));
+                assert_eq!(statuses(&reply), ["ok"; 2], "{reply}");
+                change["follow_up_question_id"] = json!("q-3");
+            }
+            let link = if relinked { "q-3" } else { "" };
+            let reply = live.board(json!([change]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            assert_eq!(action(&live, &ids[1]).follow_up, link);
+            if reworded {
+                change["text"] = json!("Ask HR about first aid today");
+                let reply = live.board(json!([change]));
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            }
+            live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+            merge::undo(&mut live.topics).unwrap();
+            for id in &ids {
+                let now = action(&live, id);
+                assert_eq!(now.follow_up, link, "{id}");
+                assert_eq!(now.superseded.len(), usize::from(reworded));
+                assert!(now.superseded.iter().all(|h| h.follow_up == link));
+            }
+            // The restored question no longer completes the action.
+            let reply = live.board(json!([{"op":"update_question","question_id":"q-1",
+                "state":"answered","answer":"Maria","answer_turn_id":4,
+                "answer_quote":"Maria covers first aid"}]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            let task = format!("{}/{}", ids[0], action(&live, &ids[0]).entry_id);
+            let rows = tasks::context(&live.topics);
+            let row = rows.iter().find(|r| r["id"] == task.as_str()).unwrap();
+            assert!(row["outcome"].is_null(), "{row}");
+        }
+    }
+}
+
+#[test]
 fn undoing_a_merge_that_parked_the_target_restores_its_status() {
     let mut p = Parked::new();
     let reply = p.live.board(json!([
@@ -5615,6 +5679,61 @@ fn superseded_reading_of_the_same_caption_survives_a_retraction() {
             json!([])
         };
         assert_eq!(readings(live.topic(&topic)), expected);
+    }
+}
+
+#[test]
+fn superseded_reading_edited_away_by_the_user_does_not_return() {
+    // The later evidence can be retracted, or its caption muted.
+    for retract in [true, false] {
+        // An even earlier reading still stands, or there is none.
+        for older in [true, false] {
+            let mut live = Live::new(
+                "[00:01] Ada · Chyba przed wojną\n[00:02] Ada · Nie podano daty\n[00:03] Ada · Było to w 1921 roku",
+            );
+            let topic = party(&mut live);
+            let replace = |entry: &str, text: &str, turn: u64, quote: &str| {
+                json!([{"op":"add_fact","topic_id":topic,"replaces_entry_id":entry,
+                    "kind":"observation","text":text,"turn_id":turn,"quote":quote}])
+            };
+            let entry = if older {
+                let entry = live.fact(&topic, 1, "przed wojną", "Przed wojną");
+                live.board(replace(&entry, "Data nieznana", 2, "Nie podano daty"));
+                entry
+            } else {
+                live.fact(&topic, 2, "Nie podano daty", "Data nieznana")
+            };
+            live.board(replace(&entry, "Rok 1921", 3, "1921"));
+            live.rows[1].edit_wording("Podano rok 1910".into());
+            live.transcript = live
+                .transcript
+                .replace("Nie podano daty", "Podano rok 1910");
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+            // The edit alone changes neither the current fact nor its history.
+            assert_eq!(live.topic(&topic).related[0].text, "Rok 1921");
+            assert_eq!(
+                live.topic(&topic).related[0].superseded.len(),
+                1 + usize::from(older)
+            );
+            if retract {
+                live.rows[2].edit_wording("Było to dawno".into());
+                let reply = live.board(
+                    json!([{"op":"revise_source","topic_id":topic,"entry_id":entry,
+                    "turn_id":3,"quote":"dawno","retract":true}]),
+                );
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            } else {
+                let text = live.transcript.lines().take(2).collect::<Vec<_>>();
+                let text = text.join("\n");
+                conversation::reconcile_turns(&mut live.topics, &text, &live.rows[..2]);
+            }
+            let expected = if older {
+                json!([[["Przed wojną", 1, "przed wojną"], []]])
+            } else {
+                json!([])
+            };
+            assert_eq!(readings(live.topic(&topic)), expected, "{retract} {older}");
+        }
     }
 }
 

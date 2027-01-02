@@ -874,7 +874,14 @@ pub(super) fn apply(
                         // Other readings of this caption need their words in it.
                         fact.superseded
                             .retain(|h| h.turn_id != turn_id || row.visible().contains(&h.quote));
-                        if !fact.withdraw() {
+                        // The user can have edited another caption since.
+                        let stands = |h: &crate::store::Highlight| {
+                            evidence(m, turns, h.turn_id, None).is_ok()
+                                && m.rows
+                                    .iter()
+                                    .any(|r| r.turn_id == h.turn_id && r.restores(&h.quote))
+                        };
+                        if !fact.withdraw(stands) {
                             item.related.remove(n);
                         }
                     } else {

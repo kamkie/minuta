@@ -934,25 +934,36 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
                 .collect::<Vec<_>>()
         };
         let (ours, theirs) = (only(&before, original), only(original, &before));
+        // Each copy of an action follows up its own topic's question, unless
+        // the link changed while the topics were merged.
+        let own = original.follow_up.clone();
+        let follows = |h: &store::Highlight| {
+            if h.follow_up == before.follow_up {
+                own.clone()
+            } else {
+                h.follow_up.clone()
+            }
+        };
         let fact = &mut dest.related[at];
         if !fact.same_reading(&before) {
             let mut copy = fact.clone();
             if copy.disown(&ours) {
                 // The topics can cite, assign or date the shared fact differently.
                 if let Some(old) = copy.superseded.iter_mut().find(|h| h.same_reading(&before)) {
+                    let follow_up = follows(old);
                     *old = original.clone();
                     old.superseded.clear();
+                    old.follow_up = follow_up;
                 }
                 copy.entry_id.clone_from(&original.entry_id);
-                // Each copy of an action follows up its own topic's question.
-                if copy.follow_up == before.follow_up {
-                    copy.follow_up.clone_from(&original.follow_up);
-                }
+                copy.follow_up = follows(&copy);
                 replaced |= !copy.restates(original);
                 *original = copy;
             } else {
                 gone.push(i);
             }
+        } else {
+            original.follow_up = follows(fact);
         }
         if !fact.disown(&theirs) {
             dest.related.remove(at);
