@@ -775,3 +775,145 @@ fn an_action_that_was_replaced_keeps_its_result() {
         assert_eq!(tasks[0]["outcome"], "completed", "{merged}");
     }
 }
+
+#[test]
+fn equal_facts_that_replaced_different_actions_stay_apart() {
+    for other in ["Ben", "Ada"] {
+        let mut live = Live::new(PLAN);
+        let [a, b] = ["Food", "People"].map(|title| {
+            let reply = live.board(json!([{"op":"create_topic","title":title}]));
+            reply["results"][0]["topic_id"].as_str().unwrap().to_owned()
+        });
+        let mut asks = Vec::new();
+        for (topic, owner) in [(&a, "Ada"), (&b, other)] {
+            let reply = live.board(
+                json!([{"op":"add_fact","topic_id":topic,"kind":"action","text":"Ask HR",
+                "owner":owner,"turn_id":3,"quote":"I will ask HR"}]),
+            );
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            asks.push(reply["results"][0]["entry_id"].as_str().unwrap().to_owned());
+        }
+        assert!(tasks::toggle(&mut live.topics, &format!("{a}/{}", asks[0])));
+        for (topic, ask) in [(&a, &asks[0]), (&b, &asks[1])] {
+            live.board(
+                json!([{"op":"add_fact","topic_id":topic,"replaces_entry_id":ask,
+                "kind":"observation","text":"The venue asks","turn_id":7,"quote":"venue"}]),
+            );
+        }
+        merge::combine(&mut live.topics, &b, &a).unwrap();
+        live.rows[6].edit_wording("It is close".into());
+        let entries = live.topic(&a).related.iter().map(|h| h.entry_id.clone());
+        for entry in entries.collect::<Vec<_>>() {
+            let reply = live.board(json!([{"op":"revise_source","topic_id":a,"entry_id":entry,
+                "turn_id":7,"quote":"It is close","retract":true}]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        }
+        let facts = live.topic(&a).related.iter();
+        let owners = facts.map(|h| h.owner.as_str()).collect::<Vec<_>>();
+        let tasks = tasks::context(&live.topics);
+        let done = tasks.iter().map(|t| t["outcome"] == "completed");
+        let done = done.collect::<Vec<_>>();
+        if other == "Ben" {
+            assert_eq!((owners, done), (vec!["Ada", "Ben"], vec![true, false]));
+        } else {
+            assert_eq!((owners, done), (vec!["Ada"], vec![true]));
+        }
+    }
+}
+
+#[test]
+fn a_merge_suggestion_follows_a_topic_merged_before_the_split() {
+    // A pinned card can also come from a board without its history.
+    for (chained, recorded) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut live, id, [food, cost, ask]) = plan();
+        let made = live.board(json!([{"op":"create_topic","title":"Budget"},
+            {"op":"create_topic","title":"Prices"}]));
+        let [budget, prices] = [0, 1].map(|i| {
+            let id = made["results"][i]["topic_id"].as_str().unwrap();
+            id.to_owned()
+        });
+        let named = if chained { &prices } else { &id };
+        let mut hint = hint_from(&json!({"kind":"suggest","topic":budget,
+            "text":"Combine costs","intent":"combine","source_turn_ids":[6],
+            "operation":"merge_topics","targets":[named,budget]}))
+        .unwrap();
+        hint.pinned = true;
+        if recorded {
+            opportunities::record(&mut live.topics, &mut hint, 0, None, Stage::Live);
+        }
+        live.topics.memory["pins"] = json!([crate::desktop::assistant::snapshot(&hint)]);
+        live.hints.push(hint);
+        if chained {
+            let reply = live.board(json!([{"op":"merge_topics","source_topic_ids":[prices],
+                "target_topic_id":id}]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        }
+        let [_, costs] = split(
+            &mut live,
+            &id,
+            [
+                ("Food", json!([food, ask, "q-1", "q-2"])),
+                ("Costs", json!([cost])),
+            ],
+        );
+        let targets = json!([costs, budget]);
+        assert_eq!(live.topics.memory["pins"][0]["targets"], targets);
+        assert_eq!(json!(live.hints[0].merge_targets), targets);
+        if recorded {
+            let row = &opportunities::history(&live.topics)[0];
+            assert_eq!(row["targets"], targets);
+        }
+        assert!(!live.hints[0].hidden);
+        let reply = live.board(json!([{"op":"merge_topics","source_topic_ids":[costs],
+            "target_topic_id":budget}]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(live.topics.memory["pins"], json!([]));
+        assert!(live.hints[0].hidden && !live.hints[0].pinned);
+        if recorded {
+            let row = &opportunities::history(&live.topics)[0];
+            assert_eq!(row["state"], "addressed");
+        }
+    }
+}
+
+#[test]
+fn a_folded_question_keeps_its_older_board_entry() {
+    let mut live = Live::new(PLAN);
+    let id = party(&mut live);
+    let made = live.board(json!([{"op":"create_topic","title":"Other"}]));
+    let other = made["results"][0]["topic_id"].as_str().unwrap().to_owned();
+    let salmon = live.fact(&id, 1, "40 trays", "Salmon ordered");
+    let text = "Who takes care of the rice?";
+    for (topic, text, turn) in [
+        (&other, "Who brings the rice?", 2),
+        (&other, text, 4),
+        (&id, text, 7),
+    ] {
+        let reply = live.board(json!([{"op":"open_question","topic_id":topic,"text":text,
+            "intent":"rice","turn_ids":[turn]}]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    }
+    // Older versions left the first wording on the board.
+    let mut topics = live.topics.topics.iter();
+    let at = topics.position(|t| topic_key(t) == other).unwrap();
+    let related = &mut live.topics.topics[at].related;
+    let mut entry = related[0].clone();
+    entry.entry_id = "e2-9".into();
+    entry.turn_id = 2;
+    entry.quote = "Who brings the rice?".into();
+    entry.text = "Who brings the rice?".into();
+    related.push(entry);
+    let older = related.len();
+    merge::combine(&mut live.topics, &other, &id).unwrap();
+    let kept = live.topic(&id).questions[0].question_id.clone();
+    assert_eq!(live.topic(&id).questions.len(), 1);
+    let [_, rice] = split(
+        &mut live,
+        &id,
+        [("Fish", json!([salmon])), ("Rice", json!([kept]))],
+    );
+    assert_eq!(live.topic(&rice).related.len(), older + 1);
+    let turns = rows(&live, &rice);
+    let turns = turns.as_array().unwrap().iter().map(|row| &row[0]);
+    assert!(turns.clone().any(|turn| *turn == 2));
+}

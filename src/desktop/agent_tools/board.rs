@@ -1112,7 +1112,10 @@ fn members(topic: &Topic) -> Vec<(&str, &str)> {
 }
 /// The question that an entry of the board repeats. The entry goes wherever
 /// its question does. One with older wording is known by where it was asked.
-fn asked_by<'a>(topic: &'a Topic, h: &Highlight) -> Option<&'a SpokenQuestion> {
+pub(in crate::desktop) fn asked_by<'a>(
+    topic: &'a Topic,
+    h: &Highlight,
+) -> Option<&'a SpokenQuestion> {
     if h.kind != Kind::Question {
         return None;
     }

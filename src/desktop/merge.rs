@@ -171,16 +171,24 @@ pub(super) fn replace(board: &mut MeetingTopics, at: usize, parts: Vec<Topic>) {
     each_hint(&mut board.memory, &from, |row, key| {
         row[key] = json!(home(row));
     });
-    // An offer to merge the old topic means the part with its subject.
-    let rows = board
-        .memory
-        .get_mut("history")
-        .and_then(Value::as_array_mut);
-    for row in rows.into_iter().flatten() {
-        let part = json!(home(row));
-        let targets = row.get_mut("targets").and_then(Value::as_array_mut);
-        for target in targets.into_iter().flatten().filter(|id| **id == from) {
-            *target = part.clone();
+    // An offer to merge the old topic means the part with its subject. It can
+    // still name a topic that was merged into the old one.
+    let merged = board.memory[MERGED].as_object().into_iter().flatten();
+    let old = merged
+        .map(|(id, _)| id.clone())
+        .filter(|id| destination(&board.memory, id) == from)
+        .chain([from.clone()])
+        .collect::<Vec<_>>();
+    for list in ["history", "pins"] {
+        let rows = board.memory.get_mut(list).and_then(Value::as_array_mut);
+        for row in rows.into_iter().flatten() {
+            let part = json!(home(row));
+            let targets = row.get_mut("targets").and_then(Value::as_array_mut);
+            for target in targets.into_iter().flatten() {
+                if old.iter().any(|id| *target == **id) {
+                    *target = part.clone();
+                }
+            }
         }
     }
     let offer = board.memory["merge_offer"].as_array();
@@ -306,6 +314,39 @@ fn twins(a: &store::Highlight, b: &store::Highlight) -> bool {
     (a.turn_id, a.kind, &a.text) == (b.turn_id, b.kind, &b.text)
         && agree(&a.owner, &b.owner)
         && agree(&a.deadline, &b.deadline)
+}
+
+/// Whether two equal facts also stand for the same task. Either can have
+/// replaced an action that applies again once the fact is withdrawn, so their
+/// actions have to match, above all the latest ones.
+fn same_task(
+    a: &store::Highlight,
+    b: &store::Highlight,
+    same: impl Fn(&store::Highlight, &store::Highlight) -> bool,
+) -> bool {
+    fn actions(h: &store::Highlight) -> Vec<&store::Highlight> {
+        let mut list = vec![h];
+        list.extend(h.superseded.iter().rev());
+        list.retain(|h| h.kind == store::Kind::Action);
+        list
+    }
+    let (a, b) = (actions(a), actions(b));
+    let (Some(ours), Some(theirs)) = (a.first(), b.first()) else {
+        return true;
+    };
+    let within = |a: &[&store::Highlight], b: &[&store::Highlight]| {
+        a.iter().all(|x| b.iter().any(|y| same(x, y)))
+    };
+    same(ours, theirs) && (within(&a, &b) || within(&b, &a))
+}
+
+/// Whether a suggestion offers to merge exactly these two topics.
+fn offers(memory: &Value, row: &Value, pair: [&str; 2]) -> bool {
+    let targets = row["targets"].as_array().into_iter().flatten();
+    let targets = targets
+        .map(|id| destination(memory, id.as_str().unwrap_or_default()))
+        .collect::<std::collections::BTreeSet<_>>();
+    row["operation"] == "merge_topics" && targets == pair.into()
 }
 
 /// The running account of a topic, with the evidence it came from.
@@ -442,6 +483,12 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         .chain(timeline(dest))
         .filter_map(|v| Some((v["turn_id"].as_u64()?, v["index"].as_u64()?)))
         .collect::<BTreeMap<_, _>>();
+    // The entries of each question, also those with an older wording.
+    let asked = source
+        .related
+        .iter()
+        .map(|h| agent_tools::asked_by(&source, h).map(|q| q.question_id.clone()))
+        .collect::<Vec<_>>();
     for q in std::mem::take(&mut source.questions) {
         let same = |v: &store::SpokenQuestion| {
             (!q.intent.is_empty() && q.intent == v.intent) || v.text == q.text
@@ -454,7 +501,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         if q.question_id != same.question_id {
             aliases.push((q.question_id.clone(), same.question_id.clone()));
         }
-        reworded.push((q.text.clone(), same.text.clone()));
+        reworded.push((q.question_id.clone(), same.text.clone()));
         if !q.intent.is_empty() && q.intent != same.intent {
             folded.push((q.intent.clone(), same.intent.clone()));
         }
@@ -471,11 +518,10 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         let folded = aliases.iter().find(|(id, _)| *id == h.follow_up);
         folded.map_or_else(|| h.follow_up.clone(), |(_, same)| same.clone())
     };
-    // The board also lists a question among the facts, in the same words.
-    for h in &mut source.related {
-        if h.kind == store::Kind::Question
-            && let Some((_, text)) = reworded.iter().find(|(old, _)| *old == h.text)
-        {
+    // The board also lists a question among the facts. Its entries take the
+    // words of the one that stays, which is how they are found from now on.
+    for (h, asked) in source.related.iter_mut().zip(asked) {
+        if let Some((_, text)) = reworded.iter().find(|(id, _)| asked.as_ref() == Some(id)) {
             h.text.clone_from(text);
         }
     }
@@ -484,8 +530,10 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         let task = tasks::task_id(&source, h, i);
         // Both topics hold this fact. Keep one with the history of both. It
         // pairs with one source entry, so equal ones keep their own history.
-        let same = |v: &store::Highlight| twins(v, h) && follows(v) == follows(h);
-        let entry = if let Some(at) = own.iter().position(|&n| same(&dest.related[n])) {
+        let same =
+            |v: &store::Highlight, h: &store::Highlight| twins(v, h) && follows(v) == follows(h);
+        let shared = |v: &store::Highlight| same(v, h) && same_task(v, h, same);
+        let entry = if let Some(at) = own.iter().position(|&n| shared(&dest.related[n])) {
             let at = own.remove(at);
             let twin = &mut dest.related[at];
             join_history(&mut twin.superseded, &h.superseded, &order);
@@ -564,33 +612,20 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     // of that suggestion are being joined. Other hints stay independent.
     let mut completed = vec![];
     for (i, h) in opportunities::history(board).iter().enumerate() {
-        if h["operation"] != "merge_topics"
-            || !matches!(
-                opportunities::stage(h),
-                Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
-            )
-        {
-            continue;
-        }
-        let targets = h["targets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| canonical(board, v.as_str().unwrap_or_default()))
-            .collect::<std::collections::BTreeSet<_>>();
-        if targets.len() == 2 && targets.contains(from) && targets.contains(to) {
+        let open = matches!(
+            opportunities::stage(h),
+            Some(Stage::Live | Stage::Pending | Stage::Unaddressed)
+        );
+        if open && offers(&board.memory, h, [from, to]) {
             completed.push(i);
         }
     }
+    if let Some(pins) = board.memory["pins"].as_array() {
+        let pins = pins.iter();
+        let pins = pins.filter(|pin| !offers(&board.memory, pin, [from, to]));
+        board.memory["pins"] = pins.cloned().collect();
+    }
     for i in completed {
-        let target = board.memory["history"][i].clone();
-        if let Some(pins) = board.memory.get_mut("pins").and_then(Value::as_array_mut)
-            && let Some(i) = pins
-                .iter()
-                .position(|p| p["text"] == target["text"] && p["id"] == target["id"])
-        {
-            pins.remove(i);
-        }
         let row = &mut board.memory["history"][i];
         row["state"] = json!(Stage::Addressed);
         row["completed_merge"] = json!(true);
@@ -851,10 +886,18 @@ impl Desktop {
 impl Hint {
     /// A card follows its topic across a merge or a split.
     pub(super) fn follow(&mut self, board: &MeetingTopics) {
-        let row = self
-            .record
-            .and_then(|i| opportunities::history(board).get(i));
-        if row.is_some_and(|row| row["completed_merge"] == true) {
+        // A pinned card can outlive its history.
+        let mut pins = board.memory["pins"].as_array().into_iter().flatten();
+        let row = match self.record {
+            Some(i) => opportunities::history(board).get(i),
+            None => pins.find(|pin| pin["text"] == self.text),
+        };
+        let mut targets = self.merge_targets.iter().map(|id| canonical(board, id));
+        let merged = self.merge_targets.len() > 1
+            && targets
+                .next()
+                .is_some_and(|first| targets.all(|id| id == first));
+        if merged || row.is_some_and(|row| row["completed_merge"] == true) {
             self.hidden = true;
             self.pinned = false;
         }

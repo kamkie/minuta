@@ -29,7 +29,7 @@ mod spec;
 pub(super) mod tests;
 mod transcript;
 
-pub(super) use board::{ensure_ids, number, question};
+pub(super) use board::{asked_by, ensure_ids, number, question};
 pub(super) use edits::{Edit, Edits, Read};
 pub(super) use note::Note;
 use spec::NAMESPACE;
