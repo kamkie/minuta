@@ -10,6 +10,9 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
+#[cfg(test)]
+mod tests;
+
 /// Captions somebody read, with the number of edits made before that.
 pub(in crate::desktop) type Read = BTreeMap<u64, usize>;
 
@@ -194,7 +197,7 @@ impl Edit {
         let quote = was.get(head..was.len().checked_sub(tail)?)?;
         let old = words(quote);
         let new = words(now.get(head..now.len().checked_sub(tail)?)?);
-        let start = size(&was[..head]);
+        let (start, len) = (size(&was[..head]), size(&was));
         let span = start..start + size(quote);
         // Where each quoted word starts, and where the last one ends.
         let mut starts = vec![start];
@@ -203,7 +206,7 @@ impl Edit {
         }
         let kept = |step: &Step| matches!(step, (Some(i), Some(j)) if same(&old[*i], &new[*j]));
         let mut origin = vec![];
-        let (mut changed, mut beside) = (BTreeSet::new(), vec![]);
+        let mut changed = BTreeSet::new();
         let (mut i, mut j) = (0, 0);
         for part in align(&old, &new, |a, b| same(a, b)).chunk_by(|a, b| kept(a) == kept(b)) {
             let (from, first) = (i, j);
@@ -220,14 +223,16 @@ impl Edit {
                 continue;
             }
             let (a, b) = (old[from..i].join(&SPACE), new[first..j].join(&SPACE));
-            let respelled = same(&a, &b);
-            if j - first > i - from && !respelled {
-                // An added word says something about the words on both sides,
-                // like a "not" between two captions.
-                beside.extend(starts[from].checked_sub(1));
-                beside.push(starts[i]);
-            }
-            if !material || i - from < 2 || respelled {
+            if material && j - first > i - from && !same(&a, &b) {
+                // Any of the new words can be the added one. It says something
+                // about both sides, like a "not" between two captions.
+                let place = Place {
+                    letters: starts[from].saturating_sub(1)..(starts[i] + 1).min(len),
+                    added: true,
+                };
+                changed.extend(place.letters.clone());
+                origin.resize(origin.len() + size(&b), Some(place));
+            } else if !material || i - from < 2 || same(&a, &b) {
                 let (letters, differs) = respell(&a, &b, starts[from]);
                 origin.extend(letters);
                 changed.extend(differs);
@@ -248,10 +253,8 @@ impl Edit {
                 origin.resize(origin.len() + size(&b), Some(place));
             }
         }
-        let len = size(&was);
         let after = (span.end < len).then_some(span.end);
         fill(&mut origin, start.checked_sub(1), after);
-        changed.extend(beside.into_iter().filter(|at| *at < len));
         if !material {
             changed.clear();
         } else if changed.is_empty() {

@@ -2187,7 +2187,7 @@ fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
 fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
     // Captions, spelling fix, correction that matters, captions it changed.
     type Case<'a> = ([&'a str; 2], Option<[&'a str; 2]>, [&'a str; 2], &'a [u64]);
-    let cases: [Case; 28] = [
+    let cases: [Case; 30] = [
         (
             ["budżeeet", "20 zł"],
             Some(["budżeeet 20", "budżet 20"]),
@@ -2244,6 +2244,19 @@ fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
             &[1, 2],
         ),
         // Different words can share letters.
+        // It does not matter which letters the new words share with the old.
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will ship", "do not ship"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will", "will not"],
+            &[1, 2],
+        ),
         (
             ["for", "forty people"],
             None,
@@ -2434,7 +2447,7 @@ fn added_words_concern_the_captions_on_both_sides() {
     // Captions, edits, then captions that a hint in flight and a hint that was
     // shown before the last edit can no longer rely on.
     type Case<'a> = ([&'a str; 2], Vec<Value>, &'a [u64], &'a [u64]);
-    let cases: [Case; 13] = [
+    let cases: [Case; 17] = [
         // The added word moves to the next caption.
         (
             ["we can", "ship Friday"],
@@ -2455,6 +2468,45 @@ fn added_words_concern_the_captions_on_both_sides() {
                 join(&["we can", "ship Friday"]),
             ],
             &[],
+            &[],
+        ),
+        // A word is replaced by two, next to a caption that keeps its own words.
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "do not ship"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "can not ship"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "do not ship"),
+                fix("do not ship", "will ship"),
+            ],
+            &[],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "do not ship"),
+                join(&["we do not", "ship Friday"]),
+            ],
+            &[1, 2],
             &[],
         ),
         // A removed word comes back, with or without words after it.
