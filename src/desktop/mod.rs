@@ -792,13 +792,20 @@ impl Desktop {
         .detach();
     }
 
+    fn cohere_speakers(&self, cx: &App) -> bool {
+        self.accounts["nemotron_timed"] == true
+            && self.get("speech", cx).trim() == crate::cohere::ID
+    }
+
     fn preload_speakers(&self, cx: &App) {
+        let speech = self.get("speech", cx);
         if self.recording
             || self.busy.is_some()
             || !self.prefs.audio[1].enabled
             || !self.prefs.voices
             || self.accounts["nemotron"] != true
-            || self.get("speech", cx).trim().starts_with("gemini")
+            || speech.trim().starts_with("gemini")
+            || speech.trim() == crate::cohere::ID
         {
             return;
         }

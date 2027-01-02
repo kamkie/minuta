@@ -715,6 +715,8 @@ impl Health {
 pub struct Captions {
     pub(crate) agent_activity: Option<RemoteActivity>,
     pub preload: Option<crate::voices::Preload>,
+    // Clip-relative times for the live speaker worker only. Saved wording can change.
+    pub(crate) cohere_words: Option<BTreeMap<u64, Vec<crate::cohere::Word>>>,
     pub stable: [usize; 2],
     pub defer_turn: Option<u64>,
     pub remote_speech_end: Option<u64>,
@@ -1840,29 +1842,30 @@ pub(crate) fn local_playback_tail(
     start: u64,
     end: u64,
     text: &str,
+    words: Vec<crate::cohere::Word>,
 ) {
     let mut c = feed.lock().unwrap();
-    let owner = commit_local(&mut c, dir, 1, start, end, text, true);
+    let owner = commit_local(&mut c, dir, 1, start..end, text, true, words);
     c.playback_tail = Some((owner, end));
 }
 
-pub fn local_final(
+pub(crate) fn local_final(
     feed: &Feed,
     dir: &std::path::Path,
     source: usize,
-    start: u64,
-    end: u64,
+    span: std::ops::Range<u64>,
     text: &str,
     ended: bool,
+    words: Vec<crate::cohere::Word>,
 ) {
     commit_local(
         &mut feed.lock().unwrap(),
         dir,
         source,
-        start,
-        end,
+        span,
         text,
         ended,
+        words,
     );
 }
 
@@ -1870,11 +1873,22 @@ fn commit_local(
     c: &mut Captions,
     dir: &std::path::Path,
     source: usize,
-    start: u64,
-    end: u64,
+    span: std::ops::Range<u64>,
     text: &str,
     ended: bool,
+    words: Vec<crate::cohere::Word>,
 ) -> u64 {
+    let std::ops::Range { start, end } = span;
+    if source == 1
+        && let Some(cache) = &mut c.cohere_words
+    {
+        // Match the live aligner's rolling audio buffer, including late FIFO revisions.
+        cache.retain(|&ms, _| ms >= start.saturating_sub(90_000));
+        cache.remove(&start);
+        if !words.is_empty() && !text.is_empty() {
+            cache.insert(start, words);
+        }
+    }
     c.gemini_preview[source] = None;
     c.partial.remove(&(source, String::new()));
     c.stable[source] = 0;
@@ -2448,7 +2462,14 @@ pub async fn run(
     teams: crate::teams::Options,
     engine: Option<crate::cohere::Engine>,
 ) {
-    feed.lock().unwrap().languages = settings.borrow().languages.clone();
+    {
+        let mut c = feed.lock().unwrap();
+        c.languages = settings.borrow().languages.clone();
+        if engine.is_some() && settings.borrow().voices && crate::voices::timed_available() {
+            c.cohere_words = Some(BTreeMap::new());
+            c.preload = None;
+        }
+    }
 
     let reader = (teams.names || teams.voice).then(crate::teams::watch);
     let mut checked = Instant::now();
@@ -2658,6 +2679,9 @@ pub async fn run(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The live aligner shuts down at Stop. Flush queued audio without requesting
+    // extra word times. The offline pass works from the final saved wording.
+    feed.lock().unwrap().cohere_words = None;
     drop(shutdown);
     drop(senders);
     // Teams is read about once a second. Wait for a reading that covers the end.

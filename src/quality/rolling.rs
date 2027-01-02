@@ -477,7 +477,7 @@ mod tests {
     async fn rolling_playback_waits_for_the_onset_owner() {
         let dir = tempfile::tempdir().unwrap();
         let feed = live::Feed::default();
-        live::local_playback_tail(&feed, dir.path(), 6000, 14000, "Done.");
+        live::local_playback_tail(&feed, dir.path(), 6000, 14000, "Done.", vec![]);
         let offered = {
             let mut c = feed.lock().unwrap();
             assert_eq!(c.turns()[0].visible(), "Done.");
@@ -487,7 +487,15 @@ mod tests {
             merge(&mut c, dir.path(), batch, vec![reading("Done. Wait")]);
             offered
         };
-        live::local_final(&feed, dir.path(), 1, 13600, 21500, "Wait wait.", true);
+        live::local_final(
+            &feed,
+            dir.path(),
+            1,
+            13600..21500,
+            "Wait wait.",
+            true,
+            vec![],
+        );
         assert!(live::finish_transcript(&feed, dir.path()).await.is_none());
         let c = feed.lock().unwrap();
         let rows = store::load_turns(dir.path(), &c.transcript()).unwrap();

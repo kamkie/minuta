@@ -526,7 +526,8 @@ impl Desktop {
             mic_boost: self.prefs.mic_boost,
             noise_reduction: self.prefs.noise_reduction,
             polish_context: self.prefs.polish_context,
-            voices: self.prefs.voices && self.accounts["voices"] == true,
+            voices: self.prefs.voices
+                && (self.accounts["voices"] == true || self.cohere_speakers(cx)),
         }
     }
     #[cfg(test)]

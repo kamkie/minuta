@@ -229,7 +229,10 @@ def language_selector(rows, languages, detect=None):
     if languages and len(allowed) <= 1:
         return lambda i: allowed[0] if allowed else None
     if detect is None:
-        from lingua import Language, LanguageDetectorBuilder
+        try:
+            from lingua import Language, LanguageDetectorBuilder
+        except ImportError:
+            return lambda i: None
         detector = LanguageDetectorBuilder.from_languages(Language.POLISH, Language.ENGLISH).build()
 
         def detect(text):
@@ -293,7 +296,7 @@ def turn_labels(aligners, lang, req, audio, loader=load_aligner):
         labels = align_words(aligners[lang], req["text"], audio, shift, shift + req["duration"],
                              req["frames"], shift)
         return [[ms - shift, voice] for ms, voice in labels]
-    except (RuntimeError, ValueError, IndexError, KeyError, OSError, LookupError):
+    except (ImportError, RuntimeError, ValueError, OSError, LookupError):
         return None
 
 
@@ -337,6 +340,13 @@ class VoiceEncoder:
         return None
 
 
+def timed_labels(req):
+    """Clip-relative Cohere words, with the first frame starting before the clip."""
+    shift = req["shift"]
+    return [[a, word_voice(req["frames"], shift + a, shift + b, shift, shift + req["duration"])]
+            for _, a, b in req["words"]]
+
+
 def turns():
     # Separate process so loading and running WhisperX cannot block Nemotron.
     global np
@@ -344,16 +354,21 @@ def turns():
     source, output = sys.stdin.buffer, sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
         languages = json.loads(source.readline())
-        first = next((lang for lang in languages if lang in ("pl", "en")), "en")
         aligners = {}
         encoder = VoiceEncoder()
-        try:
-            aligners[first] = load_aligner(first)
-        except (RuntimeError, ValueError, OSError, LookupError):
-            pass
+        # A null startup request defers WhisperX until an untimed caption arrives.
+        if languages is not None:
+            first = next((lang for lang in languages if lang in ("pl", "en")), "en")
+            try:
+                aligners[first] = load_aligner(first)
+            except (ImportError, RuntimeError, ValueError, OSError, LookupError):
+                pass
         print("ready", file=output, flush=True)
         for line in source:
             req = json.loads(line)
+            if "words" in req:
+                print(json.dumps(timed_labels(req)), file=output, flush=True)
+                continue
             size = req["duration"]
             audio = resample(source.read(48 * size))
             if req.get("embedding"):
@@ -374,7 +389,7 @@ def offline_labels(aligners, lang, text, audio, start, end, ids, loader=load_ali
     if lang not in aligners:
         try:
             aligners[lang] = loader(lang)
-        except (RuntimeError, ValueError, OSError, LookupError):
+        except (ImportError, RuntimeError, ValueError, OSError, LookupError):
             aligners[lang] = None
     if aligners[lang] is not None:
         try:
@@ -419,13 +434,14 @@ def offline():
             if choose is None:
                 choose = language_selector(rows, request["languages"])
             lang = choose(i)
-            if lang:
-                labels = offline_labels(aligners, lang, text, audio[start*16:end*16],
-                                        0, end-start, prior)
-                if labels and len({v for _, v in labels if v}) > 1:
-                    live.append(i)
-                    results.append([[start+ms, v] for ms, v in labels])
-                    continue
+            labels = offline_labels(aligners, lang, text, audio[start*16:end*16],
+                                    0, end-start, prior) if lang else None
+            if labels and len({v for _, v in labels if v}) > 1:
+                live.append(i)
+                results.append([[start+ms, v] for ms, v in labels])
+                continue
+            if labels is None:
+                fallback.append(i)
         # Word timing can only change the choice when there are competing voices.
         if len(voices) < 2:
             speaker = int(voices[0]+1) if len(voices) and mask.sum() >= 4 else 0
@@ -438,10 +454,8 @@ def offline():
         if choose is None:
             choose = language_selector(rows, request["languages"])
         lang = choose(i)
-        if not lang:
-            results.append([[start, dominant(ids, start, end)]])
-            continue
-        labels = offline_labels(aligners, lang, text, audio, start, end, ids)
+        # Without word alignment, keep an existing live split in the archive.
+        labels = offline_labels(aligners, lang, text, audio, start, end, ids) if lang else None
         if labels is None:
             fallback.append(i)
             labels = [[start, dominant(ids, start, end)]]

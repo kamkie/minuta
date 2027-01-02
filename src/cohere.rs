@@ -155,12 +155,17 @@ struct Slot {
     failed_starts: usize,
 }
 
+// Bits in the fifth byte of the worker request, independent even at Stop.
+const ASSESS: u8 = 1;
+const REMOTE_FINAL: u8 = 2;
+pub(crate) type Word = (String, u64, u64);
+
 #[derive(serde::Deserialize)]
 struct Reading {
     text: String,
     ended: bool,
     #[serde(default)]
-    words: Vec<(String, u64, u64)>,
+    words: Vec<Word>,
     #[serde(default)]
     continuations: Vec<usize>,
 }
@@ -362,7 +367,7 @@ impl Engine {
         Ok(engine)
     }
 
-    async fn decode(&self, pcm: &[i16], assess: bool) -> Result<Reading> {
+    async fn decode(&self, pcm: &[i16], flags: u8) -> Result<Reading> {
         // A cancelled caller can leave the queue, but once a frame starts,
         // its owner must read the reply before releasing the shared worker.
         let mut slot = self.slot.clone().lock_owned().await;
@@ -370,7 +375,7 @@ impl Engine {
         let mut abandoned = self.owner.subscribe();
         tokio::spawn(async move {
             tokio::select! {
-                reading = slot.decode(&audio, assess) => reading,
+                reading = slot.decode(&audio, flags) => reading,
                 _ = abandoned.changed() => Err(failed()),
             }
         })
@@ -388,7 +393,7 @@ impl Slot {
         };
         let silence = [0; SECOND];
         let alive = matches!(
-            timeout(CHECK, worker.decode(&silence, true)).await,
+            timeout(CHECK, worker.decode(&silence, ASSESS)).await,
             Ok(Ok(_))
         );
         if alive {
@@ -397,10 +402,10 @@ impl Slot {
         alive
     }
 
-    async fn decode(&mut self, pcm: &[i16], assess: bool) -> Result<Reading> {
+    async fn decode(&mut self, pcm: &[i16], flags: u8) -> Result<Reading> {
         let slot = self;
         if let Some(mut worker) = slot.worker.take()
-            && let Ok(reply) = worker.decode(pcm, assess).await
+            && let Ok(reply) = worker.decode(pcm, flags).await
         {
             slot.worker = Some(worker);
             return Ok(reply);
@@ -417,7 +422,7 @@ impl Slot {
             return Err(failed());
         }
         let mut worker = (slot.starter)().await?;
-        let reply = worker.decode(pcm, assess).await?;
+        let reply = worker.decode(pcm, flags).await?;
         slot.failures = 0;
         slot.worker = Some(worker);
         Ok(reply)
@@ -454,10 +459,10 @@ impl Worker {
             output,
         })
     }
-    async fn decode(&mut self, pcm: &[i16], assess: bool) -> Result<Reading> {
+    async fn decode(&mut self, pcm: &[i16], flags: u8) -> Result<Reading> {
         let mut data = Vec::with_capacity(5 + pcm.len() * 2);
         data.extend((pcm.len() as u32).to_le_bytes());
-        data.push(u8::from(assess));
+        data.push(flags);
         data.extend(pcm.iter().flat_map(|x| x.to_le_bytes()));
         let mut line = String::new();
         timeout(Duration::from_secs(30), async {
@@ -572,7 +577,14 @@ impl Phrase {
         }
         let end = start + self.pcm.len() as u64 / 24;
         let audio = &self.pcm[..self.pcm.len().min(8 * SECOND)];
-        let reading = match engine.decode(audio, finish && self.quiet > 0).await {
+        let mut flags = 0;
+        if finish && self.quiet > 0 {
+            flags |= ASSESS;
+        }
+        if finish && source == 1 && feed.lock().unwrap().cohere_words.is_some() {
+            flags |= REMOTE_FINAL;
+        }
+        let mut reading = match engine.decode(audio, flags).await {
             Ok(r) => r,
             Err(e) => {
                 live::recover_gemini_preview(feed, dir, source, start, end);
@@ -598,7 +610,7 @@ impl Phrase {
                 if at == reading.text.len() {
                     // The onset belongs to this clip until another caption
                     // actually claims it. Stop can arrive on this very packet.
-                    live::local_playback_tail(feed, dir, start, end, &reading.text);
+                    live::local_playback_tail(feed, dir, start, end, &reading.text, reading.words);
                     // Only new speech can open the next phrase. Stop or
                     // a source gap must not decode a fragment on its own.
                     *self = Self {
@@ -607,7 +619,9 @@ impl Phrase {
                     };
                     return Ok(());
                 }
-                live::local_final(feed, dir, source, start, edge, &reading.text[..at], true);
+                let prefix = &reading.text[..at];
+                reading.words.truncate(prefix.split_whitespace().count());
+                live::local_final(feed, dir, source, start..edge, prefix, true, reading.words);
                 self.voiced = self.pcm.len() / (SECOND / 20);
                 self.start = Some(edge);
                 self.previous = reading.text[at..].trim().to_owned();
@@ -621,7 +635,15 @@ impl Phrase {
             if reading.text.is_empty() && !self.previous.is_empty() && !rejected_burst {
                 live::recover_gemini_preview(feed, dir, source, start, end);
             } else {
-                live::local_final(feed, dir, source, start, end, &reading.text, reading.ended);
+                live::local_final(
+                    feed,
+                    dir,
+                    source,
+                    start..end,
+                    &reading.text,
+                    reading.ended,
+                    reading.words,
+                );
             }
             *self = Self::default();
         } else {
@@ -1038,6 +1060,37 @@ mod tests {
         engine
     }
 
+    #[tokio::test]
+    async fn only_remote_finals_with_live_speaker_analysis_request_extra_timing() {
+        use tokio::io::AsyncReadExt;
+        let feed = Feed::default();
+        let dir = tempfile::tempdir().unwrap();
+        for (source, finish, speakers, flags) in [
+            (1, false, true, 0),
+            (0, true, true, ASSESS),
+            (1, true, true, ASSESS | REMOTE_FINAL),
+            (1, true, false, ASSESS),
+        ] {
+            feed.lock().unwrap().cohere_words = speakers.then(Default::default);
+            let engine = scripted_engine("{\"text\":\"Hello\",\"ended\":true}\n").await;
+            let (input, mut requests) = tokio::io::duplex(5 + 2 * SECOND);
+            engine.slot.lock().await.worker.as_mut().unwrap().input = Box::new(input);
+            let mut phrase = Phrase {
+                pcm: vec![1000; SECOND],
+                start: Some(0),
+                voiced: 19,
+                quiet: 1,
+                ..Default::default()
+            };
+            phrase
+                .publish(&engine, &feed, dir.path(), source, finish)
+                .await
+                .unwrap();
+            assert_eq!(requests.read_u32_le().await.unwrap(), SECOND as u32);
+            assert_eq!(requests.read_u8().await.unwrap(), flags);
+        }
+    }
+
     const ONSET: &str = concat!(
         r#"{"text":"Done.","ended":true,"words":[["Done.",6300,7460]]}"#,
         "\n",
@@ -1247,6 +1300,7 @@ mod tests {
     async fn a_split_number_stays_in_the_preview_until_decoded_whole() {
         let dir = tempfile::tempdir().unwrap();
         let feed = Feed::default();
+        feed.lock().unwrap().cohere_words = Some(Default::default());
         let engine = split_number_engine().await;
         let mut phrase = Phrase {
             start: Some(1000),
@@ -1266,6 +1320,10 @@ mod tests {
         {
             let c = feed.lock().unwrap();
             assert_eq!(c.turns()[0].raw_text, "Total");
+            assert_eq!(
+                c.cohere_words.as_ref().unwrap()[&1000],
+                [("Total".into(), 0, 4740)]
+            );
             assert!(c.preview().contains("was 200."));
             assert_eq!(c.spans[&(1000, 1)].0, 5900);
         }
@@ -1618,13 +1676,13 @@ mod tests {
         let feed = Feed::default();
         live::local_partial(&feed, 1, "Hello world", 0, 2000, 5);
         assert!(feed.lock().unwrap().transcript().is_empty());
-        live::local_final(&feed, dir.path(), 1, 0, 2260, "Hello world", false);
+        live::local_final(&feed, dir.path(), 1, 0..2260, "Hello world", false, vec![]);
         let c = feed.lock().unwrap();
         assert!(c.preview().is_empty());
         assert!(c.transcript().contains("Hello world"));
         assert_eq!(c.defer_turn, Some(c.turns[&(0, 1)].turn_id));
         drop(c);
-        live::local_final(&feed, dir.path(), 0, 2500, 3200, "Hi", true);
+        live::local_final(&feed, dir.path(), 0, 2500..3200, "Hi", true, vec![]);
         assert_eq!(feed.lock().unwrap().defer_turn, None);
     }
 
@@ -1638,12 +1696,12 @@ mod tests {
         let engine = Engine::start().await.unwrap();
         let other = engine.clone();
         let silence = vec![0; SECOND];
-        engine.decode(&silence, false).await.unwrap();
+        engine.decode(&silence, 0).await.unwrap();
         let pid = process(&mut *engine.slot.lock().await).id().unwrap();
         // Poll once, then drop the dictation wait while its task owns the pipe.
         tokio::select! {
             biased;
-            _ = other.decode(&silence,false) => panic!("worker finished synchronously"),
+            _ = other.decode(&silence,0) => panic!("worker finished synchronously"),
             _ = std::future::ready(()) => {}
         }
         assert_eq!(process(&mut *engine.slot.lock().await).id(), Some(pid));
@@ -1652,7 +1710,7 @@ mod tests {
             .await
             .unwrap();
         let (mic, playback) =
-            tokio::join!(engine.decode(&silence, true), other.decode(&silence, false));
+            tokio::join!(engine.decode(&silence, ASSESS), other.decode(&silence, 0));
         mic.unwrap();
         assert!(playback.unwrap().ended);
         assert!(engine.slot.lock().await.worker.is_some());
