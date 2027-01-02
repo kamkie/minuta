@@ -470,9 +470,30 @@ fn origins(spoken: &[Token], display: &[Token]) -> Option<Vec<(usize, usize)>> {
     Some(out.iter().map(|&(a, b)| (row(a), row(b))).collect())
 }
 
+// One archived caption shows a contiguous part of the join. If the entire
+// reading repeats, its first and last occurrences bound each token's range.
+fn reading_origins(spoken: &[Token], reading: &[Token]) -> Option<Vec<(usize, usize)>> {
+    if reading.is_empty() {
+        return None;
+    }
+    let mut runs = spoken
+        .windows(reading.len())
+        .filter(|run| run.iter().zip(reading).all(|(a, b)| a.key == b.key));
+    let first = runs.next()?;
+    let last = runs.next_back().unwrap_or(first);
+    Some(
+        first
+            .iter()
+            .zip(last)
+            .map(|(a, b)| (a.row, b.row))
+            .collect(),
+    )
+}
+
 /// The physical captions, first to last, that the words quoted from one caption
 /// of a join can come from. Joined captions show the same words in the same
-/// order, apart from later corrections.
+/// order, apart from later corrections. A full join has one shown row per
+/// physical caption, including hidden rows. An archived reading has just one.
 pub(in crate::desktop) fn quoted_from(
     physical: &[&str],
     shown: &[&str],
@@ -521,6 +542,8 @@ pub(in crate::desktop) fn quoted_from(
         .eq(display.iter().map(|t| &t.key))
     {
         Some(spoken.iter().map(|t| (t.row, t.row)).collect())
+    } else if shown.len() == 1 && physical.len() > 1 {
+        reading_origins(&spoken, &display).or_else(|| origins(&spoken, &display))
     } else {
         origins(&spoken, &display)
     };

@@ -3206,6 +3206,48 @@ fn joined_quote_excludes_an_earlier_caption_repeating_one_word() {
 }
 
 #[test]
+fn joined_quote_ignores_a_repeated_first_word_in_another_caption() {
+    let mut live = aligned(&["Friday works", "for Friday", "at noon", "Thanks"]);
+    let ids = &[1, 2, 3];
+    resegment(&mut live, ids, &["Friday works", "for", "Friday at noon"]);
+    resegment(&mut live, ids, &["Friday works", "for Friday", "at noon"]);
+    let expected = (1, Some("00:01–00:03".into()));
+    assert_eq!(citation(&live, 3, "Friday at noon"), expected);
+    live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
+    assert_eq!(citation(&live, 3, "Friday at noon"), expected);
+}
+
+#[test]
+fn joined_quote_ignores_a_repeated_last_word_in_another_caption() {
+    let mut live = aligned(&["We meet", "for Friday", "at noon", "before noon"]);
+    let ids = &[2, 3, 4];
+    resegment(&mut live, ids, &["for", "Friday at noon", "before noon"]);
+    resegment(&mut live, ids, &["for Friday", "at noon", "before noon"]);
+    let expected = (1, Some("00:01–00:03".into()));
+    assert_eq!(citation(&live, 3, "Friday at noon"), expected);
+    live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
+    assert_eq!(citation(&live, 3, "Friday at noon"), expected);
+}
+
+#[test]
+fn archived_quote_uses_the_whole_reading_to_locate_an_excerpt() {
+    let from = super::transcript::quoted_from;
+    let rows = ["Friday works", "Friday at noon", "Friday at", "noon"];
+    // Both complete readings can account for the excerpt.
+    assert_eq!(from(&rows, &["Friday at noon"], 0, "Friday"), (1, 2));
+    // An edited reading still uses the words around the correction.
+    assert_eq!(
+        from(&["on", "Friday", "at noon"], &["on Monday at"], 0, "Monday"),
+        (1, 1)
+    );
+    // A full join can lose words to edits, so its original ambiguity remains.
+    assert_eq!(
+        from(&rows, &["Friday at noon", "", "", ""], 0, "Friday"),
+        (0, 2)
+    );
+}
+
+#[test]
 fn joined_quote_requires_timing_for_every_contributor_after_unjoin() {
     let mut live = aligned(&["We meet", "for Friday", "at noon", "Thanks"]);
     for cut in [
