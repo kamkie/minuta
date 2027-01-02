@@ -3169,6 +3169,60 @@ fn details_recording_ranges_cover_repeated_words_in_a_join() {
     assert_eq!(sources.span(0, 1, "Yes.").unwrap().range(), "00:00–00:03");
 }
 
+fn citation(live: &Live, id: u64, quote: &str) -> (usize, Option<String>) {
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    let at = sources.resolve(id, quote).unwrap();
+    (at, sources.span(at, id, quote).map(|s| s.range()))
+}
+
+#[test]
+fn joined_quote_keeps_its_recording_range_across_a_later_cut() {
+    let mut live = aligned(&["Plan is", "ready on Friday", "at noon", "Thanks"]);
+    let quote = "Friday at noon";
+    resegment(&mut live, &[2, 3], &["ready on Friday at noon", ""]);
+    assert_eq!(citation(&live, 2, quote), (1, Some("00:01–00:03".into())));
+    resegment(&mut live, &[1, 2], &["Plan is ready on Friday", "at noon"]);
+    assert_eq!(citation(&live, 2, quote), (0, Some("00:01–00:03".into())));
+}
+
+#[test]
+fn joined_quote_excludes_an_earlier_caption_repeating_one_word() {
+    let mut live = aligned(&["Friday works", "We meet on", "Friday at noon", "Thanks"]);
+    let ids = &[1, 2, 3];
+    resegment(
+        &mut live,
+        ids,
+        &["Friday works", "We", "meet on Friday at noon"],
+    );
+    resegment(
+        &mut live,
+        ids,
+        &["Friday works We meet", "on Friday", "at noon"],
+    );
+    assert_eq!(
+        citation(&live, 3, "meet on Friday at"),
+        (0, Some("00:01–00:03".into()))
+    );
+}
+
+#[test]
+fn joined_quote_requires_timing_for_every_contributor_after_unjoin() {
+    let mut live = aligned(&["We meet", "for Friday", "at noon", "Thanks"]);
+    for cut in [
+        ["for Friday at", "noon"],
+        ["for", "Friday at noon"],
+        ["for Friday", "at noon"],
+    ] {
+        resegment(&mut live, &[2, 3], &cut);
+    }
+    live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
+    let quote = "Friday at noon";
+    assert_eq!(citation(&live, 3, quote), (1, Some("00:01–00:03".into())));
+    live.rows[2].span = None;
+    live.rows = serde_json::from_value(json!(live.rows)).unwrap();
+    assert_eq!(citation(&live, 3, quote), (1, None));
+}
+
 #[test]
 fn details_recording_ranges_preserve_joined_evidence() {
     use crate::{desktop::citations::Citations, store};
