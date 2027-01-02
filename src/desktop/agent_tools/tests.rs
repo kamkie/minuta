@@ -2187,7 +2187,7 @@ fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
 fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
     // Captions, spelling fix, correction that matters, captions it changed.
     type Case<'a> = ([&'a str; 2], Option<[&'a str; 2]>, [&'a str; 2], &'a [u64]);
-    let cases: [Case; 25] = [
+    let cases: [Case; 28] = [
         (
             ["budżeeet", "20 zł"],
             Some(["budżeeet 20", "budżet 20"]),
@@ -2211,9 +2211,32 @@ fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
         (["budżet", "20 zł"], None, ["budżet 20", "budżet 12"], &[2]),
         (["budżet 20", "zł"], None, ["20 zł", "12 zł"], &[1]),
         (["budżet", "20 zł"], None, ["budżet 20", "budżet 120"], &[2]),
-        // New words belong to the quoted words beside them.
-        (["budżet", "20 zł"], None, ["20", "nie 20"], &[2]),
-        (["budżet", "20 zł"], None, ["budżet", "budżet wynosi"], &[1]),
+        // New words say something about the words on both sides.
+        (["budżet", "20 zł"], None, ["20", "nie 20"], &[1, 2]),
+        (
+            ["budżet", "20 zł"],
+            None,
+            ["budżet", "budżet wynosi"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will ship", "can not ship"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will", "can not"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["we will", "we can"],
+            &[1],
+        ),
         (
             ["budżet", "20 zł"],
             None,
@@ -2411,7 +2434,7 @@ fn added_words_concern_the_captions_on_both_sides() {
     // Captions, edits, then captions that a hint in flight and a hint that was
     // shown before the last edit can no longer rely on.
     type Case<'a> = ([&'a str; 2], Vec<Value>, &'a [u64], &'a [u64]);
-    let cases: [Case; 9] = [
+    let cases: [Case; 13] = [
         // The added word moves to the next caption.
         (
             ["we can", "ship Friday"],
@@ -2443,7 +2466,7 @@ fn added_words_concern_the_captions_on_both_sides() {
                 fix("pay", "pay 20"),
             ],
             &[],
-            &[1],
+            &[1, 2],
         ),
         (
             ["we pay", "20 dollars"],
@@ -2479,6 +2502,50 @@ fn added_words_concern_the_captions_on_both_sides() {
             ],
             &[1, 2],
             &[1, 2],
+        ),
+        // So does a removed part of a word.
+        (
+            ["we need twenty-", "five seats"],
+            vec![
+                join(&["we need twenty-five seats"]),
+                fix("twenty-five", "twenty"),
+                fix("twenty", "twenty-five"),
+            ],
+            &[],
+            &[1],
+        ),
+        (
+            ["we need twenty-", "five seats"],
+            vec![
+                join(&["we need twenty-five seats"]),
+                fix("twenty-five", "twenty"),
+                fix("twenty", "twenty-five"),
+                fix("twenty-five", "twenty-six"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we use GPT-", "4"],
+            vec![
+                join(&["we use GPT-4"]),
+                fix("GPT-4", "GPT"),
+                fix("GPT", "GPT-4"),
+                fix("GPT-4", "GPT-5"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        // The text is back, but with the added word instead of the original.
+        (
+            ["it is", "can we"],
+            vec![
+                fix("is", "is can"),
+                join(&["it is", "can can we"]),
+                json!({"op":"correct","turn_id":2,"heard":"can can","likely":"can","reason":"Audio","confidence":0.99}),
+            ],
+            &[2],
+            &[2],
         ),
         // Two words become one and come back.
         (
@@ -2532,6 +2599,35 @@ fn added_words_concern_the_captions_on_both_sides() {
         let found = live.edits.corrected(last, &read);
         assert_eq!(found.into_iter().collect::<Vec<_>>(), shown, "{case}");
     }
+}
+
+#[test]
+fn moving_a_boundary_back_and_forth_does_not_add_up() {
+    let rows = |a: &str, b: &str| vec![(1, a.to_owned()), (2, b.to_owned())];
+    let (x, y) = (
+        rows("we will", "ship Friday"),
+        rows("we will ship", "Friday"),
+    );
+    let mut edits = Edits::default();
+    for _ in 0..200 {
+        edits.extend(vec![Edit::moved(x.clone(), &y), Edit::moved(y.clone(), &x)]);
+    }
+    edits.extend(vec![Edit::moved(x, &y)]);
+    let from = edits.len();
+    let quote = "we will ship";
+    // Each letter of the new word stands for all three, across the boundary.
+    edits.extend(
+        Edit::corrected(1, quote.into(), "delivery", quote, true)
+            .into_iter()
+            .collect(),
+    );
+    edits.extend(
+        Edit::corrected(1, "delivery".into(), "sale", "delivery", true)
+            .into_iter()
+            .collect(),
+    );
+    let found = edits.corrected(from + 1, &[(1, 0), (2, 0)].into());
+    assert_eq!(found.into_iter().collect::<Vec<_>>(), [1, 2]);
 }
 
 #[test]

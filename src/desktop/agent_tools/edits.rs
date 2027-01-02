@@ -16,9 +16,9 @@ pub(in crate::desktop) type Read = BTreeMap<u64, usize>;
 /// A character, and whether it is a letter as counted here.
 type Char = (char, bool);
 
-/// Letters of one caption. What was added between two letters stands for both
-/// of them, and for whatever was removed there earlier.
-#[derive(Clone, PartialEq)]
+/// Letters of one caption. What was added stands for the letters beside it, and
+/// for whatever was removed there earlier. That can be all it stands for.
+#[derive(Clone)]
 struct Place {
     letters: Range<usize>,
     added: bool,
@@ -203,7 +203,7 @@ impl Edit {
         }
         let kept = |step: &Step| matches!(step, (Some(i), Some(j)) if same(&old[*i], &new[*j]));
         let mut origin = vec![];
-        let mut changed = BTreeSet::new();
+        let (mut changed, mut beside) = (BTreeSet::new(), vec![]);
         let (mut i, mut j) = (0, 0);
         for part in align(&old, &new, |a, b| same(a, b)).chunk_by(|a, b| kept(a) == kept(b)) {
             let (from, first) = (i, j);
@@ -220,13 +220,16 @@ impl Edit {
                 continue;
             }
             let (a, b) = (old[from..i].join(&SPACE), new[first..j].join(&SPACE));
-            if !material || i - from < 2 || same(&a, &b) {
+            let respelled = same(&a, &b);
+            if j - first > i - from && !respelled {
+                // An added word says something about the words on both sides,
+                // like a "not" between two captions.
+                beside.extend(starts[from].checked_sub(1));
+                beside.push(starts[i]);
+            }
+            if !material || i - from < 2 || respelled {
                 let (letters, differs) = respell(&a, &b, starts[from]);
                 origin.extend(letters);
-                if i == from {
-                    // New words say something about the quoted words beside them.
-                    changed.extend([starts[from].saturating_sub(1), starts[from]]);
-                }
                 changed.extend(differs);
             } else if i - from == j - first {
                 for k in 0..i - from {
@@ -248,8 +251,10 @@ impl Edit {
         let len = size(&was);
         let after = (span.end < len).then_some(span.end);
         fill(&mut origin, start.checked_sub(1), after);
-        changed.retain(|at| material && span.contains(at));
-        if material && changed.is_empty() {
+        changed.extend(beside.into_iter().filter(|at| *at < len));
+        if !material {
+            changed.clear();
+        } else if changed.is_empty() {
             changed.extend(span.clone());
         }
         let new = (size(&now) + size(quote)).saturating_sub(len);
@@ -290,7 +295,7 @@ impl Edit {
             out.push((id, place));
             return;
         };
-        let Place { letters, mut added } = place;
+        let Place { letters, added } = place;
         match &self.change {
             Change::Corrected {
                 span,
@@ -299,44 +304,48 @@ impl Edit {
                 len,
                 ..
             } => {
-                let mut back = |at: usize| {
+                let back = |at: usize| {
                     if at < span.start {
-                        at..at + 1
+                        Place::at(at)
                     } else if at >= span.start + new {
-                        let at = at - new + span.len();
-                        at..at + 1
+                        Place::at(at - new + span.len())
                     } else {
                         let place = origin.get(at - span.start).or(origin.last());
                         let place = place.cloned().flatten();
-                        let place = place.unwrap_or_else(|| Place::at(span.start));
-                        added |= place.added;
-                        place.letters
+                        place.unwrap_or_else(|| Place::at(span.start))
                     }
                 };
-                let (mut start, mut end) = (back(letters.start).start, back(letters.end - 1).end);
-                // Something can have been removed at the edge of the caption.
-                if added && letters.start == 0 {
-                    start = 0;
+                let (mut start, mut end, mut added) = (*len, 0, added);
+                if !letters.is_empty() {
+                    let (first, last) = (back(letters.start), back(letters.end - 1));
+                    (start, end) = (first.letters.start, last.letters.end);
+                    added |= first.added || last.added;
                 }
-                if added && letters.end == len + new - span.len() {
-                    end = *len;
+                if added {
+                    // Include what was removed up to the next remaining letters.
+                    let left = letters
+                        .start
+                        .checked_sub(1)
+                        .map_or(0, |at| back(at).letters.end);
+                    let last = letters.end == len + new - span.len();
+                    let right = if last {
+                        *len
+                    } else {
+                        back(letters.end).letters.start
+                    };
+                    (start, end) = (start.min(left).min(right), end.max(right).max(left));
                 }
                 let letters = start..end;
                 out.push((id, Place { letters, added }));
             }
             Change::Moved { before, after } => {
                 let base = after[..row].iter().sum::<usize>();
-                let total = after.iter().sum::<usize>();
-                let (mut start, mut end) = (base + letters.start, base + letters.end);
-                if added {
-                    start -= usize::from(letters.start == 0 && base > 0);
-                    end += usize::from(letters.end == after[row] && end < total);
-                }
+                let (start, end) = (base + letters.start, base + letters.end);
                 let mut base = 0;
                 for ((id, _), len) in self.before.iter().zip(before) {
-                    let letters = start.max(base)..end.min(base + len);
-                    if !letters.is_empty() {
-                        let letters = letters.start - base..letters.end - base;
+                    let (from, to) = (start.max(base), end.min(base + len));
+                    if from < to || added && from == to {
+                        let letters = from - base..to - base;
                         out.push((*id, Place { letters, added }));
                     }
                     base += len;
@@ -365,12 +374,23 @@ impl Edits {
         let (mut places, mut earlier) = (vec![(id, Place::at(at))], vec![]);
         let mut found = BTreeSet::new();
         for seen in (first..=seen).rev() {
-            let ids = places.iter().map(|(id, _)| *id);
+            let held = places.iter().filter(|(_, p)| !p.letters.is_empty());
+            let ids = held.map(|(id, _)| *id);
             found.extend(ids.filter(|id| read.get(id) == Some(&seen)));
             if seen > first {
                 for (id, place) in places.drain(..) {
                     self.0[seen - 1].undo(id, place, &mut earlier);
                 }
+                // Words that move back and forth must not add up.
+                earlier.sort_unstable_by_key(|(id, p)| (*id, p.letters.start));
+                earlier.dedup_by(|(b, next), (a, place)| {
+                    let joined = a == b && next.letters.start <= place.letters.end;
+                    if joined {
+                        place.letters.end = place.letters.end.max(next.letters.end);
+                        place.added |= next.added;
+                    }
+                    joined
+                });
                 std::mem::swap(&mut places, &mut earlier);
             }
         }
@@ -403,13 +423,17 @@ impl Edits {
     pub fn outdated(&self, read: &Read, rows: &[TranscriptTurn]) -> BTreeSet<u64> {
         let mut found = self.changes(0, read);
         found.retain(|id, first| {
-            let (now, _) = self.wording(*id, self.len(), read, rows);
+            let (now, held) = self.wording(*id, self.len(), read, rows);
             !(read[id]..=*first).any(|seen| {
-                let (words, places) = self.wording(*id, seen, read, rows);
+                let (words, letters) = self.wording(*id, seen, read, rows);
                 // An added word can move to a caption next to these.
+                let places = letters.iter().map(|(id, _)| *id).collect();
                 let group = self.group(places, read[id]);
                 let mut group = rows.iter().filter(|r| group.contains(&r.turn_id));
-                words == now || group.all(|r| self.text(r, seen) == self.text(r, self.len()))
+                // Later corrections must still find the words that are back.
+                words == now
+                    || letters.is_subset(&held)
+                        && group.all(|r| self.text(r, seen) == self.text(r, self.len()))
             })
         });
         found.into_keys().collect()
@@ -439,14 +463,14 @@ impl Edits {
     }
 
     /// What the words of a caption in `read` say after the first `seen` edits,
-    /// and the captions that hold them.
+    /// and which letters of which captions that is.
     fn wording(
         &self,
         id: u64,
         seen: usize,
         read: &Read,
         rows: &[TranscriptTurn],
-    ) -> (Vec<String>, BTreeSet<u64>) {
+    ) -> (Vec<String>, BTreeSet<(u64, usize)>) {
         let first = read.values().min().copied().unwrap_or_default();
         let edits = self.0[first..].iter().flat_map(|edit| &edit.before);
         let edited: BTreeSet<_> = edits.map(|(id, _)| *id).collect();
@@ -459,7 +483,8 @@ impl Edits {
             if !mine.contains(&true) {
                 continue;
             }
-            places.insert(row.turn_id);
+            let held = mine.iter().enumerate().filter(|(_, mine)| **mine);
+            places.extend(held.map(|(at, _)| (row.turn_id, at)));
             words.push(' ');
             // Spaces and punctuation stay with the letter before them.
             let (mut letters, mut apart) = (0, true);
