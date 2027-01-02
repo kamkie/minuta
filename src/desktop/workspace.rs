@@ -86,6 +86,7 @@ pub(super) struct MeetingSession {
     pub image: Option<Vec<u8>>,
     pub files: Vec<documents::Reference>,
     pub selected: Option<usize>,
+    pub cited_span: Option<(u64, store::TurnSpan)>,
     pub priority: String,
     pub voice_hint: Option<String>,
     pub recent_status: Option<(u64, &'static str)>,
@@ -900,22 +901,28 @@ impl Desktop {
                     self.click(A::Hint, w, cx);
                 }
             }
-            A::TurnEvidence(id) => {
+            A::TurnEvidence(id) | A::TimedEvidence(id, _) => {
+                self.session.cited_span = match action {
+                    A::TimedEvidence(_, span) => Some((id, span)),
+                    _ => None,
+                };
                 if let Some(index) = store::TranscriptTurn::presentation_index(&self.turns, id) {
                     self.reveal_evidence(index);
                 }
             }
             A::Evidence(i) => {
+                self.session.cited_span = None;
                 if let Some(item) = self.topics.topics.get(i) {
                     self.session.selected = Some(i);
                     if !self.recording {
                         self.session.tab = Tab::Full;
                     }
-                    if let Some(n) = item
-                        .fields
-                        .get("evidence")
-                        .and_then(|v| citations::Citations::new(&self.turns).proof(v))
+                    let sources = citations::Citations::new(&self.turns);
+                    if let Some(v) = item.fields.get("evidence")
+                        && let Some(n) = sources.proof(v)
                     {
+                        self.session.cited_span =
+                            sources.proof_span(n, v).map(|s| (self.turns[n].turn_id, s));
                         self.reveal_evidence(n);
                     }
                 }

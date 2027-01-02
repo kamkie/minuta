@@ -609,6 +609,25 @@ fn muted_coverage_never_rewinds_on_pause() {
 }
 
 #[test]
+fn details_recording_ranges_preserve_public_text_across_partial_mute() {
+    let mut c = Captions::default();
+    let t = std::time::Instant::now();
+    for ms in [0, 800, 1600] {
+        c.observe_mute(ms, Some((t + Duration::from_millis(ms), true)));
+    }
+    c.observe_mute(1700, None);
+    c.spans.insert((1200, 0), (2400, 0));
+    c.insert(1200, 0, "I will send it.");
+    let rows = c.turns();
+    assert!(rows[0].private_audio);
+    assert_eq!(c.mic_label(1200), "Ja");
+    assert_eq!(
+        crate::notes::timed_speech(&c.transcript(), &rows, 0),
+        "[00:01–00:03] Ja · I will send it."
+    );
+}
+
+#[test]
 fn muted_attribution_tracks_capture_and_survives_reload() {
     let mut c = Captions::default();
     let t = std::time::Instant::now();
@@ -2277,6 +2296,10 @@ fn resegment_live_stop_export_audio_and_atomic_undo() {
     let projected = text.lines().nth(1).unwrap();
     assert_eq!(store::dialogue(&text, &rows), projected);
     assert_eq!(crate::notes::speech(&text, &rows), projected);
+    assert_eq!(
+        crate::notes::timed_speech(&text, &rows, 0),
+        "[00:00–00:01] Ada · dalsza\n[00:00–00:01] Ada · krawędź,\n[00:01–00:02] Ada · ta od nas"
+    );
     let md = std::fs::read_to_string(dir.join("Minuta.md")).unwrap();
     assert_eq!(md.matches("[00:00]").count(), 1, "{md}");
     assert!(md.contains("dalsza krawędź, ta od nas"));

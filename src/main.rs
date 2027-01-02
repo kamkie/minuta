@@ -1179,9 +1179,10 @@ async fn assist(
         let mut seed = String::new();
         if let Some(draft) = request.extra.draft.take() {
             let speech = notes::speech(&doc.transcript, &doc.turns);
-            if let Some(tail) = draft.tail(&speech) {
-                doc.transcript = tail.to_owned();
-                doc.turns.clear(); // Already expanded by notes::speech.
+            if draft.tail(&speech).is_some() {
+                doc.transcript =
+                    notes::timed_speech(&doc.transcript, &doc.turns, draft.speech.lines().count());
+                doc.turns.clear(); // Already expanded and timed.
                 seed = draft.text;
             }
         }
@@ -1202,7 +1203,7 @@ async fn assist(
             if !doc.transcript.is_empty() || seed.is_empty() || incomplete {
                 let current = store::document(&dir)?;
                 let mut material = serde_json::json!({
-                    "speech":notes::speech(&current.transcript,&current.turns),
+                    "speech":notes::timed_speech(&current.transcript,&current.turns,0),
                     "terms":request.glossary,"note_style":request.extra.note_style,
                     "meeting_context":request.extra.meeting_context,"goal":request.extra.goal,
                     "user_notes":request.extra.manual
@@ -1226,7 +1227,7 @@ async fn assist(
                     Ok(note) => seed = note,
                     Err(error) => {
                         let remaining = if seed.is_empty() {
-                            notes::speech(&current.transcript, &current.turns)
+                            notes::timed_speech(&current.transcript, &current.turns, 0)
                         } else {
                             doc.transcript
                         };

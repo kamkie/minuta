@@ -724,11 +724,33 @@ pub struct Correction {
     pub source: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TurnSpan {
     pub start: u64,
     pub end: u64,
     pub source: usize,
+}
+
+impl TurnSpan {
+    pub fn cover(self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+            source: self.source,
+        }
+    }
+
+    fn clock(seconds: u64) -> String {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+
+    pub fn end_time(self) -> String {
+        Self::clock(self.end.div_ceil(1000))
+    }
+
+    pub fn range(self) -> String {
+        format!("{}–{}", Self::clock(self.start / 1000), self.end_time())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1014,6 +1036,121 @@ impl TranscriptTurn {
 
     pub fn hidden(&self) -> bool {
         self.resegment.is_some() && self.visible().is_empty()
+    }
+
+    /// Partition only the displayed words, never the underlying private or
+    /// superseded text. A later edit can leave just the group interval known.
+    pub fn timed_parts(&self, rows: &[Self]) -> Vec<(&str, TurnSpan)> {
+        let valid = |row: &Self| row.span.filter(|s| s.start < s.end);
+        let Some(join) = &self.resegment else {
+            return valid(self)
+                .map(|s| (self.visible(), s))
+                .into_iter()
+                .collect();
+        };
+        let mut group = Vec::new();
+        for id in &join.group {
+            let Some(row) = rows.iter().find(|r| r.turn_id == *id) else {
+                return vec![];
+            };
+            let Some(span) = valid(row) else {
+                return vec![];
+            };
+            if row.private_audio || row.resegment.as_ref().is_none_or(|s| s.group != join.group) {
+                return vec![];
+            }
+            group.push((row, span));
+        }
+        // A resegment preserves the character sequence across moved cuts.
+        // Match by position so repeated words keep their own recording times.
+        let words =
+            |c: &char| !c.is_whitespace() && !matches!(c, '.' | ',' | ':' | ';' | '?' | '!' | '…');
+        let physical: Vec<_> = group
+            .iter()
+            .flat_map(|(row, span)| {
+                row.display_text
+                    .chars()
+                    .filter(words)
+                    .map(move |c| (c, *span))
+            })
+            .collect();
+        let visible: Vec<_> = group
+            .iter()
+            .flat_map(|(row, _)| {
+                let mut token_start = 0;
+                row.visible().char_indices().filter_map(move |(at, c)| {
+                    if c.is_whitespace() {
+                        token_start = at + c.len_utf8();
+                    }
+                    words(&c).then_some((c, row.turn_id, token_start))
+                })
+            })
+            .collect();
+        // A later correction can change the length. Keep the matching ends
+        // anchored and use the covered interval for the changed middle.
+        let common = physical
+            .iter()
+            .zip(&visible)
+            .take_while(|(a, b)| a.0.to_lowercase().eq(b.0.to_lowercase()))
+            .count();
+        let tail = physical
+            .iter()
+            .rev()
+            .zip(visible.iter().rev())
+            .take_while(|(a, b)| a.0.to_lowercase().eq(b.0.to_lowercase()))
+            .count();
+        let changed = physical
+            .get(common..physical.len() - tail)
+            .into_iter()
+            .flatten()
+            .map(|(_, span)| *span)
+            .reduce(TurnSpan::cover)
+            .or_else(|| {
+                physical
+                    .get(common.saturating_sub(1))
+                    .map(|(_, span)| *span)
+            });
+        // A correction can cross a physical cut inside a word or number.
+        // Give the whole token the interval of all its characters.
+        let mut tokens = Vec::<(usize, TurnSpan)>::new();
+        for (i, &(_, id, at)) in visible.iter().enumerate() {
+            if id != self.turn_id {
+                continue;
+            }
+            let from_start = (i < common).then(|| physical[i].1);
+            let from_end = (i >= visible.len() - tail)
+                .then(|| physical[physical.len() - (visible.len() - i)].1);
+            let span = match (from_start, from_end) {
+                (Some(a), Some(b)) => a.cover(b),
+                (Some(s), _) | (_, Some(s)) => s,
+                _ => match changed {
+                    Some(s) => s,
+                    None => return vec![],
+                },
+            };
+            if let Some((token_start, interval)) = tokens.last_mut()
+                && *token_start == at
+            {
+                *interval = interval.cover(span);
+            } else {
+                tokens.push((at, span));
+            }
+        }
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut current = None;
+        for (at, span) in tokens {
+            if let Some(previous) = current.replace(span)
+                && previous != span
+            {
+                parts.push((&self.visible()[start..at], previous));
+                start = at;
+            }
+        }
+        if let Some(span) = current {
+            parts.push((&self.visible()[start..], span));
+        }
+        parts
     }
 
     /// Keep word ownership across a correction confined to one speaker.
@@ -1338,10 +1475,7 @@ pub fn final_material(dir: &Path, doc: &Document, glossary: &[String]) -> Result
         }
     }
     material.push_str("\nTranskrypcja spotkania:\n");
-    material.push_str(&crate::live::meeting_speech(&dialogue(
-        &doc.transcript,
-        &doc.turns,
-    )));
+    material.push_str(&crate::notes::timed_speech(&doc.transcript, &doc.turns, 0));
     Ok(material)
 }
 

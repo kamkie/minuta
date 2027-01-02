@@ -2437,6 +2437,272 @@ fn delta_resegment_respects_word_and_number_boundaries_at_cuts() {
 }
 
 #[test]
+fn details_recording_ranges_preserve_redaction() {
+    let text = "[00:00] Ada · Public\n[00:02] Ja (muted) · Hidden\n[00:04] Ja → Minuta · Command\n[00:06] Ja · I will send it.";
+    let mut rows = TranscriptTurn::legacy(text);
+    for (i, row) in rows.iter_mut().enumerate() {
+        let start = i as u64 * 2_000;
+        row.span = Some(crate::store::TurnSpan {
+            start,
+            end: start + 1_500,
+            source: 0,
+        });
+    }
+    rows[3].private_audio = true;
+    let live = turns(text, &rows, 0);
+    assert_eq!(live[3]["text"], "I will send it.");
+    assert_eq!(live[3]["range"], "00:06–00:08");
+    assert!(
+        live[1..3]
+            .iter()
+            .all(|t| t["muted"] == true && t["text"] == "")
+    );
+    let batch = crate::desktop::assistant::agent_turns(text, &rows);
+    assert_eq!(batch[0]["range"], "00:00–00:02");
+    assert!(
+        batch[1..]
+            .iter()
+            .all(|t| t["range"].is_null() && t["text"].as_str().unwrap_or_default().is_empty())
+    );
+    assert_eq!(
+        crate::notes::timed_speech(text, &rows, 0),
+        "[00:00–00:02] Ada · Public\n[00:06–00:08] Ja · I will send it."
+    );
+    assert_eq!(
+        crate::notes::timed_speech(text, &rows, 1),
+        "[00:06–00:08] Ja · I will send it."
+    );
+}
+
+#[test]
+fn details_recording_ranges_time_each_speaker_and_the_draft_tail() {
+    use crate::store::{SpeakerPart, TurnSpan};
+    let line = "[00:48] Rozmówcy · Plan. Grobowiec.";
+    let mut rows = TranscriptTurn::legacy(line);
+    rows[0].span = Some(TurnSpan {
+        start: 48_000,
+        end: 63_200,
+        source: 1,
+    });
+    rows[0].dialogue = vec![
+        SpeakerPart {
+            start: 48_000,
+            speaker: "Ada".into(),
+            text: "Plan. ".into(),
+        },
+        SpeakerPart {
+            start: 58_000,
+            speaker: "Ben".into(),
+            text: "Grobowiec.".into(),
+        },
+    ];
+    let tail = "[00:58–01:04] Ben · Grobowiec.";
+    assert_eq!(
+        crate::notes::timed_speech(line, &rows, 0),
+        format!("[00:48–00:58] Ada · Plan.\n{tail}")
+    );
+    assert_eq!(crate::notes::timed_speech(line, &rows, 1), tail);
+    assert_eq!(
+        crate::notes::speech(line, &rows),
+        "[00:48] Ada · Plan.\n[00:58] Ben · Grobowiec."
+    );
+}
+
+#[test]
+fn details_recording_ranges_keep_unchanged_words_after_a_join_edit() {
+    use crate::desktop::citations::Citations;
+    let mut live = aligned(&["Plan.", "Pomiar.", "20 m²."]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Plan. Pomiar. 20 m²."]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    live.rows[0].edit_wording("Plany. Pomiar. 20 m².".into());
+    let sources = Citations::new(&live.rows);
+    for id in [3, 1] {
+        let i = sources.resolve(id, "20 m²").unwrap();
+        assert_eq!(sources.span(i, id, "20 m²"), live.rows[2].span);
+    }
+}
+
+#[test]
+fn details_recording_ranges_keep_corrected_tokens_whole() {
+    let both = "00:00–00:02";
+    let second = "00:01–00:02";
+    for (before, edited, token, range) in [
+        (
+            ["Kowalksi", "Cena 120 euro"],
+            "Kowalski Cena 150 euro",
+            "150",
+            both,
+        ),
+        (["grobo", "wiec"], "grobowiec", "grobowiec", both),
+        (["1.", "5"], "1.5", "1.5", both),
+        // The inserted word overlaps both possible alignments at the cut.
+        (["Plan.", "Pomiar."], "Plan. Pan Pomiar.", "Pan", both),
+        (["Żółć", "120 zł"], "Żółw 150 zł", "Żółw", both),
+        (
+            ["Plan.", "Pomiar."],
+            "Plan. \u{2003}…Pomiar.",
+            "…Pomiar.",
+            second,
+        ),
+        (["東京", "駅"], "東京駅", "東京駅", both),
+    ] {
+        let mut live = aligned(&before);
+        let rev = live.rev("transcript_rev");
+        let join = boundary(&[1, 2], &[&before.join(" ")]);
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[join]}));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        live.rows[0].edit_wording(edited.into());
+        let row = &live.rows[0];
+        let parts = row.timed_parts(&live.rows);
+        assert_eq!(
+            parts.iter().map(|(s, _)| *s).collect::<String>(),
+            row.visible()
+        );
+        for pair in parts.windows(2) {
+            assert!(
+                pair[0].0.ends_with(char::is_whitespace)
+                    || pair[1].0.starts_with(char::is_whitespace),
+                "{parts:?}"
+            );
+            assert_ne!(pair[0].1, pair[1].1);
+        }
+        let line = format!("[00:00] Ada · {edited}");
+        let timed = crate::notes::timed_speech(&line, &live.rows, 0);
+        assert!(
+            timed
+                .lines()
+                .any(|line| line.starts_with(&format!("[{range}]")) && line.contains(token)),
+            "{timed}"
+        );
+        let batch = turns(&line, &live.rows, 0);
+        if parts.len() == 1 {
+            assert_eq!(batch[0]["range"], range);
+        } else {
+            assert!(
+                batch[0]["recording_parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p[0] == range && p[1].as_str().unwrap().contains(token))
+            );
+        }
+    }
+}
+
+#[test]
+fn details_recording_ranges_cover_repeated_words_in_a_join() {
+    let mut live = aligned(&["Yes.", "No.", "Yes.", "Next."]);
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3, 4], &["Yes. No. Yes. Next."]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let sources = crate::desktop::citations::Citations::new(&live.rows);
+    assert_eq!(sources.span(0, 1, "Yes.").unwrap().range(), "00:00–00:03");
+}
+
+#[test]
+fn details_recording_ranges_preserve_joined_evidence() {
+    use crate::{desktop::citations::Citations, store};
+    let mut live = aligned(&["Plan.", "Pomiar.", "Powierzchnia 20 m²."]);
+    for (row, (start, end)) in
+        live.rows
+            .iter_mut()
+            .zip([(111_200, 125_000), (125_000, 130_000), (130_100, 136_900)])
+    {
+        row.span = Some(crate::store::TurnSpan {
+            start,
+            end,
+            source: 1,
+        });
+    }
+    let rev = live.rev("transcript_rev");
+    let op = boundary(&[1, 2, 3], &["Plan. Pomiar. Powierzchnia 20 m²."]);
+    let result = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&result), ["ok"], "{result}");
+    let batch = turns(&live.transcript, &live.rows, 0);
+    assert_eq!(batch[0]["range"], "01:51–02:17");
+    // Both the draft and the editor can stop after the visible row, before
+    // the hidden contributors. The cutoff controls output, not provenance.
+    let prefix = live.transcript.lines().next().unwrap();
+    let window = crate::desktop::assistant::turns_in(&live.transcript, &live.rows, 0..1);
+    assert_eq!(window, batch[..1]);
+    assert_eq!(
+        crate::notes::timed_speech(prefix, &live.rows, 0),
+        "[01:51–02:05] Ada · Plan.\n[02:05–02:10] Ada · Pomiar.\n[02:10–02:17] Ada · Powierzchnia 20 m²."
+    );
+    assert_eq!(
+        batch[0]["recording_parts"][2],
+        json!(["02:10–02:17", "Powierzchnia 20 m²."])
+    );
+    let interval = batch[0]["recording_parts"][2][0].as_str().unwrap();
+    let reply = note(
+        &mut live,
+        0,
+        json!([
+            {"op":"set_tldr","markdown":"Pomiar zakończony."},
+            section("plan", "Zbadano teren."),
+            {"op":"upsert_section","layer":"details","section_id":"pomiar","heading":"Pomiar",
+             "markdown":format!("{interval} · Ada · 20 m²")}
+        ]),
+    );
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    store::save(
+        dir,
+        &store::Meeting {
+            id: "20250102030405006".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::save_turns(dir, &live.rows).unwrap();
+    std::fs::write(dir.join("transcript.txt"), &live.transcript).unwrap();
+    std::fs::write(dir.join("summary.md"), live.engine.note.summary()).unwrap();
+    let doc = store::export(dir).unwrap();
+    let (overview, details) = store::note_parts(&doc.summary);
+    assert_eq!(
+        store::note_layers(overview),
+        (
+            "## TL;DR\n\nPomiar zakończony.",
+            "### plan\n\nZbadano teren."
+        )
+    );
+    assert_eq!(details, "### Pomiar\n\n02:10–02:17 · Ada · 20 m²");
+    assert!(
+        std::fs::read_to_string(dir.join("Minuta.md"))
+            .unwrap()
+            .contains(details)
+    );
+    assert!(
+        store::final_material(dir, &doc, &[])
+            .unwrap()
+            .contains("[02:10–02:17] Ada · Powierzchnia 20 m².")
+    );
+    let sources = Citations::new(&doc.turns);
+    for (quote, expected) in [
+        ("20 m²", "02:10–02:17"),
+        ("Pomiar. Powierzchnia", "02:05–02:17"),
+    ] {
+        let i = sources.resolve(1, quote).unwrap();
+        assert_eq!(i, 0);
+        assert_eq!(sources.span(i, 1, quote).unwrap().range(), expected);
+    }
+    // A replacement may no longer align. Only the public edit goes back to Astra.
+    live.rows[0].edit_wording("Plan. Pomiar.".into());
+    let edited = live.transcript.replace(" Powierzchnia 20 m².", "");
+    let batch = turns(&edited, &live.rows, 0);
+    assert_eq!(batch[0]["range"], "01:51–02:10");
+    assert!(!json!(batch).to_string().contains("20 m²"));
+    assert_eq!(
+        crate::notes::timed_speech(&edited, &live.rows, 0),
+        "[01:51–02:05] Ada · Plan.\n[02:05–02:10] Ada · Pomiar."
+    );
+}
+
+#[test]
 fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     use crate::{
         desktop::citations::Citations,
@@ -2467,6 +2733,7 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     let targets = Citations::new(&rows);
     assert_eq!(targets.proof(&delayed), Some(0));
     assert_eq!(targets.proof(&joined), Some(1));
+    assert_eq!(targets.proof_span(1, &joined), rows[2].span);
     assert_eq!(targets.resolve(3, "Monday"), Some(1));
     assert_eq!(targets.resolve(2, "Friday. Ship"), Some(0));
     assert_eq!(targets.resolve(2, "Review"), None);
@@ -2481,6 +2748,11 @@ fn timeline_citations_follow_cuts_while_analysis_is_in_flight_and_after_undo() {
     let targets = Citations::new(&doc.turns);
     assert_eq!(targets.proof(&delayed), Some(1));
     assert_eq!(targets.proof(&joined), Some(2));
+    assert_eq!(targets.proof_span(2, &joined), doc.turns[2].span);
+    assert_eq!(
+        targets.span(1, 2, "Ship on Monday").unwrap().range(),
+        "00:01–00:03"
+    );
     assert_eq!(targets.resolve(2, "Ship on Monday"), Some(1));
     assert_eq!(targets.resolve(1, "friday."), Some(1));
     for (row, old) in doc.turns.iter().zip(&before) {

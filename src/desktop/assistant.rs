@@ -38,10 +38,20 @@ impl Hint {
 
 use store::TranscriptTurn;
 pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Value> {
+    turns_in(text, rows, start..rows.len())
+}
+
+/// Limit the output, keeping contributors beyond the cutoff available for joined captions.
+pub(super) fn turns_in(
+    text: &str,
+    rows: &[TranscriptTurn],
+    range: std::ops::Range<usize>,
+) -> Vec<Value> {
     text.lines()
         .zip(rows)
         .enumerate()
-        .skip(start)
+        .take(range.end)
+        .skip(range.start)
         .map(|(index, (line, row))| {
             let (time, speaker, _) = actions::split_line(line);
             // Keep physical indices for cursors and revision checks. The
@@ -55,6 +65,14 @@ pub(super) fn turns(text: &str, rows: &[TranscriptTurn], start: usize) -> Vec<Va
             let mut turn = json!({
                 "turn_id":row.turn_id,"index":index,"time":time,"speaker":speaker,"text":row.evidence_text()
             });
+            let parts = row.timed_parts(rows);
+            if let Some(span) = parts.iter().map(|(_, s)| *s).reduce(store::TurnSpan::cover) {
+                turn["range"] = json!(span.range());
+                if parts.len() > 1 {
+                    turn["recording_parts"] = parts.iter()
+                        .map(|(text, span)| json!([span.range(), text.trim()])).collect();
+                }
+            }
             if speaker=="Ja" {turn["role"]=json!("self");}
             if !row.parts(line).is_empty(){turn["dialogue"]=json!(row.parts(line));}
             if row.manual_edit.is_none() && row.correction.as_ref().is_some_and(|c| c.source=="memory") {
@@ -1455,7 +1473,7 @@ impl Desktop {
                 .collect();
             self.session.update_highlights = !self.session.finishing || self.prefs.auto_notes;
             (
-                turns(&snapshot, &self.turns[..end], i.saturating_sub(12)),
+                turns_in(&snapshot, &self.turns, i.saturating_sub(12)..end),
                 i,
                 cursor,
                 false,
@@ -1470,8 +1488,11 @@ impl Desktop {
                 first = first.saturating_sub(3);
                 if let Some(missed) = self.missed_notes().filter(|i| *i < first) {
                     first = missed;
-                    let rows = &self.turns[..cursor.len()];
-                    batch = turns(&snapshot, rows, first.saturating_sub(12));
+                    batch = turns_in(
+                        &snapshot,
+                        &self.turns,
+                        first.saturating_sub(12)..cursor.len(),
+                    );
                 }
             } else if first == cursor.len() && !pending_work && !suggest {
                 self.last_analysis = snapshot.clone();
@@ -1720,7 +1741,7 @@ impl Desktop {
                 _ => end.saturating_sub(12).min(sent.first),
             }
             .min(end);
-            let recent = turns(&sent.snapshot, &sent.rows[..end], start)
+            let recent = turns_in(&sent.snapshot, &sent.rows, start..end)
                 .into_iter()
                 .filter(|t| t["hidden"] != true)
                 .collect();

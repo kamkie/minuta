@@ -2,6 +2,13 @@ use super::settings::norm;
 use super::view::{clock, column, disclosure, heading, left_row, row};
 use super::*;
 
+fn jump(row: &store::TranscriptTurn, span: Option<store::TurnSpan>) -> A {
+    match span {
+        Some(s) if row.resegment.is_some() => A::TimedEvidence(row.turn_id, s),
+        _ => A::TurnEvidence(row.turn_id),
+    }
+}
+
 #[derive(Default)]
 struct Proof<'a> {
     scope: String,
@@ -516,12 +523,14 @@ impl Desktop {
                     && let Some(raw) = self.lines.get(n)
                 {
                     let (time, speaker, _) = actions::split_line(raw);
+                    let span = sources.proof_span(n, &r["resolution"]);
+                    let time = span.map_or_else(|| time.to_owned(), store::TurnSpan::range);
                     let title = format!("{} · {time}", crate::i18n::current().speaker(speaker));
                     line = line.child(
                         row().child(
                             self.control_in(
                                 &format!("resolution-{i}/"),
-                                A::TurnEvidence(self.turns[n].turn_id),
+                                jump(&self.turns[n], span),
                                 title.clone(),
                                 false,
                                 true,
@@ -673,7 +682,7 @@ impl Desktop {
         let location = |v: &Value| {
             let i = sources.proof(v)?;
             let (time, speaker, _) = actions::split_line(self.lines.get(i)?);
-            Some((self.turns[i].turn_id, time, speaker))
+            Some((i, sources.proof_span(i, v), time, speaker))
         };
         for (n, item) in self.topics.topics.iter().enumerate() {
             let group = &item.status;
@@ -823,8 +832,10 @@ impl Desktop {
             let open = conversation::open(item);
             if matches!(group, Covered)
                 && item.fields.get("manual") != Some(&Value::Bool(true))
-                && let Some((id, time, speaker)) = item.fields.get("evidence").and_then(location)
+                && let Some((index, span, time, speaker)) =
+                    item.fields.get("evidence").and_then(location)
             {
+                let time = span.map_or_else(|| time.to_owned(), store::TurnSpan::range);
                 let label = format!("{} · {time}", crate::i18n::current().speaker(speaker));
                 details = details.child(
                     row()
@@ -833,7 +844,7 @@ impl Desktop {
                         .child(
                             self.control_in(
                                 &format!("outcome-{n}/"),
-                                A::TurnEvidence(id),
+                                jump(&self.turns[index], span),
                                 label.clone(),
                                 false,
                                 true,
@@ -891,16 +902,26 @@ impl Desktop {
                         );
                     }
                 }
-                if let Some((id, time, speaker)) = q.sources.first().and_then(location) {
-                    let end = q.sources.last().and_then(location).map(|(_, at, _)| at);
-                    let span = match end {
-                        Some(end) if end != time => format!("{time}–{end}"),
-                        _ => time.to_string(),
+                if let Some((index, first, time, speaker)) = q.sources.first().and_then(location) {
+                    let span = if let Some(start) = first {
+                        q.sources
+                            .iter()
+                            .skip(1)
+                            .filter_map(location)
+                            .filter_map(|(_, span, _, _)| span)
+                            .fold(start, store::TurnSpan::cover)
+                            .range()
+                    } else {
+                        match q.sources.last().and_then(location) {
+                            Some((_, Some(last), _, _)) => format!("{time}–{}", last.end_time()),
+                            Some((_, _, end, _)) if end != time => format!("{time}–{end}"),
+                            _ => time.to_owned(),
+                        }
                     };
                     meta = meta.child(
                         self.control_in(
                             &format!("spoken-{n}-{i}/"),
-                            A::TurnEvidence(id),
+                            jump(&self.turns[index], first),
                             t("Show in transcript"),
                             false,
                             true,
@@ -982,13 +1003,14 @@ impl Desktop {
             }
             // Group after resolving each quote. One physical turn can now
             // contribute to several visible captions and vice versa.
-            let mut proofs = BTreeMap::<usize, Proof>::new();
+            let mut proofs = BTreeMap::new();
             let mut legacy = vec![];
             let mut unlinked_revisions = BTreeMap::<&str, Vec<&str>>::new();
             let mut facts = Vec::new();
             for (i, fact) in item.related.iter().enumerate() {
                 if let Some(index) = sources.resolve(fact.turn_id, &fact.quote) {
-                    let proof = proofs.entry(index).or_insert_with(|| Proof {
+                    let span = sources.span(index, fact.turn_id, &fact.quote);
+                    let proof = proofs.entry((index, span)).or_insert_with(|| Proof {
                         scope: format!("topic-{n}/fact-{i}/"),
                         ..Default::default()
                     });
@@ -1087,10 +1109,12 @@ impl Desktop {
             details = details.child(self.topic_opportunities(&sources, &key, expanded, open, cx));
             for (i, r, quote) in history_sources(item) {
                 let revisions = if let Some(index) = sources.proof(r) {
-                    let proof = proofs.entry(index).or_insert_with(|| Proof {
-                        scope: format!("topic-{n}/proof-{}/", i + 1),
-                        ..Default::default()
-                    });
+                    let proof = proofs
+                        .entry((index, sources.proof_span(index, r)))
+                        .or_insert_with(|| Proof {
+                            scope: format!("topic-{n}/proof-{}/", i + 1),
+                            ..Default::default()
+                        });
                     proof.quotes.push(quote);
                     &mut proof.revisions
                 } else {
@@ -1141,14 +1165,21 @@ impl Desktop {
                         .pl_3()
                         .border_l_1()
                         .border_color(c.border);
-                    for (index, proof) in proofs {
+                    for ((index, span), proof) in proofs {
                         let Some(line) = self.lines.get(index) else {
                             log = log.child(self.small(proof.quotes.join(" · ")));
                             continue;
                         };
                         let (time, who, _) = actions::split_line(line);
+                        let time = span.map_or_else(|| time.to_owned(), store::TurnSpan::range);
                         let id = self.turns[index].turn_id;
-                        let reveal = self.session.expanded_quotes.contains(&(key.clone(), id));
+                        let scope = match span {
+                            Some(s) if self.turns[index].span != span => {
+                                format!("{key}/{}/{}", s.start, s.end)
+                            }
+                            _ => key.clone(),
+                        };
+                        let reveal = self.session.expanded_quotes.contains(&(scope.clone(), id));
                         let speaker = crate::i18n::current().speaker(who);
                         let mut facts = proof.revisions;
                         for fact in proof.facts {
@@ -1163,7 +1194,7 @@ impl Desktop {
                         };
                         let toggle = self
                             .control(
-                                A::TopicQuote(key.clone(), id),
+                                A::TopicQuote(scope.clone(), id),
                                 tr("Show or hide quotation", "Pokaż lub ukryj cytat"),
                                 reveal,
                                 true,
@@ -1191,7 +1222,7 @@ impl Desktop {
                                 .child(
                                     self.control_in(
                                         &proof.scope,
-                                        A::TurnEvidence(id),
+                                        jump(&self.turns[index], span),
                                         format!("{} {time}", t("Show in transcript")),
                                         false,
                                         true,
@@ -1206,7 +1237,11 @@ impl Desktop {
                             let raw = self.turns[index].visible();
                             log = log.child(
                                 div()
-                                    .id(format!("quote-{n}-{id}"))
+                                    .id(if scope == key {
+                                        format!("quote-{n}-{id}")
+                                    } else {
+                                        format!("quote-{n}-{id}-{scope}")
+                                    })
                                     .test_support()
                                     .ml_3()
                                     .p_2()

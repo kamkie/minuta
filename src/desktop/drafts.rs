@@ -130,12 +130,13 @@ impl Desktop {
             .collect::<Vec<_>>();
         let state = &mut self.session.drafts;
         let (previous, part) = notes::Draft::resume(state.ready.as_ref(), &speech);
+        let covered = speech.lines().count() - part.lines().count();
+        let part = notes::timed_speech(&prefix, &self.turns, covered);
         if part.trim().is_empty() {
             state.next = ms + 15_000;
             state.drafted.extend(ids);
             return;
         }
-        let part = part.to_owned();
         let previous = previous.to_owned();
         state.writing = true;
         state.next = ms + INTERVAL;

@@ -421,7 +421,7 @@ impl Desktop {
         let Some(id) = self.id.clone() else {
             return false;
         };
-        let Some(turn) = assistant::turns(&self.transcript, &self.turns[..=i], i).pop() else {
+        let Some(turn) = assistant::turns_in(&self.transcript, &self.turns, i..i + 1).pop() else {
             return false;
         };
         self.session.drafts.agent.as_mut().unwrap().staging = true;
@@ -709,7 +709,7 @@ impl Desktop {
         };
         let new = sending.iter().map(|(_, id)| *id).collect::<Vec<_>>();
         let start = first.saturating_sub(EDITOR_CONTEXT);
-        let mut shown = assistant::turns(&self.transcript, &self.turns[..=last], start);
+        let mut shown = assistant::turns_in(&self.transcript, &self.turns, start..last + 1);
         shown.retain(|t| t["hidden"] != true);
         let Some(revision) = self.transcript_revision() else {
             return false;

@@ -645,6 +645,7 @@ impl Desktop {
         }
         let generation = self.generation;
         let selected = self.session.correction;
+        let cited = self.session.cited_span;
         let open_turn = self.session.turn_menu;
         // Drafts and final rows share the same columns, even as corrections arrive.
         let speaker_width = px(if width < 420. { 88. } else { 96. });
@@ -893,6 +894,19 @@ impl Desktop {
             }
             let (stamp, speaker, text) = actions::split_line(line);
             let turn = turns.get(i);
+            let focus = cited.and_then(|(id, span)| {
+                let row = turn.filter(|r| r.turn_id == id && r.resegment.is_some())?;
+                let mut offset = 0;
+                let mut range = None;
+                for (part, at) in row.timed_parts(&turns) {
+                    if at.start >= span.start && at.end <= span.end {
+                        let start = range.get_or_insert(offset..offset);
+                        start.end = offset + part.trim_end().len();
+                    }
+                    offset += part.len();
+                }
+                range
+            });
             let parts = turn.map(|row| row.parts(line)).unwrap_or_default();
             let split = !parts.is_empty();
             let mut group = column().px_1p5().pb_2().line_height(px(22.)).w_full().when(
@@ -944,10 +958,23 @@ impl Desktop {
                 } else {
                     ("caption-body", i)
                 };
-                div().id(id).test_support().min_w_0().flex_1().child(
-                    SelectableText::new("caption", lang.caption(words).into_owned())
-                        .in_paint_order(),
-                )
+                let displayed = lang.caption(words);
+                let unchanged = displayed == words;
+                let mut body =
+                    SelectableText::new("caption", displayed.into_owned()).in_paint_order();
+                if let Some(range) = &focus
+                    && unchanged
+                    && !split
+                {
+                    body = body.reveal_range(range.clone()).highlights([(
+                        range.clone(),
+                        HighlightStyle {
+                            background_color: Some(c.primary.opacity(0.2)),
+                            ..Default::default()
+                        },
+                    )]);
+                }
+                div().id(id).test_support().min_w_0().flex_1().child(body)
             };
             let mut r = caption_row();
             if split {

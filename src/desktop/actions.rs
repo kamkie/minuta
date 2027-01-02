@@ -162,6 +162,7 @@ pub(super) enum UiAction {
     Bring(usize),
     Evidence(usize),
     TurnEvidence(u64),
+    TimedEvidence(u64, store::TurnSpan),
     Period(String),
     RetryQuality,
     ReviewFilter(&'static str),
