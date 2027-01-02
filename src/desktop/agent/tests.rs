@@ -21,6 +21,7 @@ use std::{
 use tokio::io::{BufReader, duplex, split};
 
 mod audio_budget;
+mod stale_hints;
 
 pub(super) const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
@@ -320,7 +321,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
             ],
             "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"It is open",
                 "intent":"delivery","topic_id":"new-1","subject":null,"requested":null,"request_turn_id":null,
-                "qa":null,"importance":null,"merge_targets":null}],
+                "qa":null,"importance":null,"merge_targets":null,"source_turn_ids":[]}],
             "note_ops":[
                 {"op":"set_title","title":"Party plan"},
                 {"op":"set_tldr","markdown":"The salmon is ordered."},
@@ -447,7 +448,7 @@ fn agent_urgent_request_steers_the_running_turn(cx: &mut gpui_kit::TestAppContex
         assert_eq!(state(&p)["guidance"]["requested"], true);
         let hint = json!([{"op":"show","kind":"suggest","text":"Ask for the van's number","why":"Noon is close",
             "intent":"van","topic_id":null,"subject":"Delivery","requested":true,"request_turn_id":null,
-            "qa":null,"importance":null,"merge_targets":null}]);
+            "qa":null,"importance":null,"merge_targets":null,"source_turn_ids":[]}]);
         server.answer("t1", &update(json!({"hint_ops":hint})), 100).await;
 
         // The next urgent request finds no turn it could join.
@@ -1230,7 +1231,7 @@ fn everything() -> Value {
         "board_ops":[{"op":"create_topic","title":"Party food","summary":null,"ref":null}],
         "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the time","why":"Open","intent":"time",
             "topic_id":null,"subject":"Delivery","requested":true,"request_turn_id":null,"qa":null,
-            "importance":null,"merge_targets":null}],
+            "importance":null,"merge_targets":null,"source_turn_ids":[]}],
         "note_ops":note("The salmon is ordered."),
         "transcript_ops":[{"op":"correct","turn_id":1,"heard":"salmn","likely":"salmon","reason":"glossary",
             "confidence":0.99,"vocabulary":null}]
@@ -1760,7 +1761,7 @@ fn same_reply_citations_revise_the_source_as_seen_before_another_edit(
             "board_ops":[
                 {"op":"create_topic","title":"Food","summary":null,"ref":"food"},
                 {"op":"add_fact","topic_id":"food","kind":"decision","text":"Salmon ordered","turn_id":1,
-                    "quote":"salmn","replaces_entry_id":null,"owner":null,"deadline":null}
+                    "quote":"salmn","replaces_entry_id":null,"owner":null,"deadline":null,"follow_up_question_id":null}
             ],
             "transcript_ops":everything()["transcript_ops"]
         }));
@@ -2740,7 +2741,7 @@ fn agent_refused_refs_reach_no_hint(cx: &mut gpui_kit::TestAppContext) {
     let show = |topic: &str, targets: Value, intent: &str| {
         json!({"op":"show","kind":"suggest","text":format!("Check {intent}"),"why":"Open","intent":intent,
             "topic_id":topic,"subject":null,"requested":true,"request_turn_id":null,"qa":null,
-            "importance":null,"merge_targets":targets})
+            "importance":null,"merge_targets":targets,"source_turn_ids":[]})
     };
     let topic = |title: &str, name: &str| json!({"op":"create_topic","title":title,"summary":null,"ref":name});
     let first = json!({"board_ops":[topic("Budget", "new-1"), topic("Venue", "new-2")]});
@@ -6644,7 +6645,7 @@ fn live_agent_commands_edit_the_working_note_and_rerun_edited_words(
             "board_ops":[{"op":"create_topic","title":"Delivery","summary":null,"ref":null}],
             "hint_ops":[{"op":"show","kind":"suggest","text":"Confirm the delivery time","why":"Time is open",
                 "intent":"delivery","topic_id":null,"subject":"Delivery","requested":true,"request_turn_id":null,
-                "qa":null,"importance":null,"merge_targets":null}],
+                "qa":null,"importance":null,"merge_targets":null,"source_turn_ids":[]}],
             "answer":"Grouped by order and transport."
         })),200).await;
         let p=server.begin("edited").await;

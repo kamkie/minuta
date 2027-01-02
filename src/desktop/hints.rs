@@ -22,8 +22,15 @@ pub(super) struct HintRun {
     pub requested: bool,
     pub local_turns: Vec<u64>,
     pub dismissed_during: HashSet<String>,
+    /// Captions the model read, and those the audio editor corrected since.
+    pub read: super::agent_tools::Read,
+    pub corrected: std::collections::BTreeSet<u64>,
+    /// A private command, whose answer the user gets right away.
+    pub command: bool,
     pub preview_requests: std::collections::HashMap<usize, Vec<u64>>,
     pub voice_handled: bool,
+    /// The user pinned or dismissed the preview of a card they asked for.
+    pub answered: bool,
     pub qa_handled: bool,
     pub voice_request: Option<String>,
     pub direct: bool,
@@ -305,6 +312,15 @@ impl HintRun {
                 decision.reason = "dismissed_during_reply";
                 continue;
             }
+            if h.sources.keys().any(|id| self.corrected.contains(id)) {
+                decision.reason = crate::diagnostics::SOURCE_CHANGED;
+                continue;
+            }
+            h.sources = h
+                .sources
+                .into_keys()
+                .filter_map(|id| Some((id, *self.read.get(&id)?)))
+                .collect();
             // A dictated card can be word-for-word identical to a whole transcript turn.
             let question = self
                 .qa
@@ -315,6 +331,7 @@ impl HintRun {
                 && (self.explore && question.is_some()
                     || turn_id.is_some_and(|id| self.fresh_turn(memory, id))
                     || turn_id.is_none() && self.voice_request.is_some());
+            h.requested = requested_card || self.requested && item["requested"] == true;
             super::opportunities::link_subject(state, &mut h);
             if let Some((index, topic)) = question {
                 if h.topic.is_empty() && !requested_card {
@@ -372,6 +389,7 @@ impl HintRun {
             }
             if let Some((index, old)) = target {
                 decision.history = old.record;
+                h.requested |= old.requested;
                 if !old.experiment.is_empty()
                     && (old.experiment == h.experiment || h.intent == old.intent)
                 {
@@ -541,17 +559,19 @@ impl HintRun {
             }
             if !requested_card
                 && let Some(offset) = recent.iter().rev().position(|p| {
-                    let expired = super::opportunities::stage(p)
-                        == Some(super::opportunities::Stage::Unaddressed);
-                    p["text"].as_str().is_some_and(|s| {
-                        wording(s) == key
-                            && if expired {
-                                !self.requested && !self.reword
-                            } else {
-                                !super::opportunities::waiting(p)
-                                    && !self.prior.iter().any(|(_, v)| v.text == s)
-                            }
-                    })
+                    let stage = super::opportunities::stage(p);
+                    let expired = stage == Some(super::Stage::Unaddressed);
+                    // The same words can still be right after the correction.
+                    stage != Some(super::Stage::Withdrawn)
+                        && p["text"].as_str().is_some_and(|s| {
+                            wording(s) == key
+                                && if expired {
+                                    !self.requested && !self.reword
+                                } else {
+                                    !super::opportunities::waiting(p)
+                                        && !self.prior.iter().any(|(_, v)| v.text == s)
+                                }
+                        })
                 })
             {
                 decision.reason =
@@ -686,6 +706,7 @@ impl HintRun {
     // A user action commits a preview even if the remaining stream fails.
     pub fn accept_preview(&mut self, h: &Hint, state: &mut MeetingTopics) {
         self.preview.retain(|i| *i != h.hint_id);
+        self.answered |= h.requested;
         if let Some(turns) = self.preview_requests.remove(&h.hint_id) {
             // An older Q&A can inform a voice request without being its source.
             let fresh_question = self.explore && h.qa.is_some();
@@ -711,6 +732,8 @@ impl HintRun {
         for i in &self.preview {
             if let Some(h) = live.iter_mut().find(|v| v.hint_id == *i)
                 && !h.pinned
+                // Withdrawn separately, once the user has finished reading it.
+                && !h.stale
             {
                 h.hidden = true;
             }

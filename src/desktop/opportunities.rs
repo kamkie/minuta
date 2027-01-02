@@ -14,6 +14,8 @@ pub(super) enum Stage {
     Addressed,
     Dismissed,
     Revised,
+    /// A correction changed a caption the card relied on.
+    Withdrawn,
 }
 
 pub(super) fn history(state: &store::MeetingTopics) -> &[Value] {
@@ -35,10 +37,32 @@ pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
     if let Some(i) = h.record
         && let Some(row) = state.memory["history"].get_mut(i)
     {
-        row["state"] = json!(next);
+        // A stale card must not come back as a waiting one.
+        let withdrawn = h.stale && next == Stage::Unaddressed;
+        row["state"] = json!(if withdrawn { Stage::Withdrawn } else { next });
         row["id"] = json!(h.topic);
         row["qa"] = json!(h.qa);
+        let now = snapshot(h);
+        for key in ["source_turn_ids", "requested", "stale", "retried"] {
+            if let Some(value) = now.get(key) {
+                row[key] = value.clone();
+            } else if let Some(row) = row.as_object_mut() {
+                row.remove(key);
+            }
+        }
     }
+}
+
+/// What settled the card no longer does. A stale card must not wait again.
+pub(super) fn reopen(row: &mut Value) {
+    let stale = row["stale"] == true;
+    row["state"] = json!(if stale {
+        Stage::Withdrawn
+    } else {
+        Stage::Unaddressed
+    });
+    row["resolution"] = Value::Null;
+    row["closed_by_task"] = Value::Null;
 }
 
 pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
@@ -252,6 +276,8 @@ impl Desktop {
         self.ui.no_hints = false;
         if let Some(current) = self.hints.iter_mut().find(|v| v.record == Some(i)) {
             h.hint_id = current.hint_id;
+            h.requested = current.requested;
+            h.sources = std::mem::take(&mut current.sources);
             *current = h;
         } else {
             self.hints.push(h);

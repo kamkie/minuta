@@ -15,6 +15,14 @@ pub(super) struct Hint {
     pub intent: String,
     pub experiment: String,
     pub merge_targets: Vec<String>,
+    /// Captions the card relies on, as the model read them.
+    pub sources: agent_tools::Read,
+    /// It answers an explicit request by the user.
+    pub requested: bool,
+    /// The audio editor corrected one of them after the model wrote the card.
+    pub stale: bool,
+    /// Astra already gets another chance to replace the stale card.
+    pub retried: bool,
     pub covered_follow_up: bool,
     pub pinned: bool,
     pub hidden: bool,
@@ -497,6 +505,16 @@ pub(super) fn hint_from(item: &Value) -> Option<Hint> {
             .take(120)
             .collect(),
         intent: item["intent"].as_str().unwrap_or_default().into(),
+        sources: item["source_turn_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .map(|id| (id, 0))
+            .collect(),
+        requested: false,
+        stale: false,
+        retried: false,
         hidden: false,
         pinned: false,
         lifetime: lifetime(item),
@@ -517,6 +535,18 @@ pub(super) fn snapshot(h: &Hint) -> Value {
     }
     if !h.subject.is_empty() {
         row["subject"] = json!(h.subject);
+    }
+    if !h.sources.is_empty() {
+        row["source_turn_ids"] = json!(h.sources.keys().collect::<Vec<_>>());
+    }
+    if h.requested {
+        row["requested"] = json!(true);
+    }
+    if h.stale {
+        row["stale"] = json!(true);
+    }
+    if h.retried {
+        row["retried"] = json!(true);
     }
     row
 }
@@ -652,6 +682,9 @@ impl Desktop {
             if let Some(mut hint) = hint_from(data) {
                 hint.hidden = true;
                 hint.record = Some(index);
+                hint.requested = data["requested"] == true;
+                hint.stale = data["stale"] == true;
+                hint.retried = data["retried"] == true;
                 hint.qa = data["qa"].as_u64().map(|n| n as usize);
                 self.hints.push(hint);
             }
@@ -950,6 +983,7 @@ impl Desktop {
             }
             cx.notify();
         }
+        self.withdraw_stale_hints(cx);
         self.reveal_queued_hints();
         if !self.reading_hints() && !self.paused && self.recording {
             let mut expired = Vec::new();
@@ -1107,6 +1141,8 @@ impl Desktop {
             self.drive_editor(w, cx);
             if self.streams.contains_key("memory") {
                 self.preempt_agent(w, cx);
+            } else {
+                self.follow_up_stale_hint();
             }
             if self.auto_audio_repair()
                 && !self.session.stopping
@@ -3059,6 +3095,7 @@ impl Desktop {
         }
         self.session.held_hints.extend(held);
         if let Some((run, result)) = outcome {
+            self.follow_up_refused_hints(&run);
             self.log_hint(&run, result);
         }
         self.log_fields(

@@ -14,6 +14,7 @@ pub(in crate::desktop) struct Live {
     pub run: Option<hints::HintRun>,
     pub hold: bool,
     pub stopping: bool,
+    pub edits: Edits,
     pub ms: u64,
     calls: u64,
 }
@@ -58,6 +59,7 @@ impl Live {
 
     pub fn serve(&mut self, call: &ToolCall) -> Value {
         let out = self.lend(|engine, m| engine.call(m, call));
+        self.edits.extend(out.edits);
         for row in out.transcript_changes {
             let at = self
                 .rows
@@ -2115,6 +2117,571 @@ fn delta_resegment_checks_every_revision_and_composes_with_correct() {
     assert_eq!(live.rows[5].raw_text, "and");
 }
 
+/// Captions read before edit number `seen` that a correction changed.
+fn changed(live: &Live, seen: usize) -> Vec<u64> {
+    let read = live.rows.iter().map(|r| (r.turn_id, seen)).collect();
+    live.edits.corrected(0, &read).into_iter().collect()
+}
+
+#[test]
+fn corrections_count_for_the_caption_that_held_the_words_when_it_was_read() {
+    let fix = |id: u64, heard: &str, likely: &str| json!({"op":"correct","turn_id":id,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99});
+    let patch = |live: &mut Live, op: Value| {
+        live.engine.separate_editor = true;
+        let rev = live.rev("transcript_rev");
+        let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    };
+    // Both captions survive and hold independent facts, with the same figure.
+    let before = ["We pay 20 euro. The launch", "is on 20 March"];
+    let moved = || boundary(&[1, 2], &["We pay 20 euro.", "The launch is on 20 March"]);
+
+    let mut live = aligned(&before);
+    patch(&mut live, moved());
+    assert!(changed(&live, 0).is_empty());
+    patch(&mut live, fix(2, "20", "12"));
+    assert_eq!(changed(&live, 0), [2]);
+    assert_eq!(changed(&live, 1), [2]);
+    // Read again after the correction, both are right.
+    assert!(changed(&live, 2).is_empty());
+
+    let mut live = aligned(&before);
+    patch(&mut live, moved());
+    // A longer and a shorter correction shift what follows them.
+    patch(&mut live, fix(1, "euro", "Swiss francs"));
+    patch(&mut live, fix(2, "launch", "gig"));
+    assert_eq!(changed(&live, 0), [1]);
+    assert_eq!(changed(&live, 1), [1, 2]);
+    patch(&mut live, fix(2, "March", "May"));
+    assert_eq!(changed(&live, 0), [1, 2]);
+
+    // The date itself moved. Its old caption is gone.
+    let mut live = aligned(&["The launch is on", "20 March"]);
+    patch(&mut live, boundary(&[1, 2], &["The launch is on 20 March"]));
+    patch(&mut live, fix(1, "20", "12"));
+    assert_eq!(changed(&live, 0), [2]);
+    assert_eq!(changed(&live, 1), [1]);
+    // One correction can span the former boundary.
+    let mut live = aligned(&["The launch is on", "20 March"]);
+    patch(&mut live, boundary(&[1, 2], &["The launch is on 20 March"]));
+    patch(&mut live, fix(1, "on 20", "after 12"));
+    assert_eq!(changed(&live, 0), [1, 2]);
+
+    let mut live = aligned(&before);
+    let mut spelling = fix(2, "March", "Marsh");
+    spelling["spelling_only"] = json!(true);
+    patch(&mut live, spelling);
+    assert!(changed(&live, 0).is_empty());
+    // The agent's own corrections are no news to it.
+    live.engine.separate_editor = false;
+    let rev = live.rev("transcript_rev");
+    let reply = live.call(
+        spec::TRANSCRIPT,
+        json!({"base_rev":rev,"ops":[fix(2, "20", "12")]}),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(changed(&live, 0).is_empty());
+}
+
+#[test]
+fn a_correction_across_joined_captions_changes_only_the_words_it_replaces() {
+    // Captions, spelling fix, correction that matters, captions it changed.
+    type Case<'a> = ([&'a str; 2], Option<[&'a str; 2]>, [&'a str; 2], &'a [u64]);
+    let cases: [Case; 30] = [
+        (
+            ["budżeeet", "20 zł"],
+            Some(["budżeeet 20", "budżet 20"]),
+            ["20", "12"],
+            &[2],
+        ),
+        // Both words are respelled, or one becomes two.
+        (
+            ["budżeeet", "dwadzieśca zł"],
+            Some(["budżeeet dwadzieśca", "budżet dwadzieścia"]),
+            ["dwadzieścia", "dwanaście"],
+            &[2],
+        ),
+        (
+            ["budżeeet", "dwadzieścia zł"],
+            Some(["budżeeet dwadzieścia", "budżet dwa dzieścia"]),
+            ["dwa", "trzy"],
+            &[2],
+        ),
+        // The correction quotes words that it leaves alone.
+        (["budżet", "20 zł"], None, ["budżet 20", "budżet 12"], &[2]),
+        (["budżet 20", "zł"], None, ["20 zł", "12 zł"], &[1]),
+        (["budżet", "20 zł"], None, ["budżet 20", "budżet 120"], &[2]),
+        // New words say something about the words on both sides.
+        (["budżet", "20 zł"], None, ["20", "nie 20"], &[1, 2]),
+        (
+            ["budżet", "20 zł"],
+            None,
+            ["budżet", "budżet wynosi"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will ship", "can not ship"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will", "can not"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["we will", "we can"],
+            &[1],
+        ),
+        (
+            ["budżet", "20 zł"],
+            None,
+            ["budżet 20", "budżet nie 20"],
+            &[1, 2],
+        ),
+        // Different words can share letters.
+        // It does not matter which letters the new words share with the old.
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will ship", "do not ship"],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            None,
+            ["will", "will not"],
+            &[1, 2],
+        ),
+        (
+            ["for", "forty people"],
+            None,
+            ["for forty", "forty four"],
+            &[1, 2],
+        ),
+        (["not", "20 zł"], None, ["not 20", "20"], &[1]),
+        // The same word follows in the next caption, or comes before.
+        (
+            ["we need seats for", "for four"],
+            None,
+            ["seats for", "seats"],
+            &[1],
+        ),
+        (["ten or", "or so"], None, ["or so", "so"], &[2]),
+        // Words are joined and shortened together.
+        (
+            ["Micro sofft", "bee"],
+            Some(["Micro sofft bee", "Microsoft B"]),
+            ["B", "C"],
+            &[2],
+        ),
+        (
+            ["Micro sofft", "bee"],
+            Some(["Micro sofft bee", "Microsoft B"]),
+            ["Microsoft", "Google"],
+            &[1],
+        ),
+        (
+            ["the bi", "wait here"],
+            Some(["bi wait", "bee await"]),
+            ["await", "stay"],
+            &[2],
+        ),
+        // Only the case, the spaces or the punctuation changes.
+        (["we have 20", "MB left"], None, ["20 MB", "20 Mb"], &[2]),
+        (["we have 20", "MB left"], None, ["20 MB", "12 Mb"], &[1, 2]),
+        (
+            ["it goes a", "part now"],
+            None,
+            ["a part", "apart"],
+            &[1, 2],
+        ),
+        (["we go", "on Friday"], None, ["Friday", "Friday?"], &[2]),
+        // Punctuation and wording change together.
+        (
+            ["We can ship.", "Friday morning"],
+            None,
+            ["ship. Friday", "ship? Monday"],
+            &[1, 2],
+        ),
+        (
+            ["We can ship.", "Friday morning"],
+            None,
+            ["ship. Friday", "ship. Monday"],
+            &[2],
+        ),
+        // Unspaced text joins two captions in one word.
+        (["预算", "20元"], None, ["预算20元", "预算12元"], &[2]),
+        (["预算", "20元"], None, ["预算20元", "预算210元"], &[2]),
+        (["预算", "20元"], None, ["预算20元", "预算约20元"], &[1, 2]),
+    ];
+    for (before, spelling, [heard, likely], expected) in cases {
+        let mut live = aligned(&before);
+        live.engine.separate_editor = true;
+        let patch = |live: &mut Live, op: Value| {
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(statuses(&reply), ["ok"], "{before:?} {reply}");
+        };
+        let fix = |heard: &str, likely: &str, spelling: bool| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99,"spelling_only":spelling});
+        let space = if before[0] == "预算" { "" } else { " " };
+        patch(&mut live, boundary(&[1, 2], &[&before.join(space)]));
+        if let Some([heard, likely]) = spelling {
+            patch(&mut live, fix(heard, likely, true));
+            assert!(changed(&live, 0).is_empty());
+        }
+        patch(&mut live, fix(heard, likely, false));
+        assert_eq!(changed(&live, 0), expected, "{before:?} {heard} {likely}");
+        // A hint that is still being written depends on the same captions.
+        let read = live.rows.iter().map(|r| (r.turn_id, 0)).collect();
+        let found = live.edits.outdated(&read, &live.rows);
+        let found = found.into_iter().collect::<Vec<_>>();
+        assert_eq!(found, expected, "in flight: {before:?} {heard} {likely}");
+    }
+}
+
+#[test]
+fn a_correction_that_was_taken_back_after_a_join_is_recognized() {
+    // Captions, corrections after joining them, captions that read differently.
+    type Case<'a> = ([&'a str; 2], &'a [[&'a str; 2]], &'a [u64]);
+    let cases: [Case; 16] = [
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["12", "20"]],
+            &[],
+        ),
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["12 March", "20 March"]],
+            &[],
+        ),
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["12", "13"]],
+            &[2],
+        ),
+        (
+            ["the launch is on", "20 March"],
+            &[["20", "12"], ["launch", "gig"], ["12", "20"]],
+            &[1],
+        ),
+        (
+            ["预算", "20元"],
+            &[["预算20元", "预算12元"], ["预算12元", "预算20元"]],
+            &[],
+        ),
+        // What normalization hides still counts.
+        (["we have 20", "MB left"], &[["MB", "Mb"]], &[2]),
+        (
+            ["we have 20", "MB left"],
+            &[["MB", "Mb"], ["Mb", "MB"]],
+            &[],
+        ),
+        (["we go", "on Friday"], &[["Friday", "Friday?"]], &[2]),
+        // A word between both captions concerns both.
+        (
+            ["the price is", "20 zł"],
+            &[["is 20", "is not 20"]],
+            &[1, 2],
+        ),
+        (
+            ["the price is", "20 zł"],
+            &[["is 20", "is not 20"], ["not 20", "20"]],
+            &[],
+        ),
+        (
+            ["the price is not", "20 zł"],
+            &[["not 20", "20"], ["20", "not 20"]],
+            &[],
+        ),
+        // The space between both captions was removed, then put back.
+        (["it goes a", "part now"], &[["a part", "apart"]], &[1, 2]),
+        (
+            ["it goes a", "part now"],
+            &[["a part", "apart"], ["apart", "a part"]],
+            &[],
+        ),
+        // Each caption is restored on its own.
+        (
+            ["the launch in March", "for ten people"],
+            &[["March for ten", "April for twelve"], ["April", "March"]],
+            &[2],
+        ),
+        (
+            ["the launch in March", "for ten people"],
+            &[["March for ten", "April for twelve"], ["twelve", "ten"]],
+            &[1],
+        ),
+        (
+            ["We can ship.", "Friday"],
+            &[["ship. Friday", "ship? Monday"], ["Monday", "Friday"]],
+            &[1],
+        ),
+    ];
+    for (before, corrections, expected) in cases {
+        let mut live = aligned(&before);
+        live.engine.separate_editor = true;
+        let read = live.rows.iter().map(|r| (r.turn_id, 0)).collect();
+        let space = if before[0].is_ascii() { " " } else { "" };
+        let mut ops = vec![boundary(&[1, 2], &[&before.join(space)])];
+        ops.extend(corrections.iter().map(|[heard, likely]| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99})));
+        for op in ops {
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(statuses(&reply), ["ok"], "{before:?} {reply}");
+        }
+        let found = live.edits.outdated(&read, &live.rows);
+        let found = found.into_iter().collect::<Vec<_>>();
+        assert_eq!(found, expected, "{before:?} {corrections:?}");
+    }
+}
+
+#[test]
+fn added_words_concern_the_captions_on_both_sides() {
+    let join = |words: &[&str]| boundary(&[1, 2], words);
+    let fix = |heard: &str, likely: &str| json!({"op":"correct","turn_id":1,"heard":heard,"likely":likely,"reason":"Audio","confidence":0.99});
+    // Captions, edits, then captions that a hint in flight and a hint that was
+    // shown before the last edit can no longer rely on.
+    type Case<'a> = ([&'a str; 2], Vec<Value>, &'a [u64], &'a [u64]);
+    let cases: [Case; 17] = [
+        // The added word moves to the next caption.
+        (
+            ["we can", "ship Friday"],
+            vec![
+                join(&["we can ship", "Friday"]),
+                fix("can ship", "can not ship"),
+                join(&["we can", "not ship Friday"]),
+            ],
+            &[1, 2],
+            &[],
+        ),
+        (
+            ["we can", "ship Friday"],
+            vec![
+                join(&["we can ship", "Friday"]),
+                fix("can ship", "can not ship"),
+                fix("can not", "can"),
+                join(&["we can", "ship Friday"]),
+            ],
+            &[],
+            &[],
+        ),
+        // A word is replaced by two, next to a caption that keeps its own words.
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "do not ship"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "can not ship"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "do not ship"),
+                fix("do not ship", "will ship"),
+            ],
+            &[],
+            &[1, 2],
+        ),
+        (
+            ["we will", "ship Friday"],
+            vec![
+                join(&["we will ship", "Friday"]),
+                fix("will ship", "do not ship"),
+                join(&["we do not", "ship Friday"]),
+            ],
+            &[1, 2],
+            &[],
+        ),
+        // A removed word comes back, with or without words after it.
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "pay"),
+                fix("pay", "pay 20"),
+            ],
+            &[],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "pay"),
+                fix("pay", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20"],
+            vec![
+                join(&["we pay 20"]),
+                fix("pay 20", "pay"),
+                fix("we", "they"),
+                fix("pay", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20 dollars now"],
+            vec![
+                join(&["we pay 20 dollars", "now"]),
+                fix("pay 20", "pay"),
+                join(&["we pay", "dollars now"]),
+                fix("pay", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        // So does a removed part of a word.
+        (
+            ["we need twenty-", "five seats"],
+            vec![
+                join(&["we need twenty-five seats"]),
+                fix("twenty-five", "twenty"),
+                fix("twenty", "twenty-five"),
+            ],
+            &[],
+            &[1],
+        ),
+        (
+            ["we need twenty-", "five seats"],
+            vec![
+                join(&["we need twenty-five seats"]),
+                fix("twenty-five", "twenty"),
+                fix("twenty", "twenty-five"),
+                fix("twenty-five", "twenty-six"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        (
+            ["we use GPT-", "4"],
+            vec![
+                join(&["we use GPT-4"]),
+                fix("GPT-4", "GPT"),
+                fix("GPT", "GPT-4"),
+                fix("GPT-4", "GPT-5"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        // The text is back, but with the added word instead of the original.
+        (
+            ["it is", "can we"],
+            vec![
+                fix("is", "is can"),
+                join(&["it is", "can can we"]),
+                json!({"op":"correct","turn_id":2,"heard":"can can","likely":"can","reason":"Audio","confidence":0.99}),
+            ],
+            &[2],
+            &[2],
+        ),
+        // Two words become one and come back.
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "salary"),
+                fix("salary", "pay 20"),
+            ],
+            &[],
+            &[1, 2],
+        ),
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "salary"),
+                fix("salary", "pay 20"),
+                fix("20", "12"),
+            ],
+            &[1, 2],
+            &[1, 2],
+        ),
+        // Without a removed or added word, only the corrected one counts.
+        (
+            ["we pay", "20 dollars"],
+            vec![
+                join(&["we pay 20 dollars"]),
+                fix("pay 20", "owe 12"),
+                fix("owe 12", "pay 20"),
+                fix("20", "15"),
+            ],
+            &[2],
+            &[2],
+        ),
+    ];
+    for (before, ops, in_flight, shown) in cases {
+        let mut live = aligned(&before);
+        live.engine.separate_editor = true;
+        let read = live.rows.iter().map(|r| (r.turn_id, 0)).collect();
+        let case = format!("{before:?} {}", json!(ops));
+        let mut last = 0;
+        for op in ops {
+            last = live.edits.len();
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+            assert_eq!(statuses(&reply), ["ok"], "{case} {reply}");
+        }
+        let found = live.edits.outdated(&read, &live.rows);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), in_flight, "{case}");
+        let found = live.edits.corrected(last, &read);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), shown, "{case}");
+    }
+}
+
+#[test]
+fn moving_a_boundary_back_and_forth_does_not_add_up() {
+    let rows = |a: &str, b: &str| vec![(1, a.to_owned()), (2, b.to_owned())];
+    let (x, y) = (
+        rows("we will", "ship Friday"),
+        rows("we will ship", "Friday"),
+    );
+    let mut edits = Edits::default();
+    for _ in 0..200 {
+        edits.extend(vec![Edit::moved(x.clone(), &y), Edit::moved(y.clone(), &x)]);
+    }
+    edits.extend(vec![Edit::moved(x, &y)]);
+    let from = edits.len();
+    let quote = "we will ship";
+    // Each letter of the new word stands for all three, across the boundary.
+    edits.extend(
+        Edit::corrected(1, quote.into(), "delivery", quote, true)
+            .into_iter()
+            .collect(),
+    );
+    edits.extend(
+        Edit::corrected(1, "delivery".into(), "sale", "delivery", true)
+            .into_iter()
+            .collect(),
+    );
+    let found = edits.corrected(from + 1, &[(1, 0), (2, 0)].into());
+    assert_eq!(found.into_iter().collect::<Vec<_>>(), [1, 2]);
+}
+
 #[test]
 fn delta_resegment_moves_sentence_punctuation_to_the_real_boundary() {
     for (before, after) in [
@@ -3613,6 +4180,34 @@ fn a_follow_up_reopens_when_its_answer_is_withdrawn_or_loses_its_evidence() {
         .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
     assert!(!p.done());
+}
+
+#[test]
+fn a_reopened_follow_up_does_not_bring_back_a_stale_hint() {
+    let mut p = Parked::new();
+    let entry = p.hr.rsplit_once('/').unwrap().1.to_owned();
+    let facts = p.live.topics.topics.iter_mut().flat_map(|t| &mut t.related);
+    for fact in facts.filter(|h| h.entry_id == entry) {
+        fact.intent = "ask-hr".into();
+    }
+    let cue = |stale: bool| json!({"id":p.topic,"kind":"remind","text":"Ask HR","intent":"ask-hr","state":"live","stale":stale});
+    p.live.topics.memory["history"] = json!([cue(true), cue(false)]);
+    let states = |board: &MeetingTopics| {
+        let rows = board.memory["history"].as_array().unwrap().iter();
+        rows.map(|r| r["state"].clone()).collect::<Vec<_>>()
+    };
+    p.answer("answered");
+    assert_eq!(states(&p.live.topics), ["addressed", "addressed"]);
+
+    // The answer loses its evidence, or the question is opened again.
+    let mut edited = p.live.topics.clone();
+    let mut rows = p.live.rows.clone();
+    rows[3].manual_edit = Some("Maria left".into());
+    conversation::reconcile_turns(&mut edited, &p.live.transcript, &rows);
+    assert_eq!(states(&edited), ["withdrawn", "unaddressed"]);
+    p.live
+        .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
+    assert_eq!(states(&p.live.topics), ["withdrawn", "unaddressed"]);
 }
 
 #[test]

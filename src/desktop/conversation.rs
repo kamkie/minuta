@@ -1240,9 +1240,7 @@ pub(super) fn reconcile_turns(
                 })
             };
             if item["resolution"].is_object() && !valid(&item["resolution"]) {
-                item["resolution"] = Value::Null;
-                item["state"] = json!(super::Stage::Unaddressed);
-                item["closed_by_task"] = Value::Null;
+                super::opportunities::reopen(item);
             }
             if item["source"].is_object()
                 && !valid(&item["source"])

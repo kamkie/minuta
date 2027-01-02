@@ -23,7 +23,19 @@ pub struct HintDecision {
     proposal: Value,
 }
 
+/// A cited caption was corrected after the model read it.
+pub const SOURCE_CHANGED: &str = "source_changed";
+
 impl HintDecision {
+    pub fn outdated(&self) -> bool {
+        self.reason == SOURCE_CHANGED
+    }
+    pub fn requested(&self) -> bool {
+        self.proposal["requested"] == true
+    }
+    pub fn proposes(&self, text: &str) -> bool {
+        self.proposal["text"] == text
+    }
     pub fn selected(&self) -> bool {
         matches!(self.reason, "new" | "update" | "unchanged")
     }
@@ -337,6 +349,7 @@ fn metadata(event: &Value) -> Option<Value> {
             | "hint_preview"
             | "hint_cleared"
             | "hint_expired"
+            | "hint_withdrawn"
             | "astra_live"
             | "astra_agent"
             | "agent_audio"

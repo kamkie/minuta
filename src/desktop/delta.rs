@@ -1,7 +1,7 @@
 //! Opt-in Astra Live that patches the meeting through the `minuta` tools.
 //! Calls arrive from Tokio and run here, on the thread that owns the meeting.
 use super::{
-    agent_tools::{self, Engine, Meeting},
+    agent_tools::{self, Edits, Engine, Meeting, Read},
     *,
 };
 use crate::quality::{DrainReview, Listener, LiveInterruption, ToolCall, ToolSource};
@@ -13,6 +13,15 @@ pub(super) mod replay;
 pub(super) mod tests;
 
 const NOTE_INTERVAL_MS: u64 = 50_000;
+
+/// Another chance for a hint whose evidence was corrected.
+#[derive(Default)]
+struct FollowUp {
+    /// The user had asked for the withdrawn card.
+    requested: bool,
+    /// Voice and topic of an explicit request that is still unanswered.
+    unanswered: Option<(Option<String>, String)>,
+}
 
 #[derive(Default)]
 pub(super) struct DeltaLive {
@@ -30,9 +39,31 @@ pub(super) struct DeltaLive {
     pub skipped: std::collections::BTreeSet<u64>,
     // Cards that arrived while the user was reading another one.
     queued: Vec<usize>,
+    edits: Edits,
+    // A private command can run while the next update waits for its turn.
+    update: Read,
+    command: Read,
+    // At most one is pending, however many hints a correction costs.
+    follow_up: Option<FollowUp>,
 }
 
 impl DeltaLive {
+    /// The running update has these captions in their current wording, unless
+    /// it received them earlier.
+    pub(super) fn read(&mut self, rows: &[TranscriptTurn]) {
+        for row in rows {
+            self.update.entry(row.turn_id).or_insert(self.edits.len());
+        }
+    }
+
+    fn follow_up(&mut self, next: FollowUp) {
+        let pending = self.follow_up.get_or_insert_default();
+        pending.requested |= next.requested;
+        if next.unanswered.is_some() {
+            pending.unanswered = next.unanswered;
+        }
+    }
+
     pub(super) fn note_due(
         &mut self,
         now: u64,
@@ -167,8 +198,14 @@ impl Desktop {
     /// Orientation for the next batch, taken with the captions it will cover.
     pub(super) fn delta_batch(&mut self) -> Option<Value> {
         let batch = self.orientation()?;
-        self.session.drafts.delta.as_mut()?.covered =
-            Some(((*self.lines).clone(), (*self.turns).clone()));
+        let delta = self.session.drafts.delta.as_mut()?;
+        delta.covered = Some(((*self.lines).clone(), (*self.turns).clone()));
+        delta.update.clear();
+        delta.read(&self.turns);
+        // A newer request already works with the corrected captions.
+        if self.session.hint_run.as_ref().is_some_and(|r| r.requested) {
+            delta.follow_up = None;
+        }
         Some(batch)
     }
 
@@ -229,6 +266,11 @@ impl Desktop {
         self.apply_delta_call(call, ToolSource::Editor, None, cx)
     }
 
+    #[cfg(test)]
+    pub(super) fn command_call(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Value {
+        self.apply_delta_call(call, ToolSource::PrivateCommand, None, cx)
+    }
+
     /// Apply one call completely or leave the meeting unchanged.
     fn apply_delta_call(
         &mut self,
@@ -256,8 +298,14 @@ impl Desktop {
             let Some(mut delta) = self.orientation() else {
                 return closed();
             };
-            if let Some(live) = &self.session.drafts.delta {
+            if let Some(live) = &mut self.session.drafts.delta {
                 delta["state"]["note"] = live.engine.note.state(true);
+                if command {
+                    let edits = live.edits.len();
+                    live.command = self.turns.iter().map(|r| (r.turn_id, edits)).collect();
+                } else {
+                    live.read(&self.turns);
+                }
             }
             if call.arguments["background"] == true {
                 let visible = delta["document"]
@@ -300,6 +348,7 @@ impl Desktop {
         let mut run = if command {
             Some(hints::HintRun {
                 requested: true,
+                command: true,
                 invited: true,
                 goal: self.get("goal", cx),
                 prior: cards
@@ -312,6 +361,15 @@ impl Desktop {
         } else {
             self.session.hint_run.clone()
         };
+        if let Some(run) = &mut run {
+            let read = if command {
+                &delta.command
+            } else {
+                &delta.update
+            };
+            run.read.clone_from(read);
+            run.corrected = delta.edits.outdated(read, &self.turns);
+        }
         let current = || {
             self.session
                 .active
@@ -387,7 +445,7 @@ impl Desktop {
         }
         // Ranking state follows the cards, so a failed save can be retried.
         if !command {
-            self.session.hint_run = run;
+            self.session.hint_run.clone_from(&run);
         }
         if !out.transcript_changes.is_empty() {
             let ids = out
@@ -398,6 +456,7 @@ impl Desktop {
             if let Err(error) = self.apply_wording(out.transcript_changes, true, cx) {
                 return self.unsaved(error, cx);
             }
+            self.mark_stale_hints(out.edits, cx);
             if !engine.separate_editor && self.agent().is_some() {
                 // The session records the wording that its thread chose.
                 out.reply["captions"] = assistant::turns(&self.transcript, &self.turns, 0)
@@ -452,6 +511,10 @@ impl Desktop {
                 }
             }
             delta.engine = engine;
+        }
+        // An update settles this once it is complete.
+        if command && let Some(run) = &run {
+            self.follow_up_refused_hints(run);
         }
         cx.notify();
         out.reply
@@ -556,6 +619,146 @@ impl Desktop {
             speech,
             text: note.summary(),
         });
+    }
+
+    fn mark_stale_hints(&mut self, edits: Vec<agent_tools::Edit>, cx: &mut Context<Self>) {
+        let Some(delta) = &mut self.session.drafts.delta else {
+            return;
+        };
+        let from = delta.edits.len();
+        delta.edits.extend(edits);
+        let mut found = false;
+        for h in &mut self.hints {
+            if h.stale || delta.edits.corrected(from, &h.sources).is_empty() {
+                continue;
+            }
+            h.stale = true;
+            found = true;
+            // A pinned card can outlast the recording.
+            let stage = h
+                .record
+                .and_then(|i| opportunities::history(&self.topics).get(i))
+                .and_then(opportunities::stage);
+            if let Some(stage) = stage {
+                opportunities::change(&mut self.topics, h, stage);
+            }
+        }
+        if !found {
+            return;
+        }
+        self.withdraw_stale_hints(cx);
+        if let Err(error) = self.save_topics(cx) {
+            self.message = error;
+        }
+    }
+
+    /// Hide cards that rely on superseded wording. One that is pinned or being
+    /// read stays until the user lets go of it.
+    pub(super) fn withdraw_stale_hints(&mut self, cx: &mut Context<Self>) {
+        let hold = self.hold_presentation();
+        let mut withdrawn = Vec::new();
+        for h in &mut self.hints {
+            if !h.stale || h.pinned || hold && !h.hidden {
+                continue;
+            }
+            if !h.hidden {
+                h.hidden = true;
+                cx.notify();
+            }
+            // A reply in progress can still offer a valid card in its place.
+            if let Some(run) = &mut self.session.hint_run {
+                run.prior.retain(|(id, _)| *id != h.hint_id);
+                run.preview.retain(|id| *id != h.hint_id);
+            }
+            let stage = h
+                .record
+                .and_then(|i| opportunities::history(&self.topics).get(i))
+                .and_then(opportunities::stage);
+            if matches!(stage, Some(Stage::Live | Stage::Unaddressed)) {
+                opportunities::change(&mut self.topics, h, Stage::Withdrawn);
+                withdrawn.push(h.record);
+            }
+            // Expired cards were no longer on offer. The final reply decides
+            // about a preview.
+            if stage == Some(Stage::Live)
+                && !h.retried
+                && let Some(delta) = &mut self.session.drafts.delta
+            {
+                delta.follow_up(FollowUp {
+                    requested: h.requested,
+                    unanswered: None,
+                });
+            }
+        }
+        if withdrawn.is_empty() {
+            return;
+        }
+        for history in withdrawn {
+            self.log_fields(json!({"kind":"hint_withdrawn","history":history}));
+        }
+        if let Err(error) = self.save_topics(cx) {
+            self.message = error;
+        }
+    }
+
+    /// Nobody has to speak for the corrected wording to deserve a hint. Wait
+    /// until the user has finished reading.
+    pub(super) fn follow_up_stale_hint(&mut self) {
+        if self.hold_presentation() {
+            return;
+        }
+        let delta = self.session.drafts.delta.as_mut();
+        let Some(next) = delta.and_then(|d| d.follow_up.take()) else {
+            return;
+        };
+        if self.session.hint_requested {
+            return;
+        }
+        if let Some((voice, priority)) = next.unanswered {
+            self.session.hint_requested = true;
+            self.session.voice_hint = voice;
+            self.session.priority = priority;
+        } else if self.prefs.automatic {
+            self.session.hint_due = Some(self.ms());
+        } else {
+            // On demand covers only what the user asked for.
+            self.session.hint_requested = next.requested;
+        }
+    }
+
+    /// A card was refused because its evidence was corrected meanwhile.
+    pub(super) fn follow_up_refused_hints(&mut self, run: &hints::HintRun) {
+        let refused = || run.timing.decisions.iter().filter(|d| d.outdated());
+        if refused().next().is_none() {
+            return;
+        }
+        let asked = refused().any(|d| d.requested());
+        // The user can still pin the preview of a refused card.
+        for h in self.hints.iter_mut().filter(|h| h.stale) {
+            if run.preview.contains(&h.hint_id) || refused().any(|d| d.proposes(&h.text)) {
+                h.retried = true;
+                let row = h
+                    .record
+                    .and_then(|i| opportunities::history(&self.topics).get(i));
+                if let Some(stage) = row.and_then(opportunities::stage) {
+                    opportunities::change(&mut self.topics, h, stage);
+                }
+            }
+        }
+        // A card that the user asked for can be there already, for example
+        // because its preview was pinned before the reply was complete.
+        let mut decisions = run.timing.decisions.iter();
+        let answered = run.answered
+            || run.timing.shown > 0
+            || decisions.any(|d| d.requested() && d.handled_request());
+        // The user has the answer of a private command and can repeat it.
+        let open = !run.command && run.requested && !run.voice_handled && (asked || !answered);
+        if let Some(delta) = &mut self.session.drafts.delta {
+            delta.follow_up(FollowUp {
+                requested: asked,
+                unanswered: open.then(|| (run.voice_request.clone(), run.priority.clone())),
+            });
+        }
     }
 
     pub(super) fn reveal_queued_hints(&mut self) {

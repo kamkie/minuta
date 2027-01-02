@@ -153,6 +153,7 @@ fn hint() -> Value {
             "kind":choice(json!(["ask","reply","suggest","clarify","remind","challenge","revisit"]), "Kind of cue."),
             "text":text("Words the local user can use now, up to 600 characters."),
             "why":text("Why this helps now."),
+            "source_turn_ids":list("integer", "Every caption that text or why relies on. Empty if none."),
             "topic_id":text("Related topic."),
             "subject":text("Subject of a hint without a topic."),
             "intent":text("Short stable key. Reuse it to revise the same card."),
@@ -218,7 +219,14 @@ pub(in crate::desktop) fn editor() -> Vec<ToolSpec> {
     catalog()
         .into_iter()
         .filter(|f| f.name == TRANSCRIPT)
-        .map(ToolSpec::Function)
+        .map(|mut f| {
+            // Hints that cite the caption stay on screen only for these.
+            f.input_schema["properties"]["ops"]["items"]["properties"]["spelling_only"] = json!({
+                "type":"boolean",
+                "description":"Set it on every correct. True if only the spelling changes. False if the meaning, a name or a figure changes."
+            });
+            ToolSpec::Function(f)
+        })
         .collect()
 }
 
@@ -263,7 +271,7 @@ pub(in crate::desktop) fn update() -> Value {
             operation(p, "revise_source", &["topic_id","turn_id","quote"], &["question_id","entry_id","text","reanchor","retract"]),
         ]),
         "hint_ops":list(&hint(), &|p| vec![
-            operation(p, "show", &["kind","text","why","intent"], &["topic_id","subject","requested","request_turn_id","qa","importance","merge_targets"]),
+            operation(p, "show", &["kind","text","why","intent","source_turn_ids"], &["topic_id","subject","requested","request_turn_id","qa","importance","merge_targets"]),
             operation(p, "resolve", &["hint_id","turn_id","quote","resolution"], &[]),
         ]),
         "note_ops":list(&note(), &|p| vec![

@@ -994,6 +994,10 @@ impl Desktop {
             }
         }
         self.hints.retain(|h| h.pinned && !h.hidden);
+        // Edits are counted from the start of each recording.
+        for h in &mut self.hints {
+            h.sources.values_mut().for_each(|edits| *edits = 0);
+        }
         let old = std::mem::take(&mut self.session);
         self.session = MeetingSession {
             mode: old.mode,
@@ -2672,6 +2676,8 @@ impl Desktop {
             }
         }
         if let Some(h) = self.hints.get_mut(index) {
+            // A stale preview can outlast its update while the user reads it.
+            preview |= h.stale && h.record.is_none();
             if pin {
                 h.pinned = !h.pinned;
                 if !h.pinned && !hints::subject_open(&self.topics, h) {

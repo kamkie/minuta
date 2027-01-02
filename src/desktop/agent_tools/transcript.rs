@@ -1,6 +1,6 @@
 //! Reversible wording corrections proposed by the agent. The recognized text
 //! stays in raw_text, so evidence quotes survive every correction.
-use super::{Ledger, Mark, Meeting, Op, Reject, conversation, fingerprint};
+use super::{Edit, Ledger, Mark, Meeting, Op, Reject, conversation, fingerprint};
 use crate::store::{self, Attribution, Correction, Resegmentation, SpeakerPart, TranscriptTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +18,8 @@ pub(super) enum TranscriptOp {
         confidence: f64,
         #[serde(default)]
         vocabulary: Option<bool>,
+        #[serde(default)]
+        spelling_only: bool,
     },
     Attribute {
         turn_id: u64,
@@ -182,6 +184,26 @@ struct Wording {
     cuts: Vec<usize>,
 }
 
+/// The characters of a caption. Those marked true are its wording, the others
+/// are spaces and sentence punctuation.
+pub(super) fn scan(text: &str) -> Vec<(char, bool)> {
+    let mut chars = text.nfd().peekable();
+    let mut previous: Option<char> = None;
+    let mut out = vec![];
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let numeric = |c: Option<char>| c.is_some_and(char::is_numeric);
+        let token = c == '.'
+            && !previous.is_some_and(Wording::sentence_punctuation)
+            && next.is_some_and(|c| !c.is_whitespace() && !Wording::sentence_punctuation(c));
+        let gap = c.is_whitespace()
+            || Wording::sentence_punctuation(c) && !token && !numeric(previous) && !numeric(next);
+        out.push((c, !gap));
+        previous = Some(c);
+    }
+    out
+}
+
 impl Wording {
     fn sentence_punctuation(c: char) -> bool {
         matches!(
@@ -193,25 +215,12 @@ impl Wording {
     fn from_rows<'a>(rows: impl Iterator<Item = &'a str>) -> Self {
         let mut out = Self::default();
         for text in rows.filter(|s| !s.is_empty()) {
-            let mut chars = text.nfd().flat_map(char::to_lowercase).nfd().peekable();
-            let mut previous: Option<char> = None;
-            while let Some(c) = chars.next() {
-                let next = chars.peek().copied();
-                let numeric = |c: Option<char>| c.is_some_and(char::is_numeric);
-                let token = c == '.'
-                    && !previous.is_some_and(Self::sentence_punctuation)
-                    && next.is_some_and(|c| !c.is_whitespace() && !Self::sentence_punctuation(c));
-                if c.is_whitespace()
-                    || Self::sentence_punctuation(c)
-                        && !token
-                        && !numeric(previous)
-                        && !numeric(next)
-                {
-                    out.gaps.entry(out.body.len()).or_default().push(c);
+            for (c, letter) in scan(text) {
+                if letter {
+                    out.body.extend(c.to_lowercase().nfd());
                 } else {
-                    out.body.push(c);
+                    out.gaps.entry(out.body.len()).or_default().push(c);
                 }
-                previous = Some(c);
             }
             out.cuts.push(out.body.len());
         }
@@ -841,7 +850,50 @@ fn resegment(
     Ok(json!({"rows":result}))
 }
 
+/// Apply one operation and note how it changed or moved the words.
 pub(super) fn apply(
+    m: &Meeting,
+    rows: &mut [TranscriptTurn],
+    op: TranscriptOp,
+    ledger: &Ledger,
+    base: u64,
+    edits: &mut Vec<Edit>,
+) -> Op {
+    let texts = |rows: &[TranscriptTurn], ids: &[u64]| {
+        let found = ids.iter().filter_map(|id| {
+            let row = rows.iter().find(|r| r.turn_id == *id)?;
+            Some((*id, row.visible().to_owned()))
+        });
+        found.collect::<Vec<_>>()
+    };
+    match &op {
+        TranscriptOp::Attribute { .. } => patch(m, rows, op, ledger, base),
+        TranscriptOp::Resegment { turn_ids, .. } => {
+            let ids = turn_ids.clone();
+            let before = texts(rows, &ids);
+            let result = patch(m, rows, op, ledger, base)?;
+            edits.push(Edit::moved(before, &texts(rows, &ids)));
+            Ok(result)
+        }
+        TranscriptOp::Correct {
+            turn_id,
+            heard,
+            spelling_only,
+            ..
+        } => {
+            let (id, material) = (*turn_id, !spelling_only);
+            let heard = heard.trim().to_owned();
+            let before = texts(rows, &[id]);
+            let result = patch(m, rows, op, ledger, base)?;
+            for ((_, before), (_, after)) in before.into_iter().zip(texts(rows, &[id])) {
+                edits.extend(Edit::corrected(id, before, &after, &heard, material));
+            }
+            Ok(result)
+        }
+    }
+}
+
+fn patch(
     m: &Meeting,
     rows: &mut [TranscriptTurn],
     op: TranscriptOp,
@@ -869,6 +921,7 @@ pub(super) fn apply(
             reason,
             confidence,
             vocabulary,
+            spelling_only: _,
         } => (turn_id, heard, likely, reason, confidence, vocabulary),
     };
     ledger.fresh(&key(turn_id), base)?;
