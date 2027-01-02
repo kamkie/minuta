@@ -142,7 +142,7 @@ fn separate_intents(board: &mut MeetingTopics, from: usize, to: usize) {
             .iter()
             .any(|other| other.intent == q.intent && !same_wording(&other.text, &q.text))
         {
-            let intent = format!("{} · {}", q.intent, q.question_id);
+            let intent = own_intent(q);
             renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
         }
     }
@@ -161,6 +161,11 @@ fn separate_intents(board: &mut MeetingTopics, from: usize, to: usize) {
             row["question_intent"] = json!(intent);
         }
     }
+}
+
+/// An intent that no other question of the topic has.
+fn own_intent(q: &store::SpokenQuestion) -> String {
+    format!("{} · {}", q.intent, q.question_id)
 }
 
 /// Whether two questions ask the same thing. Symbols can carry the meaning.

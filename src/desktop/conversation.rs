@@ -296,9 +296,23 @@ fn update_question(
                     .any(|s| q.sources.iter().any(|t| s["turn_id"] == t["turn_id"]))
         })
     });
-    // A topic-level answer has an unambiguous target only with one pending question.
+    // A topic-level answer has an unambiguous target only with one pending
+    // question. The account of a replaced fact belongs to that fact.
+    let (entry, earlier) = (
+        field(change, "replaces_id", 64),
+        field(change, "replaces", 480),
+    );
+    let replaces = item.related.iter().any(|h| {
+        h.kind != Kind::Question
+            && (!entry.is_empty() && h.entry_id == entry
+                || !earlier.is_empty() && h.text == earlier)
+    });
     let existing = existing.or_else(|| {
-        if status == Open || !sources.is_empty() || !intent.is_empty() || !change["asked"].is_null()
+        if replaces
+            || status == Open
+            || !sources.is_empty()
+            || !intent.is_empty()
+            || !change["asked"].is_null()
         {
             return None;
         }
@@ -1334,6 +1348,7 @@ pub(super) fn reconcile_turns(
     text: &str,
     rows: &[crate::store::TranscriptTurn],
 ) {
+    sides::adopt(state);
     let muted: std::collections::BTreeSet<_> = rows
         .iter()
         .zip(text.lines())
@@ -1424,12 +1439,21 @@ pub(super) fn reconcile_turns(
         // Merged topics whose saved summary no longer holds either.
         let mut stale = sides::Holders::default();
         let mut changed = false;
-        topic.questions.retain_mut(|q| {
-            if !q.sources.iter_mut().all(|v| refresh(v, &lines, rows)) {
-                changed = true;
-                stale.add(sides::question(memory, &id, &q.question_id));
-                return false;
+        let stands =
+            |q: &mut SpokenQuestion| q.sources.iter_mut().all(|v| refresh(v, &lines, rows));
+        for mut q in std::mem::take(&mut topic.questions) {
+            if stands(&mut q) {
+                topic.questions.push(q);
+                continue;
             }
+            changed = true;
+            let gone = |q: &SpokenQuestion| !stands(&mut q.clone());
+            stale.add(sides::askers(memory, &id, &q, &gone));
+            // Another topic can have asked the same in a caption that stays.
+            let asked = sides::revise_question(memory, &id, &q, &stands);
+            topic.questions.extend(asked);
+        }
+        for q in &mut topic.questions {
             if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
                 q.answer = None;
                 q.known.clear();
@@ -1451,8 +1475,7 @@ pub(super) fn reconcile_turns(
                     proof.insert("superseded".into(), json!(true));
                 }
             }
-            true
-        });
+        }
         if changed {
             topic.fields.remove("summary");
         }

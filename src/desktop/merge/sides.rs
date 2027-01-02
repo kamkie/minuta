@@ -249,59 +249,92 @@ pub(in crate::desktop) fn askers(
     let aliases = &memory["question_aliases"];
     askers(journal(memory), aliases, topic, q, holds)
 }
-/// Apply a change of a question to each topic's own copy. The change returns
-/// false to withdraw it.
+/// Apply a change to each topic's own copy of a question. The change returns
+/// false to withdraw it. Returns what the topic asks in its place: one question
+/// for the copies that still say the same, and one for each that does not.
 pub(in crate::desktop) fn revise_question(
     memory: &mut Value,
     topic: &str,
     before: &SpokenQuestion,
     change: &dyn Fn(&mut SpokenQuestion) -> bool,
-) {
+) -> Vec<SpokenQuestion> {
     fn revise(
         merges: &mut [Value],
-        aliases: &Value,
+        aliases: &mut Value,
         topic: &str,
         before: &SpokenQuestion,
         change: &dyn Fn(&mut SpokenQuestion) -> bool,
-    ) {
+    ) -> Vec<SpokenQuestion> {
+        let mut groups = vec![];
+        let mut own = true;
         for n in (0..merges.len()).rev() {
             let (earlier, rest) = merges.split_at_mut(n);
-            let merge = &mut rest[0];
+            let merge = &rest[0];
             if merge["to"] != topic {
                 continue;
             }
-            let moved = moved(merge, &before.question_id);
-            let copies = if moved {
-                vec![before.clone()]
-            } else {
+            own = !moved(merge, &before.question_id);
+            let copies = if own {
                 folded(merge, aliases, &before.question_id)
+            } else {
+                vec![before.clone()]
             };
             for old in copies {
-                revise(earlier, aliases, &from(merge), &old, change);
-                let mut new = old.clone();
-                let kept = change(&mut new);
-                let saved = merge["source"].get_mut("questions");
-                let Some(saved) = saved.and_then(Value::as_array_mut) else {
-                    continue;
-                };
-                if !kept {
-                    saved.retain(|q| q["question_id"] != old.question_id);
-                } else if !moved
-                    && let Some(q) = saved
-                        .iter_mut()
-                        .find(|q| q["question_id"] == old.question_id)
-                {
-                    // Undo takes a moved question back from the merged topic.
-                    *q = json!(new);
-                }
+                let now = revise(earlier, aliases, &from(merge), &old, change);
+                groups.push((n, old.question_id, now));
             }
-            if moved {
-                return;
+            if !own {
+                break;
             }
         }
+        let mut asked = vec![];
+        let mut first = before.clone();
+        if own && change(&mut first) {
+            asked.push(first);
+        }
+        // Undo starts with the latest merge, so the earliest copy stands for
+        // the others.
+        for (n, old, mut now) in groups.into_iter().rev() {
+            let merge = &mut merges[n];
+            let mut listed = match merge["questions"].take() {
+                Value::Array(list) => list,
+                _ => vec![],
+            };
+            listed.retain(|q| q["question_id"] != old);
+            for q in &mut now {
+                let same = |v: &&SpokenQuestion| super::same_wording(&v.text, &q.text);
+                if let Some(same) = asked.iter().find(same) {
+                    if same.question_id != q.question_id {
+                        aliases[&q.question_id] = json!(same.question_id);
+                    }
+                    continue;
+                }
+                if let Some(aliases) = aliases.as_object_mut() {
+                    aliases.remove(&q.question_id);
+                }
+                if asked.iter().any(|v| v.intent == q.intent) {
+                    q.intent = super::own_intent(q);
+                }
+                listed.push(json!(q));
+                asked.push(q.clone());
+            }
+            merge["questions"] = json!(listed);
+            if let Some(saved) = merge["source"]
+                .get_mut("questions")
+                .and_then(Value::as_array_mut)
+                && let Some(at) = saved.iter().position(|q| q["question_id"] == old)
+            {
+                saved.splice(at..=at, now.iter().map(|q| json!(q)));
+            }
+        }
+        asked
     }
-    let aliases = memory["question_aliases"].clone();
-    revise(journal_mut(memory), &aliases, topic, before, change);
+    let mut aliases = memory["question_aliases"].clone();
+    let asked = revise(journal_mut(memory), &mut aliases, topic, before, change);
+    if aliases.is_object() {
+        memory["question_aliases"] = aliases;
+    }
+    asked
 }
 /// The topics with a question in one of these states.
 fn asking(memory: &Value, topic: &Topic, state: impl Fn(&SpokenQuestion) -> bool) -> Holders {
@@ -361,31 +394,57 @@ pub(in crate::desktop) fn listing(memory: &Value, topic: &str, row: &Value) -> H
     listed(journal(memory), topic, row)
 }
 
-/// Whether the topic whose copy of an entry is shown is one of these.
-fn shows(merges: &[Value], topic: &str, id: &str, holders: &Holders) -> bool {
-    let brought = merges.iter().enumerate().rev().find_map(|(n, merge)| {
-        let (_, pair) = pair(merge, "facts", id).filter(|_| merge["to"] == topic)?;
-        Some((n, from(merge), saved_id(merge, &pair[0])))
-    });
-    match brought {
-        Some((n, topic, id)) => shows(&merges[..n], &topic, &id, &holders.of(n)),
-        None => holders.own,
-    }
-}
-/// Apply a change to the entry that mirrors a question, in the merged topic and
-/// in the copies of these topics. Another topic can have asked the same at
-/// another time.
+/// Apply a change to these topics' copies of the entry that mirrors a question.
+/// Returns the one to show: that of the topic itself, or else of another topic
+/// that still asks.
 pub(in crate::desktop) fn mirror(
     memory: &mut Value,
     topic: &str,
-    entry: &mut Highlight,
+    entry: &Highlight,
     holders: &Holders,
-    change: &mut dyn FnMut(&mut Highlight) -> bool,
-) -> bool {
-    let shown = shows(journal(memory), topic, &entry.entry_id, holders);
-    let before = entry.clone();
-    revise_for(memory, topic, &before, Some(holders), change);
-    !shown || change(entry)
+    change: &dyn Fn(&mut Highlight) -> bool,
+) -> Option<Highlight> {
+    fn mirror(
+        merges: &mut [Value],
+        topic: &str,
+        entry: &Highlight,
+        holders: &Holders,
+        change: &dyn Fn(&mut Highlight) -> bool,
+    ) -> Option<Highlight> {
+        let id = &entry.entry_id;
+        let found = merges.iter().rposition(|m| {
+            m["to"] == topic && (pair(m, "facts", id).is_some() || pair(m, "shared", id).is_some())
+        });
+        let Some(n) = found else {
+            let mut entry = entry.clone();
+            return (!holders.own || change(&mut entry)).then_some(entry);
+        };
+        let (earlier, rest) = merges.split_at_mut(n);
+        let merge = &mut rest[0];
+        let mut theirs = |at: &Value, mut copy: Highlight| {
+            copy.entry_id = saved_id(merge, at);
+            let mut copy = mirror(earlier, &from(merge), &copy, &holders.of(n), change)?;
+            copy.entry_id.clone_from(id);
+            Some(copy)
+        };
+        if let Some((_, pair)) = pair(merge, "facts", id) {
+            return theirs(&pair[0], entry.clone());
+        }
+        let (at, pair) = pair(merge, "shared", id)?;
+        let Some([ours, other]) = copies(pair) else {
+            theirs(&pair[0], entry.clone());
+            return mirror(earlier, topic, entry, holders, change);
+        };
+        let other = other.and_then(|copy| theirs(&pair[0], copy));
+        let ours = ours.and_then(|copy| mirror(earlier, topic, &copy, holders, change));
+        let shown = ours.clone().or_else(|| other.clone());
+        merge["shared"][at][2] = json!({"to":ours,"from":other});
+        shown.map(|mut shown| {
+            shown.superseded.clone_from(&entry.superseded);
+            shown
+        })
+    }
+    mirror(journal_mut(memory), topic, entry, holders, change)
 }
 
 /// Apply a change of a shared fact to each copy that has this reading. The
@@ -396,20 +455,10 @@ pub(in crate::desktop) fn revise(
     before: &Highlight,
     change: &mut dyn FnMut(&mut Highlight) -> bool,
 ) {
-    revise_for(memory, topic, before, None, change);
-}
-fn revise_for(
-    memory: &mut Value,
-    topic: &str,
-    before: &Highlight,
-    holders: Option<&Holders>,
-    change: &mut dyn FnMut(&mut Highlight) -> bool,
-) {
     fn revise(
         merges: &mut [Value],
         topic: &str,
         before: &Highlight,
-        holders: Option<&Holders>,
         change: &mut dyn FnMut(&mut Highlight) -> bool,
     ) {
         for n in (0..merges.len()).rev() {
@@ -421,33 +470,25 @@ fn revise_for(
             let moved = pair(merge, "facts", &before.entry_id).map(|(_, pair)| pair[0].clone());
             let shared = pair(merge, "shared", &before.entry_id);
             let shared = shared.map(|(i, pair)| (i, pair[0].clone(), copies(pair)));
-            let source = holders.map(|h| h.of(n));
             let mut theirs = before.clone();
             if let Some(at) = moved {
                 theirs.entry_id = saved_id(merge, &at);
-                return revise(earlier, &from(merge), &theirs, source.as_ref(), change);
+                return revise(earlier, &from(merge), &theirs, change);
             }
             let Some((i, at, copies)) = shared else {
                 continue;
             };
             theirs.entry_id = saved_id(merge, &at);
-            if let Some([to, from]) = copies {
-                let shown = |topic: &str, id: &str, holders: Option<&Holders>| {
-                    holders.is_none_or(|h| shows(earlier, topic, id, h))
-                };
-                let ours = shown(topic, &before.entry_id, holders);
-                let other = shown(&self::from(merge), &theirs.entry_id, source.as_ref());
-                let mut revised = |copy: Option<Highlight>, shown: bool| {
-                    let mut h = copy?;
-                    (!shown || !twins(&h, before) || change(&mut h)).then_some(h)
-                };
-                let (to, from) = (revised(to, ours), revised(from, other));
+            if let Some(copies) = copies {
+                let [to, from] = copies.map(|copy| {
+                    copy.and_then(|mut h| (!twins(&h, before) || change(&mut h)).then_some(h))
+                });
                 merge["shared"][i][2] = json!({"to":to,"from":from});
             }
-            revise(earlier, &from(merge), &theirs, source.as_ref(), change);
+            revise(earlier, &from(merge), &theirs, change);
         }
     }
-    revise(journal_mut(memory), topic, before, holders, change);
+    revise(journal_mut(memory), topic, before, change);
 }
 
 /// Apply a change to the account of each topic in any of these sets. It gets

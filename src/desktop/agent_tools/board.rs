@@ -825,6 +825,13 @@ pub(super) fn apply(
             {
                 return Err(Reject::locked("removed_by_user", ""));
             }
+            // A question that a merge folded keeps its own ID.
+            let question_id = question_id.map(|key| {
+                let shown = question(board, &key).filter(|(i, _)| *i == at);
+                shown.map_or(key, |(i, n)| {
+                    board.topics[i].questions[n].question_id.clone()
+                })
+            });
             let MeetingTopics { topics, memory, .. } = board;
             let item = &mut topics[at];
             let id = topic_key(item);
@@ -851,9 +858,17 @@ pub(super) fn apply(
                         let source = q.sources.iter().find(|s| s["turn_id"] == turn_id)?;
                         Some(source["quote"].as_str()?.to_owned())
                     };
-                    revised(&cited(&before).ok_or_else(rejected)?)?;
-                    // Another topic can have asked the same elsewhere, or in
-                    // words that still stand.
+                    // Each topic can have asked the same elsewhere, or in words
+                    // that still stand.
+                    let checks = std::cell::RefCell::new(vec![]);
+                    sides::askers(memory, &id, &before, &|q| {
+                        checks
+                            .borrow_mut()
+                            .extend(cited(q).map(|old| revised(&old)));
+                        false
+                    });
+                    let checks = checks.into_inner().into_iter();
+                    checks.reduce(Result::or).ok_or_else(rejected)??;
                     let moves = |q: &SpokenQuestion| {
                         cited(q)
                             .filter(|old| retract || text.is_some() || !row.visible().contains(old))
@@ -876,10 +891,13 @@ pub(super) fn apply(
                     let moved = moved.collect::<Vec<_>>();
                     // Keep the board entry that mirrors the spoken question in sync.
                     item.related.retain_mut(|h| {
-                        if h.kind != Kind::Question || !found.iter().any(|q| q.text == h.text) {
+                        if h.kind != Kind::Question {
                             return true;
                         }
-                        let mut mirror = |h: &mut Highlight| {
+                        let mirror = |h: &mut Highlight| {
+                            if !found.iter().any(|q| q.text == h.text) {
+                                return true;
+                            }
                             if let Some(replacement) = &text {
                                 h.text.clone_from(replacement);
                             }
@@ -888,7 +906,8 @@ pub(super) fn apply(
                             }
                             !retract
                         };
-                        sides::mirror(memory, &id, h, &holders, &mut mirror)
+                        let shown = sides::mirror(memory, &id, h, &holders, &mirror);
+                        shown.map(|shown| *h = shown).is_some()
                     });
                     let revise = |q: &mut SpokenQuestion| {
                         if moves(q).is_none() {
@@ -907,11 +926,11 @@ pub(super) fn apply(
                         }
                         !retract
                     };
-                    sides::revise_question(memory, &id, &before, &revise);
-                    changed |= text.as_ref().is_some_and(|text| before.text != *text);
-                    if !revise(&mut item.questions[n]) {
-                        item.questions.remove(n);
-                    }
+                    changed |= text
+                        .as_ref()
+                        .is_some_and(|text| found.iter().any(|q| q.text != *text));
+                    let asked = sides::revise_question(memory, &id, &before, &revise);
+                    item.questions.splice(n..=n, asked);
                     moved
                 }
                 (None, Some(key)) => {
