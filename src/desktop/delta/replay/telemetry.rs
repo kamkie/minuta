@@ -301,7 +301,12 @@ impl Threads {
                     && e["previous_thread"] != thread
                     && matches!(
                         e["reason"].as_str(),
-                        Some("audio_budget" | "audio_hard_limit")
+                        Some(
+                            "audio_budget"
+                                | "audio_hard_limit"
+                                | "context_budget"
+                                | "context_hard_limit"
+                        )
                     ) =>
             {
                 self.rotated += 1;

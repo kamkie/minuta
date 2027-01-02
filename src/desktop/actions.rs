@@ -213,6 +213,49 @@ pub(super) enum UiAction {
     ClosePanel(Page),
 }
 
+impl UiAction {
+    /// Changes the board or the notes that Stop is saving.
+    pub(super) fn edits_notes(&self) -> bool {
+        matches!(
+            self,
+            A::Topic
+                | A::Cover(_)
+                | A::Later(_)
+                | A::Reopen(_)
+                | A::Merge(..)
+                | A::ApplyMerge
+                | A::DeclineMerge
+                | A::ToggleTask(_)
+                | A::SavePersonal
+                | A::RevertPersonal
+                | A::Summary
+                | A::Promote(_)
+                | A::Compare(_)
+                | A::AskPrivately(..)
+                | A::FollowUp(_)
+                | A::ShowHint(_)
+                | A::TrackNote
+                | A::TrackHighlight(_)
+                | A::AddToggle
+                | A::CancelTopic
+                | A::RestoreTopic
+                | A::SuggestGoal
+                | A::UseGoal
+                | A::EditGoal
+                | A::DismissGoal
+                | A::Goal
+                | A::FilesRef
+                | A::FolderRef
+                | A::DeleteRef(_)
+                | A::UndoTopic
+                | A::DeleteTopic(_)
+                | A::Bring(_)
+                | A::IncludeQ(_)
+                | A::IncludeA(_)
+        )
+    }
+}
+
 pub(super) fn entries(s: &str) -> Vec<String> {
     let mut list = Vec::new();
     for word in s
@@ -1975,6 +2018,9 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.session.stopping && action.edits_notes() {
+            return Ok(());
+        }
         // Before anything is saved or checked for this action.
         let clicked = Instant::now();
         let idle = self.idle();

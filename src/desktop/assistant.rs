@@ -925,8 +925,8 @@ impl Desktop {
         if self.session.failed.contains(&"memory") {
             return tr("Failed", "Błąd").into();
         }
-        if self.agent().is_some_and(crate::quality::Agent::delayed) {
-            return tr("Live updates delayed", "Opóźnione aktualizacje na żywo").into();
+        if let Some(delay) = self.live_delay() {
+            return delay.into();
         }
         if self.session.retry_analysis_at.is_some() {
             return tr("Retrying", "Ponawiam").into();
@@ -1038,19 +1038,29 @@ impl Desktop {
             if self.analysis_enabled() && self.drive_editor(w, cx) {
                 return;
             }
-            let audio_due = self
-                .session
-                .drafts
-                .listener
-                .as_ref()
-                .is_some_and(|l| l.take_pending())
-                || self.session.retry_analysis_at.is_some()
-                    && self.agent().is_some_and(crate::quality::Agent::draining);
+            // Another live pass on such a thread would only delay the final
+            // note, which covers the same captions as text. None follows the
+            // note either, although its own thread is fine.
+            self.session.final_from_text |= self.end_after
+                && self
+                    .agent()
+                    .is_some_and(crate::quality::Agent::finishes_from_text);
+            let from_text = self.session.final_from_text;
+            let audio_due = !from_text
+                && (self
+                    .session
+                    .drafts
+                    .listener
+                    .as_ref()
+                    .is_some_and(|l| l.take_pending())
+                    || self.session.retry_analysis_at.is_some()
+                        && self.agent().is_some_and(crate::quality::Agent::draining));
             if audio_due {
                 self.session.refresh_board = true;
             }
             // The final batch may flag measurements even on a short recording.
             if self.analysis_enabled()
+                && !from_text
                 && self.transcript != self.session.initial_text
                 && (self.prefs.automatic
                     || self.prefs.auto_notes
@@ -1087,6 +1097,7 @@ impl Desktop {
                 self.review(crate::quality::Action::FinishSpeakers, w, cx);
                 return;
             } else if self.analysis_enabled()
+                && !from_text
                 && !self.session.failed.contains(&"memory")
                 && let Some(id) = self.next_repaired_turn()
             {
@@ -1106,6 +1117,7 @@ impl Desktop {
                 return;
             } else {
                 self.session.finishing = false;
+                self.session.final_from_text = false;
                 let listener = self.session.drafts.listener.take();
                 let agent = listener.and_then(|l| l.as_agent().cloned());
                 self.session.drafts.delta = None;
@@ -1207,11 +1219,11 @@ impl Desktop {
                 delta.review_at = None;
                 self.session.note_due = Some(ms);
             }
-            let (backoff, retry) = self
+            let (suspended, retry) = self
                 .agent()
-                .map(|agent| agent.automatic_update(Instant::now()))
+                .map(crate::quality::Agent::automatic_update)
                 .unwrap_or_default();
-            if backoff && !self.session.hint_requested && !self.session.refresh_board {
+            if suspended && !self.session.hint_requested && !self.session.refresh_board {
                 return;
             }
             let note_due = self.session.note_due.is_some_and(|at| ms >= at);
@@ -1498,7 +1510,11 @@ impl Desktop {
         // Its wake-up is independent of the working note's review clock.
         let draining =
             mode == "memory" && self.agent().is_some_and(crate::quality::Agent::draining);
-        let pending_work = draining || self.session.note_due.is_some();
+        // The attempt on a new thread catches up with captions that the text
+        // cursor has already passed.
+        let recovering =
+            mode == "memory" && self.agent().is_some_and(|agent| agent.automatic_update().1);
+        let pending_work = draining || recovering || self.session.note_due.is_some();
         let explicit_live_request = !self.session.finishing
             && (mode == "final" || refreshing || self.session.hint_requested);
         let replay = self
@@ -1719,6 +1735,7 @@ impl Desktop {
             || self.session.finishing && !draining
             || refreshing && !self.session.finishing
             || draining && self.agent().is_some_and(crate::quality::Agent::delayed)
+            || recovering && !draining
             || replay.is_some()
             || self.session.note_due.is_some();
         if mode == "memory" {
@@ -2816,6 +2833,11 @@ impl Desktop {
         if !self.recording || self.session.finishing {
             return false;
         }
+        // Updates are paused, not failed. What the user asked for meanwhile
+        // still starts them again.
+        if self.agent().is_some_and(crate::quality::Agent::exhausted) {
+            return true;
+        }
         let misses = self.session.analysis_misses;
         let recoverable = reason == "transient_error"
             && self.prefs.agent_audio == agent::AgentAudio::Single
@@ -3288,8 +3310,8 @@ mod tests {
             assert!(w.find_all("analysis-lag").is_empty());
             for (ms, expected) in [
                 (14_999, "Topics: Caught up"),
-                (15_000, "Topics: 15s · 1t"),
-                (29_999, "Topics: 29s · 1t"),
+                (15_000, "Topics: 15s · 1 pending"),
+                (29_999, "Topics: 29s · 1 pending"),
             ] {
                 entity.update(cx, |v, cx| {
                     v.prefs.auto_notes = true;
@@ -3344,7 +3366,7 @@ mod tests {
                 // This request left before live notes were switched on.
                 assert_eq!(
                     update(v, &two, false),
-                    ["Topics: Caught up", "Notes: 35s · 1t"]
+                    ["Topics: Caught up", "Notes: 35s · 1 pending"]
                 );
                 assert_eq!(
                     update(v, &two, true),
@@ -3413,7 +3435,7 @@ mod tests {
                     v.click(A::NoteTime("1".into()), w, cx);
                     let request = sent(v);
                     v.complete(request, Ok(reply()), w, cx);
-                    assert_eq!(notes(v, cx).as_deref(), Some("Notes: 1m 19s · 6t"));
+                    assert_eq!(notes(v, cx).as_deref(), Some("Notes: 1m 19s · 6 pending"));
                     assert_eq!(v.missed_notes(), Some(0));
 
                     // Nobody speaks. The next tick asks for the missing notes.
@@ -3479,7 +3501,10 @@ mod tests {
                     cx.notify();
                 });
                 w.render_frame(cx);
-                assert_eq!(w.find("analysis-lag").label(), Some("Topics: 1m 15s · 8t"));
+                assert_eq!(
+                    w.find("analysis-lag").label(),
+                    Some("Topics: 1m 15s · 8 pending")
+                );
                 assert!(w.find_all("audio-lag").is_empty());
             }
         });

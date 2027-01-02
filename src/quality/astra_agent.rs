@@ -16,8 +16,8 @@ use super::{
     astra_api::MODEL,
     astra_codex::{self, Fault},
     astra_delta::{
-        Bill, Bridge, Connection, Delta, Gate, Session, Shared, ToolRequest, ToolSource, fault,
-        renewal_fault,
+        Bill, Bridge, Connection, Delta, Gate, Load, Session, Shared, ToolRequest, ToolSource,
+        fault, renewal_fault,
     },
     listener::{audio_input, prepare_batch, prepare_clips, retry_final, transport},
 };
@@ -111,28 +111,33 @@ pub enum DrainReview {
     Rejected,
 }
 
-/// One reconnect per run of unanswered live deadlines. A successful RPC
-/// handshake says nothing about whether the model can answer.
+/// A run of unanswered live deadlines. Two abandon the thread and allow one
+/// attempt on a new one. If that fails for any reason, automatic updates end,
+/// because every attempt costs a full request.
 #[derive(Default)]
 struct Recovery {
     timeouts: u32,
-    reconnect: bool,
     retry: bool,
-    not_before: Option<Instant>,
+    failed: bool,
 }
 
 impl Recovery {
-    fn timeout(&mut self, now: Instant) {
+    fn timeout(&mut self) {
         self.timeouts = self.timeouts.saturating_add(1);
-        self.reconnect = self.timeouts == 2;
-        // After the reconnect try twice during silence. Further probes need
-        // new work and stay spaced out even during continuous speech.
-        self.retry = (2..=4).contains(&self.timeouts);
-        self.not_before = match self.timeouts {
-            1 | 2 => None,
-            3 => Some(now + Duration::from_secs(30)),
-            4 => Some(now + Duration::from_secs(60)),
-            _ => Some(now + Duration::from_secs(120)),
+        // The new thread catches up even during silence.
+        self.retry = self.timeouts == 2;
+    }
+
+    /// The next update is the one attempt on a new thread.
+    fn attempting(&self) -> bool {
+        self.timeouts >= 2 && !self.failed
+    }
+
+    /// The user wants updates again, with the same chances as at the start.
+    fn resume(&mut self) {
+        *self = Self {
+            retry: self.failed,
+            ..Default::default()
         };
     }
 }
@@ -140,6 +145,10 @@ impl Recovery {
 #[derive(Default)]
 struct Watched {
     recovery: Recovery,
+    // The last attempt on this thread timed out with little hope for another.
+    stalled: bool,
+    // The thread is too long for one more request.
+    oversized: bool,
     suspended: bool,
     collect: bool,
     staged: BTreeSet<u64>,
@@ -169,6 +178,9 @@ struct Watched {
     asked: Vec<Value>,
     // Captions that an accepted update answered.
     covered: Versions,
+    // Captions covered when the note last had its review. A board update alone
+    // doesn't bring a caption into the note.
+    noted: BTreeSet<u64>,
     audio_map: Vec<Value>,
     review_clips: Vec<u64>,
     note_due: bool,
@@ -505,6 +517,12 @@ struct State {
     // A replacement still needs its background until a turn carries it.
     // A transport reconnect can resume that same unseeded thread.
     rebuilding: bool,
+    // The next connection opens a new thread, although a saved one is known.
+    // The link stays with the old thread until the new one exists.
+    replace: bool,
+    // The live update was accepted, skipped by the user or not needed.
+    settled: bool,
+    load: Load,
     bounded: bool,
     injection_refused: bool,
     effective: AgentOptions,
@@ -1081,7 +1099,7 @@ impl Agent {
     pub fn configure(&self, options: AgentOptions) {
         let mut watch = self.watch.lock();
         if watch.requested != options {
-            watch.recovery = Recovery::default();
+            watch.recovery.resume();
         }
         watch.requested = options;
         watch.listening |= options.audio == AgentAudio::Single;
@@ -1162,6 +1180,28 @@ impl Agent {
         self.watch.lock().recovery.timeouts >= 2
     }
 
+    /// The new thread failed too. Live updates wait for the user.
+    pub fn exhausted(&self) -> bool {
+        self.watch.lock().recovery.failed
+    }
+
+    /// Stop can't expect an answer from the live thread. The final update
+    /// covers the remaining captions as text on a new one.
+    pub fn finishes_from_text(&self) -> bool {
+        let watch = self.watch.lock();
+        watch.recovery.failed || watch.stalled || watch.oversized
+    }
+
+    /// Captions of earlier recordings.
+    pub fn previous(&self) -> &BTreeSet<u64> {
+        &self.config.previous
+    }
+
+    /// Captions the working note has taken into account.
+    pub fn noted(&self) -> BTreeSet<u64> {
+        self.watch.lock().noted.clone()
+    }
+
     pub fn recovery_pending(&self) -> bool {
         let watch = self.watch.lock();
         watch.recovery_note || watch.recovery_audio
@@ -1176,15 +1216,11 @@ impl Agent {
         self.watch.lock().drain_review.take()
     }
 
-    /// Only passive live updates observe the cooldown. Ask, commands, Stop
-    /// and an explicit refresh use their usual paths.
-    pub fn automatic_update(&self, now: Instant) -> (bool, bool) {
+    /// Whether passive live updates are suspended, and whether one is due for
+    /// recovery. Ask, commands and an explicit refresh use their usual paths.
+    pub fn automatic_update(&self) -> (bool, bool) {
         let watch = self.watch.lock();
-        let recovery = &watch.recovery;
-        (
-            recovery.not_before.is_some_and(|at| now < at),
-            recovery.retry,
-        )
+        (watch.recovery.failed, watch.recovery.retry)
     }
 
     /// Captions that accepted updates answered. An urgent request can add some
@@ -1245,7 +1281,7 @@ impl Agent {
         let bytes = wav.len();
         // Fall back to the normal batch for a boundary crossing. Only that
         // path can refresh the snapshot and reseed outstanding speech.
-        if self.config.kind == AgentKind::Ephemeral && !connection.can_inject(bytes) {
+        if !connection.can_inject(bytes) {
             return false;
         }
         let mut audio = audio_input(wav);
@@ -1264,6 +1300,9 @@ impl Agent {
         if !matches!(result, Err(rpc::Fault::Server(_))) {
             connection.audio_bytes += bytes;
         }
+        let load = connection.load();
+        self.watch.lock().oversized = connection.oversized();
+        state.load = load;
         if result.is_err() {
             // Older servers can reject raw audio. Take the normal turn path
             // with its usual transport error handling for this and later clips.
@@ -1461,6 +1500,10 @@ impl Agent {
                 .retain(|id| !reviewed.contains(id));
             state.excluded.extend(reviewed);
         }
+        if state.replace && !state.closing {
+            // A process that served a stalled thread may be stuck as well.
+            state.close().await;
+        }
         if state.session.is_some() {
             if state.effective.web_search != options.web_search {
                 // config.web_search is read on start/resume. A fresh transport
@@ -1552,7 +1595,9 @@ impl Agent {
             },
         };
         let opened = async {
-            if let Some(known) = &state.thread {
+            if let Some(known) = &state.thread
+                && (!state.replace || state.closing)
+            {
                 match rpc.resume(known, &options).await {
                     Ok(thread) => return Ok((thread, false)),
                     // Only a thread that no longer exists may be replaced.
@@ -1589,11 +1634,12 @@ impl Agent {
         // A transport failure can replace a thread again halfway through
         // recovery. Keep completed work and bound every subsequent drain.
         let replacing = state.sequence > 0 || state.started || state.rebuilding;
-        let keep_audio = self.config.kind == AgentKind::Ephemeral || state.bounded;
+        let keep_audio = self.config.kind == AgentKind::Ephemeral || state.bounded || state.replace;
         if replacing && (new || requested.audio == AgentAudio::Single) {
             state.forget_pending();
         }
         if new {
+            state.replace = false;
             state.rebuilding = replacing;
             // A name is a convenience. The thread works without one.
             if self.config.kind == AgentKind::Persisted {
@@ -1609,6 +1655,7 @@ impl Agent {
             state.results = Value::Null;
             state.invalid = false;
             let mut watched = self.watch.lock();
+            watched.stalled = false;
             watched.collect = false;
             watched.staged.clear();
             watched.shown.clear();
@@ -1625,18 +1672,26 @@ impl Agent {
         self.set_effective(state, requested, fast_tier(thread.service_tier.as_deref()));
         self.watch.lock().search = requested.web_search;
         self.watch.lock().sources = thread.instruction_sources;
-        state.session = Some(Session::new(Connection::new(
+        let mut connection = Connection::new(
             (rpc, events),
             thread.id,
             gate,
             self.shared.clone(),
             Some(self.watch.clone()),
             None,
-        )));
+        );
+        if !new {
+            connection.carry(state.load);
+        }
+        state.load = connection.load();
+        self.watch.lock().oversized = connection.oversized();
+        state.session = Some(Session::new(connection));
         Ok(())
     }
 
-    async fn rotate_audio(
+    /// Continue on a new thread once this one is too long. A saved thread stays
+    /// in Codex, and the meeting links to its successor.
+    async fn rotate(
         &self,
         state: &mut State,
         app: &App,
@@ -1645,15 +1700,16 @@ impl Agent {
         (task, bytes): (&str, usize),
         priority: bool,
     ) -> Result<bool, notes::Failure> {
-        if self.config.kind != AgentKind::Ephemeral || state.effective.audio != AgentAudio::Single {
+        if self.config.kind == AgentKind::Followup || state.closing {
             return Ok(false);
         }
-        let Some(rotation) = state
-            .connection()
-            .and_then(|c| c.rotation(bytes, priority, task))
-        else {
+        let Some(rotation) = state.connection().and_then(|c| {
+            c.rotation(bytes, priority, task)
+                .or_else(|| c.context_rotation(bytes, priority, task))
+        }) else {
             return Ok(false);
         };
+        state.replace = true;
         let old = state
             .session
             .take()
@@ -1675,6 +1731,7 @@ impl Agent {
         .await
         .map_err(|e| state.failed(e, false))?;
         rotation.record(app, id, state.connection().unwrap());
+        self.link(app, id);
         Ok(true)
     }
 
@@ -1740,20 +1797,34 @@ impl Agent {
         let result = match limited {
             Ok(charge) => {
                 let id = connection.turn_id().unwrap_or_default().to_owned();
+                connection.audio_bytes += audio_bytes;
+                let load = connection.load();
+                self.watch.lock().oversized = connection.oversized();
                 let ended = connection
                     .reply
                     .take()
                     .map_or(Ended::Stopped, |reply| Ended::Reply(id, reply));
+                state.load = load;
                 Ok((ended, Some(charge)))
             }
             Err(error) => {
                 // Interrupts the turn and records what it used.
                 let ended = connection.settle().await;
                 started = begun(connection);
+                // A transport that resumes this thread needs the whole count.
+                if started {
+                    connection.audio_bytes += audio_bytes;
+                }
+                let load = connection.load();
+                self.watch.lock().oversized = connection.oversized();
                 let timed_out = error == astra_codex::deadline();
                 let charge =
                     (!connection.metered).then(|| crate::pricing::price(MODEL, &Value::Null));
+                state.load = load;
                 state.timed_out = timed_out;
+                // While updates are paused, a question or a command can find
+                // out that its thread is no better than the last one.
+                state.replace |= timed_out && self.exhausted();
                 if ended && timed_out {
                     Ok((Ended::Stopped, charge))
                 } else {
@@ -1762,9 +1833,6 @@ impl Agent {
             }
         };
         state.started = started;
-        if started && let Some(connection) = state.connection() {
-            connection.audio_bytes += audio_bytes;
-        }
         // An acknowledged start delivers the input even if the answer
         // times out or cannot be applied. A lost start still needs a retry.
         if started && rebuilding {
@@ -2012,6 +2080,9 @@ impl Agent {
         let mut state = self.acquire(!followup).await;
         self.connect(&mut state, app, dir, id).await?;
         let mode = if followup { "followup" } else { "ask" };
+        state.check_compaction();
+        self.rotate(&mut state, app, dir, id, (mode, 0), true)
+            .await?;
         let rebuilding = state.rebuilding;
         let delta = if rebuilding {
             self.snapshot(&mut state, false).await?
@@ -2135,7 +2206,6 @@ impl Agent {
         // entry in audio_map.
         let spoken_command = clip.is_some();
         let mut audio_bytes = 0;
-        let mut renewed = false;
         let mut input = match &clip {
             Some(pcm) => {
                 let mut input = text(format!(
@@ -2144,14 +2214,14 @@ impl Agent {
                 ));
                 let wav = astra::clip_wav(pcm)?;
                 audio_bytes = wav.len();
-                renewed = self
-                    .rotate_audio(&mut state, app, dir, id, ("voice", audio_bytes), true)
-                    .await?;
                 input.push(audio_input(wav));
                 input
             }
             None => text(format!("### Private command\n{words}")),
         };
+        state.check_compaction();
+        self.rotate(&mut state, app, dir, id, ("voice", audio_bytes), true)
+            .await?;
         let delta = self.snapshot(&mut state, true).await?;
         let all = spoken(delta.get("document"));
         let rebuilding = state.rebuilding;
@@ -2220,11 +2290,6 @@ impl Agent {
                 return Err(silent());
             }
             self.apply(&mut state, &turn, &update, &delta, true).await?;
-            if renewed {
-                // A verified thread alone cannot resolve a stalled model.
-                // Keep the scheduled process restart until a reply applies.
-                self.watch.lock().recovery.reconnect = false;
-            }
             Ok(Commanded {
                 heard,
                 answer: update["answer"].as_str().map(str::to_owned),
@@ -2245,20 +2310,49 @@ impl Agent {
         pending: &std::sync::atomic::AtomicBool,
     ) -> Result<notes::Reply, notes::Failure> {
         let extra = &request.extra;
+        let explicit = extra.explicit_live_request || extra.guidance["requested"] == true;
         let mut state = self.acquire(extra.explicit_live_request).await;
         self.shared.settle();
-        let reconnect = {
+        let attempt = {
             let mut watch = self.watch.lock();
             watch.drain_review = None;
+            if watch.recovery.failed && explicit {
+                watch.recovery.resume();
+            }
             watch.recovery.retry = false;
-            std::mem::take(&mut watch.recovery.reconnect)
+            watch.recovery.attempting()
         };
-        if reconnect {
-            // Release the writer before resuming the saved ID. Temporary
-            // sessions have no saved ID, so connect starts a fresh thread.
-            state.close().await;
+        state.settled = false;
+        let result = self
+            .update_once(&mut state, app, dir, id, request, pending)
+            .await;
+        if attempt && !state.settled {
+            // Whatever went wrong, this thread gets no second chance.
+            state.replace = true;
+            let mut watch = self.watch.lock();
+            // A mode picked during the attempt starts over by itself.
+            if watch.recovery.attempting() {
+                watch.recovery.failed = true;
+                watch.recovery.retry = false;
+                watch.recovery_note = true;
+                watch.recovery_audio |= state.effective.audio == AgentAudio::Single;
+                diagnostics::log_event(app, id, json!({"kind":"astra_agent_paused"}));
+            }
         }
-        self.connect(&mut state, app, dir, id).await?;
+        result
+    }
+
+    async fn update_once(
+        &self,
+        state: &mut State,
+        app: &App,
+        dir: &Path,
+        id: &str,
+        request: &crate::Request,
+        pending: &std::sync::atomic::AtomicBool,
+    ) -> Result<notes::Reply, notes::Failure> {
+        let extra = &request.extra;
+        self.connect(state, app, dir, id).await?;
         state.check_compaction();
         state.remember(request);
         // The board cursor moves on after a skipped turn. This does not.
@@ -2279,7 +2373,7 @@ impl Agent {
         let mut replacement;
         let (delta, speech) = loop {
             let delta = if state.rebuilding {
-                replacement = self.snapshot(&mut state, false).await?;
+                replacement = self.snapshot(state, false).await?;
                 &replacement
             } else {
                 extra.delta.as_ref().unwrap_or(&Value::Null)
@@ -2311,16 +2405,16 @@ impl Agent {
                     .collect::<Vec<_>>();
                 let (wav, map, more) =
                     prepare_batch(app, dir, id, &audible, &known, pending, limit).await?;
-                if self
-                    .rotate_audio(&mut state, app, dir, id, ("memory", wav.len()), priority)
-                    .await?
-                {
-                    continue;
-                }
                 speech.wav = wav;
                 speech.map = map;
                 speech.review = review;
                 speech.more = more || more_review;
+            }
+            if self
+                .rotate(state, app, dir, id, ("memory", speech.wav.len()), priority)
+                .await?
+            {
+                continue;
             }
             break (delta, speech);
         };
@@ -2398,6 +2492,7 @@ impl Agent {
             if !extra.explicit_live_request {
                 // An urgent request already carried these captions, and the
                 // update that answered it covers them.
+                state.settled = true;
                 return Ok(done(None));
             }
             section(
@@ -2464,7 +2559,7 @@ impl Agent {
         self.begin(&cited, &state.settings, map, review, preview, note_due);
         let result = self
             .run(
-                &mut state,
+                state,
                 Step {
                     mode: "memory",
                     effort: Effort::Low,
@@ -2482,7 +2577,7 @@ impl Agent {
             Ok((ended, charge)) => {
                 state.seeded = true;
                 let accepted = self
-                    .accept(&mut state, ended, delta, "memory", charge.as_ref())
+                    .accept(state, ended, delta, "memory", charge.as_ref())
                     .await;
                 (accepted, charge)
             }
@@ -2500,9 +2595,11 @@ impl Agent {
         if !matches!(accepted, Ok(true)) && state.effective.audio == AgentAudio::Single {
             state.bounded = true;
         }
+        let single = state.effective.audio == AgentAudio::Single;
         let (outcome, streak) = {
             let mut watch = self.watch.lock();
             watch.activity = None;
+            state.settled = matches!(accepted, Ok(true)) || watch.cancelled;
             let outcome = if matches!(accepted, Ok(true)) {
                 state.bounded =
                     (more || lost_review) && watch.requested.audio == AgentAudio::Single;
@@ -2510,6 +2607,7 @@ impl Agent {
                     retry: state.bounded,
                     ..Default::default()
                 };
+                watch.stalled = false;
                 "accepted"
             } else if watch.cancelled {
                 watch.recovery = Recovery::default();
@@ -2517,12 +2615,14 @@ impl Agent {
             } else if state.timed_out {
                 if state.started
                     && !watch.suspended
-                    && state.effective.audio == AgentAudio::Single
                     && watch.requested == state.effective
                     && (!cited.is_empty() || !clips.is_empty() || !watch.review_clips.is_empty())
                 {
-                    watch.recovery.timeout(Instant::now());
+                    watch.recovery.timeout();
+                    // Reconnecting to the same history would stall again.
+                    state.replace |= watch.recovery.timeouts >= 2;
                 }
+                watch.stalled |= compacted || watch.suspended || watch.recovery.timeouts >= 2;
                 "timeout"
             } else if accepted.is_err() {
                 "error"
@@ -2531,13 +2631,14 @@ impl Agent {
             };
             // Stop's final reconciliation is text-only. It needs a preceding
             // audio pass if a compacted or skipped backlog cannot fit there.
-            let needs_drain = !matches!(accepted, Ok(true))
+            let needs_drain = single
+                && !matches!(accepted, Ok(true))
                 && (lost_review
                     || compacted && !clips.is_empty()
                     || more
                     || state.unreviewed.len() > RECOVERY_CLIPS
                     || watch.recovery.timeouts >= 2);
-            if watch.recovery.retry || !watch.suspended && needs_drain {
+            if single && watch.recovery.retry || !watch.suspended && needs_drain {
                 pending.store(true, std::sync::atomic::Ordering::Release);
             }
             if matches!(accepted, Ok(true)) {
@@ -2551,8 +2652,8 @@ impl Agent {
                     };
                 }
                 watch.recovery_audio = state.bounded;
-            } else if watch.recovery.timeouts >= 2 || needs_drain {
-                watch.recovery_audio = true;
+            } else {
+                watch.recovery_audio |= needs_drain;
                 watch.recovery_note |= watch.recovery.timeouts >= 2;
             }
             (outcome, watch.recovery.timeouts)
@@ -2732,6 +2833,9 @@ impl Agent {
                 watched.covered.insert(id, version);
             }
         }
+        if watched.note_due && matches!(watched.note_status.as_deref(), None | Some("ok")) {
+            watched.noted = watched.covered.keys().copied().collect();
+        }
         Ok(true)
     }
 
@@ -2761,7 +2865,13 @@ impl Agent {
         let mut retried = false;
         // An earlier Skip says nothing about this update.
         self.watch.lock().cancelled = false;
+        // A thread that no longer answers live updates won't answer this one.
+        // A new one gets the board, the note and the transcript as text.
+        state.check_compaction();
+        state.replace |=
+            self.finishes_from_text() || state.connection().is_some_and(|c| c.oversized());
         loop {
+            let fresh = state.replace || state.rebuilding;
             let result = self.reconcile_once(&mut state, app, dir, id, delta).await;
             self.watch.doing(None);
             match result {
@@ -2777,7 +2887,12 @@ impl Agent {
                     );
                     return Ok(note);
                 }
-                Err(error) if retry_final(&error, retried) => retried = true,
+                // Time is no cure for a thread that had its full limit.
+                Err(error) if state.timed_out && fresh => return Err(error),
+                Err(error) if retry_final(&error, retried) => {
+                    retried = true;
+                    state.replace |= state.timed_out;
+                }
                 other => break other?,
             }
         }
@@ -2816,6 +2931,7 @@ impl Agent {
         id: &str,
         delta: &Value,
     ) -> Result<(), notes::Failure> {
+        state.timed_out = false;
         self.connect(state, app, dir, id).await?;
         let rebuilding = state.rebuilding;
         let replacement;
@@ -3082,16 +3198,14 @@ fn details_recording_ranges_include_the_final_caption() {
 }
 
 #[test]
-fn stalled_audio_limits_automatic_probes_during_a_prolonged_outage() {
+fn stalled_audio_gets_one_automatic_recovery() {
     let mut recovery = Recovery::default();
-    let now = Instant::now();
-    for (i, delay) in [0, 0, 30, 60, 120, 120, 120].into_iter().enumerate() {
-        recovery.timeout(now);
-        assert_eq!(recovery.reconnect, i == 1);
-        assert_eq!(recovery.retry, (1..=3).contains(&i));
-        assert_eq!(
-            recovery.not_before,
-            (delay > 0).then(|| now + Duration::from_secs(delay))
-        );
+    for due in [false, true] {
+        recovery.timeout();
+        assert_eq!((recovery.retry, recovery.attempting()), (due, due));
     }
+    recovery.failed = true;
+    assert!(!recovery.attempting());
+    recovery.resume();
+    assert_eq!((recovery.timeouts, recovery.failed), (0, false));
 }
