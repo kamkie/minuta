@@ -61,6 +61,7 @@ pub(super) fn moved_out(memory: &mut Value, topic: &str, questions: &[Value]) {
         let list = entry[MOVED_QUESTIONS].as_array_mut().unwrap();
         list.extend_from_slice(questions);
     }
+    questions.iter().for_each(|q| sides::part(memory, &q[0]));
 }
 const MOVED_QUESTIONS: &str = "moved_questions";
 /// Identity of a moved question. One merged before IDs existed has only text.
@@ -1023,8 +1024,11 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
             gone.extend(key[0].as_u64().map(|n| n as usize));
         }
     }
-    // The saved summary describes the reading from before the merge.
-    if replaced || !gone.is_empty() {
+    // The saved summary describes the reading from before the merge. It outlives
+    // the entry of a question that a split moved.
+    let facts = entry["facts"].as_array().into_iter().flatten();
+    let moved = facts.filter(|key| key[2] == true).count();
+    if replaced || gone.len() > moved {
         source.fields.remove("summary");
     }
     for q in entry["questions"].as_array().into_iter().flatten() {
@@ -1153,6 +1157,7 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
             aliases.remove(&q.question_id);
         }
     }
+    sides::prune_aliases(&mut board.memory);
     let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
     board.topics.insert(pos.min(board.topics.len()), source);
     // An older merge into this topic refers to the same questions.

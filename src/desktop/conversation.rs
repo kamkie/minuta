@@ -1439,28 +1439,18 @@ pub(super) fn reconcile_turns(
         // Merged topics whose saved summary no longer holds either.
         let mut stale = sides::Holders::default();
         let mut changed = false;
-        let stands =
-            |q: &mut SpokenQuestion| q.sources.iter_mut().all(|v| refresh(v, &lines, rows));
-        for mut q in std::mem::take(&mut topic.questions) {
-            if stands(&mut q) {
-                topic.questions.push(q);
-                continue;
+        let asked = |q: &mut SpokenQuestion| q.sources.iter_mut().all(|v| refresh(v, &lines, rows));
+        let answered =
+            |q: &mut SpokenQuestion| q.answer.as_mut().is_none_or(|v| refresh(v, &lines, rows));
+        let settle = |q: &mut SpokenQuestion| {
+            if !asked(q) {
+                return false;
             }
-            changed = true;
-            let gone = |q: &SpokenQuestion| !stands(&mut q.clone());
-            stale.add(sides::askers(memory, &id, &q, &gone));
-            // Another topic can have asked the same in a caption that stays.
-            let asked = sides::revise_question(memory, &id, &q, &stands);
-            topic.questions.extend(asked);
-        }
-        for q in &mut topic.questions {
-            if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
+            if !answered(q) {
                 q.answer = None;
                 q.known.clear();
                 q.gaps.clear();
                 q.state = AnswerState::Open;
-                changed = true;
-                stale.add(sides::question(memory, &id, &q.question_id));
             }
             // The user can edit away the words of an answer that stays in
             // history. Like any other outcome, it no longer completes a task.
@@ -1475,6 +1465,19 @@ pub(super) fn reconcile_turns(
                     proof.insert("superseded".into(), json!(true));
                 }
             }
+            true
+        };
+        // Each topic that asked the same has sources of its own.
+        for q in std::mem::take(&mut topic.questions) {
+            let lost = |q: &SpokenQuestion| {
+                let mut q = q.clone();
+                !asked(&mut q) || !answered(&mut q)
+            };
+            let lost = sides::askers(memory, &id, &q, &lost);
+            changed |= lost.any();
+            stale.add(lost);
+            let asked = sides::revise_question(memory, &id, &q, &settle);
+            topic.questions.extend(asked);
         }
         if changed {
             topic.fields.remove("summary");
@@ -1487,20 +1490,20 @@ pub(super) fn reconcile_turns(
             })
         };
         let mut withdrawn = false;
-        topic.related.retain_mut(|h| {
-            h.superseded.retain(cited);
-            cited(h) || {
-                let before = h.clone();
-                let kept = h.withdraw(|h| h.stands(rows));
-                withdrawn |= kept;
-                stale.add(sides::fact(memory, &id, &before));
-                sides::revise(memory, &id, &before, &mut |h| {
-                    h.superseded.retain(cited);
-                    cited(h) || h.withdraw(|h| h.stands(rows))
-                });
-                kept
+        for at in (0..topic.related.len()).rev() {
+            topic.related[at].superseded.retain(cited);
+            let before = topic.related[at].clone();
+            let lost = sides::readings(memory, &id, &before);
+            if lost.iter().all(cited) {
+                continue;
             }
-        });
+            let holders = sides::fact(memory, &id, &before);
+            withdrawn |= sides::revise_entry(memory, topic, at, &holders, &|h| {
+                h.superseded.retain(cited);
+                cited(h) || h.withdraw(|h| h.stands(rows))
+            });
+            stale.add(holders);
+        }
         if withdrawn {
             topic.fields.remove("summary");
         }
@@ -1522,16 +1525,19 @@ pub(super) fn reconcile_turns(
             }
         }
         let before = topic.status.clone();
-        let mut valid = true;
-        for key in ["question", "asked", "evidence"] {
-            if let Some(v) = topic.fields.get_mut(key)
-                && !refresh(v, &lines, rows)
-            {
-                topic.fields.remove(key);
-                valid = false;
+        let review = |topic: &mut Topic| {
+            let mut valid = true;
+            for key in ["question", "asked", "evidence"] {
+                if let Some(v) = topic.fields.get_mut(key)
+                    && !refresh(v, &lines, rows)
+                {
+                    topic.fields.remove(key);
+                    valid = false;
+                }
             }
-        }
-        if !valid {
+            if valid {
+                return;
+            }
             topic.fields.remove("summary");
             if topic.fields.get("manual") != Some(&Value::Bool(true)) {
                 topic.status = TopicStatus::Open;
@@ -1541,9 +1547,10 @@ pub(super) fn reconcile_turns(
             for key in ["known", "progress", "gaps", "evidence", "asked", "kind"] {
                 topic.fields.remove(key);
             }
-        }
+        };
+        review(topic);
         sync_questions(topic);
-        sides::retire(memory, topic, &before, stale);
+        sides::retire(memory, topic, &before, stale, &review);
     }
     super::tasks::sync_follow_ups(state);
 }

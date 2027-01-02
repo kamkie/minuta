@@ -1508,3 +1508,312 @@ fn a_question_stays_for_the_topic_whose_caption_is_not_muted() {
         }
     }
 }
+
+fn mute(live: &mut Live, turn: usize) {
+    let mut lines = live
+        .transcript
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    lines[turn - 1] = lines[turn - 1].replace("Ada", crate::live::MUTED);
+    live.transcript = lines.join("\n");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+}
+
+/// Correct a caption and revise the question that cites it.
+fn revise(live: &mut Live, topic: &str, id: &str, turn: u64, way: Value) -> Value {
+    let op = json!({"op":"revise_source","topic_id":topic,"question_id":id,"turn_id":turn,
+        "quote":live.rows[turn as usize - 1].visible()});
+    let op = [op, way]
+        .into_iter()
+        .flat_map(|v| v.as_object().unwrap().clone());
+    live.board(json!([op.collect::<serde_json::Map<_, _>>()]))
+}
+
+/// Two topics that ask the same, each in its own captions.
+fn askers(captions: &[&str], turns: [&[u64]; 2]) -> (Live, [String; 2], [String; 2]) {
+    let mut live = aligned(captions);
+    let topics = create(&mut live, ["A", "B"]);
+    let last = captions.len() as u64;
+    let ids = [0, 1].map(|n| {
+        let topic = &topics[n];
+        add(
+            &mut live,
+            topic,
+            "observation",
+            topic,
+            last,
+            captions[captions.len() - 1],
+        );
+        let op = json!([{"op":"open_question","topic_id":topic,"text":"Where is the hall?",
+            "intent":"hall","turn_ids":turns[n]}]);
+        ok(&mut live, op)[0]["question_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    (live, topics, ids)
+}
+
+fn join(live: &Live, older: bool, from: &str, to: &str) -> Live {
+    let mut merged = copy(live);
+    merge::combine(&mut merged.topics, from, to).unwrap();
+    if older {
+        without_sides(&mut merged);
+    }
+    merged
+}
+
+const HALL: &str = "Where is the hall?";
+
+#[test]
+fn a_muted_question_does_not_take_the_place_of_a_withdrawn_one() {
+    let (live, [a, b], [qa, qb]) = askers(&[HALL, HALL, "Ok"], [&[1], &[2]]);
+    for older in [false, true] {
+        for (from, to, own, other, turn) in [(&b, &a, &qa, 2, 1), (&a, &b, &qb, 1, 2)] {
+            let (mut merged, mut apart) = (join(&live, older, from, to), copy(&live));
+            for live in [&mut merged, &mut apart] {
+                mute(live, other);
+                hear(live, turn, "hall", "hotel");
+                let reply = revise(live, to, own, turn, json!({"retract":true}));
+                assert_eq!(statuses(&reply), ["ok"]);
+            }
+            assert!(merged.topic(to).questions.is_empty());
+            same_as_apart(&mut merged, &apart, &[&a, &b]);
+        }
+    }
+}
+
+#[test]
+fn the_id_of_a_withdrawn_question_leads_nowhere() {
+    let (live, [a, b], [qa, qb]) = askers(&[HALL, HALL, "On the left"], [&[1], &[2]]);
+    for older in [false, true] {
+        for (from, to, own, other, turn) in [(&b, &a, &qa, &qb, 2), (&a, &b, &qb, &qa, 1)] {
+            for muted in [false, true] {
+                let (mut merged, mut apart) = (join(&live, older, from, to), copy(&live));
+                for (live, topic) in [(&mut merged, to), (&mut apart, from)] {
+                    if muted {
+                        mute(live, turn as usize);
+                    } else {
+                        hear(live, turn, "hall", "hotel");
+                        let reply = revise(live, topic, other, turn, json!({"retract":true}));
+                        assert_eq!(statuses(&reply), ["ok"]);
+                    }
+                }
+                let refused = |live: &mut Live| {
+                    let left = json!(live.topics.topics);
+                    let reply = live.board(json!([{"op":"update_question","question_id":other,
+                        "state":"answered","answer":"Left","answer_turn_id":3,
+                        "answer_quote":"On the left"}]));
+                    assert_eq!(reply["results"][0]["code"], "unknown_question");
+                    let reply = revise(live, to, other, 3 - turn, json!({"retract":true}));
+                    assert_eq!(reply["results"][0]["code"], "unknown_open_question");
+                    assert_eq!(json!(live.topics.topics), left);
+                };
+                refused(&mut merged);
+                same_as_apart(&mut merged, &apart, &[&a, &b]);
+                refused(&mut merged);
+                assert_eq!(merged.topic(to).questions[0].question_id, *own);
+            }
+        }
+    }
+    // Undo also forgets one that an earlier version left.
+    let mut merged = join(&live, false, &b, &a);
+    merged.topics.memory["question_aliases"]["q-9"] = json!(qa);
+    undo_reopened(&mut merged);
+    assert_eq!(merged.topics.memory["question_aliases"], json!({}));
+}
+
+#[test]
+fn a_correction_withdraws_only_what_cited_the_old_words() {
+    let caption = "The hall, where is the exit";
+    let mut live = aligned(&[caption, "Ok"]);
+    let [a, b] = create(&mut live, ["A", "B"]);
+    for (topic, quote) in [(&a, "The hall"), (&b, "where is the exit")] {
+        add(&mut live, topic, "observation", topic, 2, "Ok");
+        listen(
+            &mut live,
+            1,
+            json!({"id":topic,"kind":"question","text":HALL,"question_text":HALL,
+                "intent":"hall","quote":quote}),
+        );
+        add(
+            &mut live,
+            topic,
+            "observation",
+            "Asks for the way",
+            1,
+            quote,
+        );
+    }
+    crate::desktop::agent_tools::ensure_ids(&mut live.topics);
+    let asked = |live: &Live, topic: &str| live.topic(topic).questions[0].question_id.clone();
+    for (older, heard) in [
+        (false, "exit"),
+        (true, "exit"),
+        (false, "hall"),
+        (true, "hall"),
+    ] {
+        for (from, to) in [(&b, &a), (&a, &b)] {
+            for way in [
+                json!({"retract":true}),
+                json!({"reanchor":true}),
+                json!({"text":"Where do we go?"}),
+            ] {
+                let (mut merged, mut apart) = (join(&live, older, from, to), copy(&live));
+                let own = if heard == "exit" { &b } else { &a };
+                for (live, topic) in [(&mut merged, to), (&mut apart, own)] {
+                    hear(live, 1, heard, "door");
+                    let id = asked(live, topic);
+                    let reply = revise(live, topic, &id, 1, way.clone());
+                    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+                    // A fact that both topics hold follows the same rule.
+                    let mut op = json!({"op":"revise_source","topic_id":topic,"turn_id":1,
+                        "entry_id":entry_of(live, topic, "Asks for the way"),
+                        "quote":live.rows[0].visible()});
+                    op.as_object_mut()
+                        .unwrap()
+                        .extend(way.as_object().unwrap().clone());
+                    if way.get("text").is_some() {
+                        op["text"] = json!("Asks where we go");
+                    }
+                    ok(live, json!([op]));
+                }
+                let all = [&a, &b].into_iter().flat_map(|topic| texts(&apart, topic));
+                let mut all = all.collect::<Vec<_>>();
+                let mut shown = texts(&merged, to);
+                all.sort();
+                all.dedup();
+                shown.sort();
+                assert_eq!(shown, all, "{way}");
+                same_as_apart(&mut merged, &apart, &[&a, &b]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_split_leaves_the_entry_of_a_topic_that_still_asks() {
+    for turns in [[&[1u64, 3][..], &[2, 3][..]], [&[1], &[2]], [&[1], &[1]]] {
+        let (live, [a, b], [qa, qb]) = askers(&[HALL, HALL, HALL, "Ok"], turns);
+        for (older, reworded) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (from, to, own) in [(&b, &a, &qa), (&a, &b, &qb)] {
+                let turn = live.topic(to).questions[0].sources[0]["turn_id"]
+                    .as_u64()
+                    .unwrap();
+                let (mut merged, mut apart) = (join(&live, older, from, to), copy(&live));
+                if reworded {
+                    hear(&mut merged, turn, "hall", "hotel");
+                    hear(&mut apart, turn, "hall", "hotel");
+                    let way = json!({"text":"Where is the hotel?"});
+                    revise(&mut merged, to, own, turn, way.clone());
+                    for (topic, id) in [(&a, &qa), (&b, &qb)] {
+                        let asked = &apart.topic(topic).questions[0].sources;
+                        if asked.iter().any(|s| s["turn_id"] == turn) {
+                            revise(&mut apart, topic, id, turn, way.clone());
+                        }
+                    }
+                }
+                let split = |live: &mut Live| {
+                    let op = json!([{"op":"split_topic","source_topic_id":to,
+                        "new_title":"C","move_entry_ids":[own]}]);
+                    ok(live, op)[0]["topic_id"].as_str().unwrap().to_owned()
+                };
+                let new = [split(&mut merged), split(&mut apart)];
+                // Each question that is left has its entry, and no other has.
+                let listed = |live: &Live, topic: &str| {
+                    let item = live.topic(topic);
+                    let asked = item.questions.iter().map(|q| q.text.clone());
+                    let entries = item
+                        .related
+                        .iter()
+                        .filter(|h| h.kind == crate::store::Kind::Question);
+                    let entries = entries.map(|h| h.text.clone());
+                    (asked.collect::<Vec<_>>(), entries.collect::<Vec<_>>())
+                };
+                let (asked, entries) = listed(&merged, to);
+                assert_eq!(asked, entries);
+                // The new topic has the entries of everyone who asked.
+                let mut moved = listed(&merged, &new[0]);
+                moved.1.dedup();
+                assert_eq!(moved, listed(&apart, &new[1]));
+                undo_reopened(&mut merged);
+                for topic in [&a, &b] {
+                    assert_eq!(listed(&merged, topic), listed(&apart, topic));
+                    let related = |live: &Live| readings(live.topic(topic));
+                    assert_eq!(related(&merged), related(&apart), "{turns:?} {reworded}");
+                }
+            }
+        }
+    }
+}
+
+fn split_question(live: &mut Live, topic: &str, id: &str) -> String {
+    let op = json!([{"op":"split_topic","source_topic_id":topic,
+        "new_title":"C","move_entry_ids":[id]}]);
+    ok(live, op)[0]["topic_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_question_that_was_split_off_does_not_lead_to_the_others() {
+    let (live, [a, b], [qa, qb]) = askers(&[HALL, "Ok"], [&[1], &[1]]);
+    for older in [false, true] {
+        for (from, to, own, other) in [(&b, &a, &qa, &qb), (&a, &b, &qb, &qa)] {
+            let (mut merged, mut apart) = (join(&live, older, from, to), copy(&live));
+            for live in [&mut merged, &mut apart] {
+                let new = split_question(live, to, own);
+                hear(live, 1, "hall", "hotel");
+                let reply = revise(live, &new, own, 1, json!({"text":"Where is the hotel?"}));
+                assert_eq!(statuses(&reply), ["ok"]);
+            }
+            let reply = merged.board(json!([{"op":"update_question","question_id":other,
+                "state":"answered","answer":"Ok","answer_turn_id":2,"answer_quote":"Ok"}]));
+            assert_eq!(reply["results"][0]["code"], "unknown_question");
+            same_as_apart(&mut merged, &apart, &[&a, &b]);
+        }
+    }
+}
+
+#[test]
+fn a_split_leaves_the_entry_of_a_topic_that_no_longer_asks() {
+    let (live, [a, b], [qa, qb]) = askers(&[HALL, HALL, HALL, "Ok"], [&[1, 3], &[2, 3]]);
+    for older in [false, true] {
+        for (from, to, other, muted) in [(&b, &a, &qb, 1), (&a, &b, &qa, 2)] {
+            let (mut merged, mut apart) = (join(&live, older, from, to), copy(&live));
+            for (live, topic) in [(&mut merged, to), (&mut apart, from)] {
+                mute(live, muted);
+                split_question(live, topic, other);
+            }
+            assert!(texts(&merged, to).contains(&HALL.to_owned()));
+            same_as_apart(&mut merged, &apart, &[&a, &b]);
+        }
+    }
+}
+
+#[test]
+fn a_summary_outlives_evidence_that_was_muted_before_it() {
+    let mut live = aligned(&["We rent a hall", "We order pumps", "Thanks"]);
+    let [a, b] = create(&mut live, ["A", "B"]);
+    add(&mut live, &a, "decision", "Hall", 1, "rent a hall");
+    add(&mut live, &b, "observation", "Polite", 3, "Thanks");
+    for older in [false, true] {
+        let (mut merged, mut apart) = (join(&live, older, &b, &a), copy(&live));
+        for live in [&mut merged, &mut apart] {
+            mute(live, 1);
+            add(live, &a, "decision", "Pumps", 2, "order pumps");
+            ok(
+                live,
+                json!([{"op":"update_topic","topic_id":a,"summary":"We order pumps."}]),
+            );
+        }
+        undo_reopened(&mut merged);
+        for live in [&mut merged, &mut apart] {
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+            // The merged topic numbers its entries on.
+            let at = live.topics.topics.iter().position(|t| topic_key(t) == a);
+            live.topics.topics[at.unwrap()].related[0].entry_id = "e".into();
+        }
+        same_as_apart(&mut merged, &apart, &[&a, &b]);
+        assert_eq!(merged.topic(&a).fields["summary"], "We order pumps.");
+    }
+}

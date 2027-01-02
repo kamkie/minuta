@@ -860,19 +860,7 @@ pub(super) fn apply(
                     };
                     // Each topic can have asked the same elsewhere, or in words
                     // that still stand.
-                    let checks = std::cell::RefCell::new(vec![]);
-                    sides::askers(memory, &id, &before, &|q| {
-                        checks
-                            .borrow_mut()
-                            .extend(cited(q).map(|old| revised(&old)));
-                        false
-                    });
-                    let checks = checks.into_inner().into_iter();
-                    checks.reduce(Result::or).ok_or_else(rejected)??;
-                    let moves = |q: &SpokenQuestion| {
-                        cited(q)
-                            .filter(|old| retract || text.is_some() || !row.visible().contains(old))
-                    };
+                    let moves = |q: &SpokenQuestion| cited(q).filter(|old| revised(old).is_ok());
                     let found = std::cell::RefCell::new(Vec::<SpokenQuestion>::new());
                     let holders = sides::askers(memory, &id, &before, &|q| {
                         let moves = moves(q).is_some();
@@ -882,6 +870,10 @@ pub(super) fn apply(
                         moves
                     });
                     let found = found.into_inner();
+                    if found.is_empty() {
+                        revised(&cited(&before).ok_or_else(rejected)?)?;
+                        return Err(rejected());
+                    }
                     let quotes = found.iter().filter_map(moves).collect::<BTreeSet<_>>();
                     let moved = quotes.into_iter().map(|old| {
                         let same = |q: &SpokenQuestion| moves(q).as_ref() == Some(&old);
@@ -890,25 +882,23 @@ pub(super) fn apply(
                     });
                     let moved = moved.collect::<Vec<_>>();
                     // Keep the board entry that mirrors the spoken question in sync.
-                    item.related.retain_mut(|h| {
-                        if h.kind != Kind::Question {
+                    let mirror = |h: &mut Highlight| {
+                        if !found.iter().any(|q| q.text == h.text) {
                             return true;
                         }
-                        let mirror = |h: &mut Highlight| {
-                            if !found.iter().any(|q| q.text == h.text) {
-                                return true;
-                            }
-                            if let Some(replacement) = &text {
-                                h.text.clone_from(replacement);
-                            }
-                            if h.turn_id == turn_id {
-                                h.quote = quote.into();
-                            }
-                            !retract
-                        };
-                        let shown = sides::mirror(memory, &id, h, &holders, &mirror);
-                        shown.map(|shown| *h = shown).is_some()
-                    });
+                        if let Some(replacement) = &text {
+                            h.text.clone_from(replacement);
+                        }
+                        if h.turn_id == turn_id {
+                            h.quote = quote.into();
+                        }
+                        !retract
+                    };
+                    for at in (0..item.related.len()).rev() {
+                        if item.related[at].kind == Kind::Question {
+                            sides::revise_entry(memory, item, at, &holders, &mirror);
+                        }
+                    }
                     let revise = |q: &mut SpokenQuestion| {
                         if moves(q).is_none() {
                             return true;
@@ -942,15 +932,15 @@ pub(super) fn apply(
                             h.entry_id == *key && h.turn_id == turn_id && h.kind != Kind::Question
                         })
                         .ok_or_else(rejected)?;
-                    let fact = &mut item.related[n];
-                    revised(&fact.quote)?;
-                    let before = fact.clone();
+                    let before = item.related[n].clone();
                     // Another topic can cite words that still stand.
-                    let moves = |h: &Highlight| {
-                        retract || text.is_some() || !row.visible().contains(&h.quote)
-                    };
+                    let moves = |h: &Highlight| revised(&h.quote).is_ok();
+                    if !sides::readings(memory, &id, &before).iter().any(moves) {
+                        revised(&before.quote)?;
+                        return Err(rejected());
+                    }
                     let moved = sides::quoted(memory, &id, &before, &moves);
-                    let mut revise = |fact: &mut Highlight| {
+                    let revise = |fact: &mut Highlight| {
                         if retract {
                             // Other readings of this caption need their words in it.
                             fact.superseded.retain(|h| {
@@ -968,16 +958,15 @@ pub(super) fn apply(
                             }
                             fact.text.clone_from(text);
                         }
-                        if moves(fact) {
-                            fact.quote = quote.to_owned();
-                        }
+                        fact.quote = quote.to_owned();
                         true
                     };
-                    sides::revise(memory, &id, &before, &mut revise);
+                    let mut holders = Holders::default();
+                    moved
+                        .iter()
+                        .for_each(|(_, theirs)| holders.add(theirs.clone()));
+                    sides::revise_entry(memory, item, n, &holders, &revise);
                     changed |= text.as_ref().is_some_and(|text| before.text != *text);
-                    if !revise(fact) {
-                        item.related.remove(n);
-                    }
                     moved
                 }
                 _ => {
@@ -1157,8 +1146,15 @@ fn split(
     let mut stay = Vec::new();
     for (i, h) in std::mem::take(&mut item.related).into_iter().enumerate() {
         // The board also lists a question among the topic's entries.
-        let asked = h.kind == Kind::Question && gone.iter().any(|q| q.text == h.text);
-        if !asked && !ids.contains(&h.entry_id) {
+        let asked = gone.iter().find(|q| {
+            h.kind == Kind::Question
+                && q.text == h.text
+                && sides::lists(&board.memory, &from, &h, q)
+        });
+        if let Some(q) = asked {
+            stay.extend(sides::leave(&mut board.memory, &from, &h, q));
+        }
+        if asked.is_none() && !ids.contains(&h.entry_id) {
             stay.push(h);
             continue;
         }
