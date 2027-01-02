@@ -807,10 +807,7 @@ impl Desktop {
                     self.open_modal(Page::Merge, w, cx);
                 }
             }
-            A::ApplyMerge if self.ui.modal == Some(Page::Merge) => {
-                self.change_merge(false, w, cx)?
-            }
-            A::UndoMerge => self.change_merge(true, w, cx)?,
+            A::ApplyMerge if self.ui.modal == Some(Page::Merge) => self.apply_merge(w, cx)?,
             A::DeclineMerge => {
                 let mut next = self.topics.clone();
                 let pair = next.memory["merge_offer"].take();

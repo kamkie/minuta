@@ -1,5 +1,6 @@
-//! Topic consolidation keeps the destination ID. The journal lives in topics.json
-//! so private questions can follow their original IDs across merge and undo.
+//! Merging and splitting topics. Both are permanent. topics.json only keeps
+//! where the retired IDs and titles lead, so private questions, hints and late
+//! operations still find their subject.
 use super::{
     board::topic_key,
     store::{MeetingTopics, Topic},
@@ -7,94 +8,166 @@ use super::{
     *,
 };
 
-pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
-    destination(&board.memory, id)
-}
-pub(super) fn destination<'a>(memory: &'a Value, mut id: &'a str) -> &'a str {
-    for entry in memory["merges"].as_array().into_iter().flatten() {
-        if entry["from"] == id
-            && let Some(to) = entry["to"].as_str()
-        {
-            id = to;
+/// Each retired topic ID with the one its content moved to.
+const MERGED: &str = "merged_topics";
+const SPLIT: &str = "split_topics";
+/// Former titles of a merged topic, normalized, with its ID.
+const TITLES: &str = "merged_titles";
+
+/// An entry that got a new address, as topic and entry ID before and after.
+pub(super) type Moved = [(String, String); 2];
+
+fn follow<'a>(memory: &'a Value, mut id: &'a str, lists: &[&str]) -> &'a str {
+    // IDs are never reused, so only damaged data can lead in a circle.
+    for _ in 0..1_000 {
+        match lists.iter().find_map(|list| memory[*list][id].as_str()) {
+            Some(next) => id = next,
+            None => break,
         }
     }
     id
 }
-/// Where later merges took an entry. Every topic numbers its own entries.
-pub(super) fn current_entry(memory: &Value, topic: &str, entry: &str) -> Option<(String, String)> {
-    let (mut topic, mut id) = (topic.to_owned(), entry.to_owned());
-    for merge in memory["merges"].as_array().into_iter().flatten() {
-        if merge["from"] != topic {
-            continue;
-        }
-        let at = merge["source"]["related"]
-            .as_array()?
-            .iter()
-            .position(|h| h["entry_id"] == id)?;
-        let row = |key: &str| merge[key].as_array()?.iter().find(|row| row[0] == at);
-        let moved = row("facts")
-            .map(|row| &row[1])
-            .or_else(|| row("shared").map(|row| &row[1]["entry_id"]))?;
-        id = moved.as_str()?.to_owned();
-        topic = merge["to"].as_str()?.to_owned();
-    }
-    Some((topic, id))
+/// The topic that took over a merged one.
+pub(super) fn destination<'a>(memory: &'a Value, id: &'a str) -> &'a str {
+    follow(memory, id, &[MERGED])
 }
-/// Record questions that a split moved out of a merge's destination. Undo
-/// leaves them in the new topic instead of restoring a second copy.
-pub(super) fn moved_out(memory: &mut Value, topic: &str, questions: &[Value]) {
-    if questions.is_empty() {
-        return;
-    }
-    for entry in memory
-        .get_mut("merges")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter(|e| e["to"] == topic)
-    {
-        if !entry[MOVED_QUESTIONS].is_array() {
-            entry[MOVED_QUESTIONS] = json!([]);
-        }
-        let list = entry[MOVED_QUESTIONS].as_array_mut().unwrap();
-        list.extend_from_slice(questions);
-    }
+pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
+    destination(&board.memory, id)
 }
-const MOVED_QUESTIONS: &str = "moved_questions";
-/// Identity of a moved question. One merged before IDs existed has only text.
-pub(super) fn asked(q: &store::SpokenQuestion) -> Value {
-    json!([q.question_id, q.text])
+/// Where threads and hints about a topic continue, also after a split. An
+/// operation has to name one of the new topics instead.
+pub(super) fn successor<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
+    follow(&board.memory, id, &[MERGED, SPLIT])
 }
-fn listed(list: &Value, id: &str) -> bool {
-    !id.is_empty() && list.as_array().into_iter().flatten().any(|v| v == id)
-}
-
-fn journal(board: &MeetingTopics) -> &[Value] {
-    board.memory["merges"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-}
+/// Whether an ID was retired or has to stay with the topic that replaced it.
 pub(super) fn reserved(memory: &Value, id: &str) -> bool {
-    memory["merges"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|e| e["from"] == id || e["to"] == id)
+    [MERGED, SPLIT].iter().any(|list| {
+        let mut moves = memory[*list].as_object().into_iter().flatten();
+        moves.any(|(from, to)| from == id || to == id)
+    })
+}
+/// Whether other topics were merged into this one. It keeps its title then.
+pub(super) fn combined(memory: &Value, id: &str) -> bool {
+    let mut merged = memory[MERGED].as_object().into_iter().flatten();
+    merged.any(|(_, to)| to == id)
 }
 pub(super) fn alias(memory: &Value, title: &str) -> Option<String> {
-    let mut id = None;
-    for entry in memory["merges"].as_array().into_iter().flatten() {
-        if hint_key(entry["source"]["title"].as_str()?) == title
-            || entry["previous_title"]
-                .as_str()
-                .is_some_and(|s| hint_key(s) == title)
-            || id.is_some_and(|s: &str| entry["from"] == s)
-        {
-            id = entry["to"].as_str();
+    let id = memory[TITLES][title].as_str()?;
+    Some(destination(memory, id).to_owned())
+}
+/// Rename a topic as part of a merge. The old title still leads to it.
+pub(super) fn retitle(board: &mut MeetingTopics, at: usize, title: String) {
+    let id = topic_key(&board.topics[at]);
+    let topic = &mut board.topics[at];
+    topic.fields.insert("id".into(), json!(id));
+    let old = std::mem::replace(&mut topic.title, title);
+    let old = hint_key(&old);
+    if old != hint_key(&board.topics[at].title) {
+        board.memory[TITLES][old] = json!(id);
+    }
+}
+
+/// Older versions kept every merged topic in a journal so that the merge could
+/// be undone. Keep only where its IDs and titles lead.
+pub(super) fn retire_journal(board: &mut MeetingTopics) {
+    let journal = board
+        .memory
+        .as_object_mut()
+        .and_then(|m| m.remove("merges"));
+    for entry in journal.iter().filter_map(Value::as_array).flatten() {
+        let (Some(from), Some(to)) = (entry["from"].as_str(), entry["to"].as_str()) else {
+            continue;
+        };
+        board.memory[MERGED][from] = json!(to);
+        for title in [&entry["source"]["title"], &entry["previous_title"]] {
+            if let Some(title) = title.as_str() {
+                board.memory[TITLES][hint_key(title)] = json!(to);
+            }
         }
     }
-    id.map(str::to_owned)
+    for topic in &mut board.topics {
+        let Some(Value::Array(rows)) = topic.fields.get_mut("timeline") else {
+            continue;
+        };
+        let mut linked = false;
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            linked |= row.remove("merged_from").is_some();
+        }
+        // The links kept rows apart that cite the same words.
+        if linked {
+            for row in std::mem::take(rows) {
+                cite(rows, row);
+            }
+        }
+    }
+}
+
+/// Point saved hints about a retired topic to the one that has their subject.
+fn redirect(memory: &mut Value, from: &str, home: impl Fn(&Value) -> String) {
+    for (list, key) in [
+        ("history", "id"),
+        ("pins", "id"),
+        ("resolved_hints", "topic"),
+    ] {
+        let rows = memory.get_mut(list).and_then(Value::as_array_mut);
+        for row in rows.into_iter().flatten() {
+            if row[key] == from {
+                row[key] = json!(home(row));
+            }
+        }
+    }
+}
+
+/// Replace a topic with the ones it was split into, in the same place. The
+/// first one inherits what none of them can claim.
+pub(super) fn replace(board: &mut MeetingTopics, at: usize, parts: Vec<Topic>) {
+    let from = topic_key(&board.topics[at]);
+    let home = |row: &Value| {
+        let about = |key: &str| {
+            let intent = row[key].as_str().filter(|s| !s.is_empty())?;
+            let asks = |t: &&Topic| t.questions.iter().any(|q| q.intent == intent);
+            let plans = |t: &&Topic| t.related.iter().any(|h| h.intent == intent);
+            let parts = parts.iter();
+            parts
+                .clone()
+                .find(asks)
+                .or_else(|| parts.clone().find(plans))
+        };
+        let sources = [&row["source"]["turn_id"], &row["turn_id"]];
+        let listed = row["source_turn_ids"].as_array().into_iter().flatten();
+        let mut turns = sources.into_iter().filter(|id| id.is_u64()).chain(listed);
+        let cites = |id: &Value| {
+            parts
+                .iter()
+                .find(|t| timeline(t).any(|v| v["turn_id"] == *id))
+        };
+        let part = about("question_intent")
+            .or_else(|| about("intent"))
+            .or_else(|| turns.find_map(cites));
+        topic_key(part.unwrap_or(&parts[0]))
+    };
+    if !board.memory.is_object() {
+        board.memory = json!({});
+    }
+    redirect(&mut board.memory, &from, home);
+    // The former titles now name only a part of their subject, if any.
+    let memory = &board.memory;
+    let stale = memory[TITLES].as_object().into_iter().flatten();
+    let stale = stale
+        .filter(|(title, id)| {
+            id.as_str()
+                .is_some_and(|id| destination(memory, id) == from)
+                || parts.iter().any(|t| hint_key(&t.title) == **title)
+        })
+        .map(|(title, _)| title.clone())
+        .collect::<Vec<_>>();
+    for title in stale {
+        board.memory[TITLES]
+            .as_object_mut()
+            .map(|titles| titles.remove(&title));
+    }
+    board.memory[SPLIT][&from] = json!(topic_key(&parts[0]));
+    board.topics.splice(at..=at, parts);
 }
 
 fn index(board: &MeetingTopics, id: &str) -> Option<usize> {
@@ -171,8 +244,8 @@ fn same_wording(a: &str, b: &str) -> bool {
 }
 
 /// Whether one account of a question replaces another. It has to stand on words
-/// the user has not edited away. A conclusion replaces a pending question, and
-/// later words replace earlier ones. A deferral stands unless the answer
+/// the user has not edited away. The account that got further applies, and of
+/// two that got equally far the later one. A deferral stands unless the answer
 /// followed it.
 fn replaces(new: &store::SpokenQuestion, old: &store::SpokenQuestion) -> bool {
     let stands = |q: &store::SpokenQuestion| {
@@ -185,422 +258,84 @@ fn replaces(new: &store::SpokenQuestion, old: &store::SpokenQuestion) -> bool {
         let said = said.map(|(first, last)| if deferred(q) { last } else { first });
         (said, deferred(q))
     };
-    !new.pending() && stands(new) && (old.pending() || !stands(old) || at(new) > at(old))
+    // How far the question got.
+    let rank = |q: &store::SpokenQuestion| {
+        let begun =
+            !q.known.is_empty() || !q.gaps.is_empty() || q.state != store::AnswerState::Open;
+        u8::from(begun) + u8::from(!q.pending())
+    };
+    let (ours, theirs) = (rank(old), rank(new));
+    stands(new)
+        && theirs > 0
+        && (theirs > ours || theirs == ours && (!stands(old) || at(new) > at(old)))
 }
 
-/// What a question holds, apart from positions that move with the transcript.
-fn account(q: &store::SpokenQuestion) -> Value {
-    let proof = q.answer.as_ref().map(|a| json!([a["turn_id"], a["quote"]]));
-    json!([q.state, q.known, q.gaps, proof])
-}
 fn deferred(q: &store::SpokenQuestion) -> bool {
     q.state == store::AnswerState::Deferred
 }
-fn parked(topic: &Topic) -> bool {
+pub(super) fn parked(topic: &Topic) -> bool {
     topic.questions.iter().any(deferred)
-}
-/// An automatic topic parked for a question is covered once that was answered
-/// and nothing else there is deferred.
-fn settle_parked(topic: &mut Topic, answered: bool) {
-    if answered
-        && matches!(topic.status, store::TopicStatus::Deferred)
-        && topic.fields.get("manual") == Some(&json!(false))
-        && !parked(topic)
-    {
-        topic.status = store::TopicStatus::Covered;
-        topic.fields.insert("progress".into(), json!(topic.status));
-    }
-    conversation::sync_questions(topic);
-}
-fn copy_account(from: &store::SpokenQuestion, to: &mut store::SpokenQuestion) {
-    to.state = from.state;
-    to.known.clone_from(&from.known);
-    to.gaps.clone_from(&from.gaps);
-    to.answer.clone_from(&from.answer);
 }
 
 /// A merge folds these into one entry.
 fn twins(a: &store::Highlight, b: &store::Highlight) -> bool {
+    let agree = |a: &str, b: &str| a == b || a.is_empty() || b.is_empty();
     (a.turn_id, a.kind, &a.text) == (b.turn_id, b.kind, &b.text)
+        && agree(&a.owner, &b.owner)
+        && agree(&a.deadline, &b.deadline)
 }
 
-/// A topic numbers its entries in the order it records them.
-fn number(entry: &Value) -> Option<u64> {
-    entry.as_str()?.rsplit_once('-')?.1.parse().ok()
-}
-
-/// Older journals leave out a fact that both topics held. Name its entry while
-/// the destination still has it, so a later split or correction can be
-/// followed. Without one clear match Undo restores the saved copy.
-pub(super) fn link_shared(board: &mut MeetingTopics) {
-    let merges = journal(board);
-    let mut links = Vec::new();
-    for (n, entry) in merges.iter().enumerate() {
-        if !entry["shared"].is_null() {
-            continue;
+/// The running account of a topic, with the evidence it came from.
+pub(super) fn take_account(to: &mut Topic, from: &Topic) {
+    for key in ["known", "gaps", "asked", "question", "evidence", "kind"] {
+        if let Some(value) = from.fields.get(key) {
+            to.fields.insert(key.into(), value.clone());
         }
-        let saved = |entry: &Value| serde_json::from_value::<Topic>(entry["source"].clone()).ok();
-        // A destination that was merged later is in that merge's journal.
-        let dest = match merges[n + 1..].iter().find(|e| e["from"] == entry["to"]) {
-            Some(later) => saved(later),
-            None => entry["to"]
-                .as_str()
-                .and_then(|id| index(board, id))
-                .map(|at| board.topics[at].clone()),
-        };
-        let (Some(source), Some(dest)) = (saved(entry), dest) else {
-            continue;
-        };
-        let moved = entry["facts"].as_array().map_or(&[][..], Vec::as_slice);
-        // The destination held an entry before the merge only if its number is
-        // lower than those this merge and later ones gave out.
-        let first = merges[n..]
-            .iter()
-            .filter(|e| e["to"] == entry["to"])
-            .filter_map(|e| e["facts"].as_array())
-            .flatten()
-            .filter_map(|row| number(&row[1]))
-            .min();
-        let held = |h: &store::Highlight| {
-            !h.entry_id.is_empty()
-                && first.is_none_or(|first| number(&json!(h.entry_id)).is_some_and(|n| n < first))
-        };
-        let mut shared = Vec::new();
-        for (i, fact) in source.related.iter().enumerate() {
-            if moved.iter().any(|row| row[0] == i) {
-                continue;
-            }
-            // An older merge also folded the source's own repeated entries into
-            // the first one it moved.
-            let folded = moved.iter().find_map(|row| {
-                let mut twin = source.related.get(row[0].as_u64()? as usize)?.clone();
-                twin.entry_id = row[1].as_str()?.to_owned();
-                twins(&twin, fact).then_some(twin)
-            });
-            let mut matches = dest.related.iter().filter(|h| held(h) && twins(h, fact));
-            if let Some(twin) = &folded {
-                shared.push(json!([i, twin]));
-            } else if let (Some(twin), None) = (matches.next(), matches.next()) {
-                shared.push(json!([i, twin]));
-            }
-        }
-        links.push((n, shared));
     }
-    for (n, shared) in links {
-        board.memory["merges"][n]["shared"] = json!(shared);
+    if let Some(intent) = from.fields.get("intent") {
+        to.fields.insert("intent".into(), intent.clone());
     }
-    trace_older(board);
+    to.detail.clone_from(&from.detail);
+    if from.fields.contains_key("evidence") {
+        to.quote.clone_from(&from.quote);
+    }
 }
 
 /// Whether a timeline row is the source of this reading.
 pub(super) fn cites(h: &store::Highlight, row: &Value) -> bool {
     row["turn_id"] == h.turn_id && row["quote"] == h.quote
 }
-fn cited(topic: &Topic, row: &Value) -> bool {
-    topic
-        .related
-        .iter()
-        .flat_map(|h| std::iter::once(h).chain(&h.superseded))
-        .any(|h| cites(h, row))
+pub(super) fn same_source(a: &Value, b: &Value) -> bool {
+    // Evidence from before turns had IDs only has its position.
+    a["turn_id"] == b["turn_id"]
+        && a["quote"] == b["quote"]
+        && (a["turn_id"].is_u64() || a["index"] == b["index"])
 }
-
-/// Links a timeline row to the saved rows of merged topics, each as the topic,
-/// its row number and whether the merge brought the row. A later edit can
-/// change the quote, so the quote cannot tell whose row it was.
-const ORIGIN: &str = "merged_from";
-const TRACED: &str = "traced";
-fn same_source(a: &Value, b: &Value) -> bool {
-    a["turn_id"] == b["turn_id"] && a["quote"] == b["quote"]
+pub(super) fn timeline(topic: &Topic) -> impl Iterator<Item = &Value> {
+    let rows = topic.fields.get("timeline").and_then(Value::as_array);
+    rows.into_iter().flatten()
 }
-fn unlink(row: &mut Value) -> Vec<Value> {
-    match row.as_object_mut().and_then(|row| row.remove(ORIGIN)) {
-        Some(Value::Array(links)) => links,
-        _ => Vec::new(),
-    }
-}
-/// A citation for another topic. Replaced wording that an older version listed
-/// on the row belongs to the topic that had it.
-fn plain(row: &Value) -> Value {
-    let mut row = row.clone();
-    unlink(&mut row);
-    if let Some(fields) = row.as_object_mut() {
-        fields.remove("revisions");
-    }
-    row
-}
-/// The rows that facts of the source cite now, each with the saved row that the
-/// fact cited before the merge.
-fn requoted(entry: &Value, related: &[store::Highlight], rows: &[Value]) -> Vec<(Value, Value)> {
-    let saved = serde_json::from_value::<Vec<store::Highlight>>(entry["source"]["related"].clone());
-    let saved = saved.unwrap_or_default();
-    let pairs = |key: &str| entry[key].as_array().into_iter().flatten();
-    pairs("facts")
-        .map(|pair| (&pair[0], &pair[1]))
-        .chain(pairs("shared").map(|pair| (&pair[0], &pair[1]["entry_id"])))
-        .filter_map(|(at, id)| {
-            let old = saved.get(at.as_u64()? as usize)?;
-            let now = related.iter().find(|h| *id == h.entry_id)?;
-            // An older version listed replaced wording on the old row. Then
-            // the new row is another statement, not a new quote of this one.
-            let replaced = rows.iter().any(|row| {
-                cites(old, row)
-                    && revisions(row).iter().any(|text| *text == old.text)
-                    && old.text != now.text
-            });
-            let row = |h: &store::Highlight| json!({"turn_id":h.turn_id,"quote":h.quote});
-            (!replaced && !cites(old, &row(now))).then(|| (row(old), row(now)))
-        })
-        .collect()
-}
-fn revisions(row: &Value) -> &[Value] {
-    row["revisions"].as_array().map_or(&[], Vec::as_slice)
-}
-fn link(row: &mut Value, from: &str, at: Option<usize>, new: bool) {
-    let mut links = unlink(row);
-    links.push(json!([from, at, new]));
-    row[ORIGIN] = json!(links);
-}
-fn trace(entry: &Value, related: &[store::Highlight], rows: &mut [Value]) {
-    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    let (saved, brought) = (list(&entry["source"]["timeline"]), list(&entry["evidence"]));
-    let (moved, texts) = (list(&entry["facts"]), list(&entry["source"]["related"]));
-    // The quote can have changed before an older meeting was linked.
-    let requoted = requoted(entry, related, rows);
-    let quotes = |row: &Value| {
-        let mut quotes = vec![row.clone()];
-        for (old, now) in &requoted {
-            if same_source(old, row) {
-                let first = usize::from(old["turn_id"] != now["turn_id"]);
-                quotes.insert(first, now.clone());
-            }
-        }
-        quotes
+/// Add a citation unless the same words are listed already. Older versions
+/// kept replaced wording on the row.
+pub(super) fn cite(rows: &mut Vec<Value>, mut row: Value) {
+    let Some(known) = rows.iter_mut().find(|v| same_source(v, &row)) else {
+        rows.push(row);
+        return;
     };
-    let (live, own): (Vec<_>, Vec<_>) = related
-        .iter()
-        .partition(|h| moved.iter().any(|pair| pair[1] == h.entry_id));
-    let cited = |facts: &[&store::Highlight], row: &Value| facts.iter().any(|h| cites(h, row));
-    // The destination's own facts keep their row, which comes before the rows
-    // that a merge added. A row of another merge is not free either.
-    let mut free = (0..rows.len())
-        .filter(|&i| {
-            let row = &rows[i];
-            let twin = |v: &Value| same_source(v, row);
-            let only = !rows[i + 1..].iter().any(twin);
-            let kept =
-                cited(&own, row) && !rows[..i].iter().any(twin) && !(only && cited(&live, row));
-            !kept && !links(row).iter().any(|link| link[2] == true)
-        })
-        .collect::<Vec<_>>();
-    let mut linked = Vec::new();
-    for row in &brought {
-        let quotes = quotes(row);
-        let find = |fits: &dyn Fn(&Value) -> bool| {
-            quotes.iter().find_map(|quote| {
-                let mut found = free.iter().rev();
-                found.find(|&&i| same_source(&rows[i], quote) && fits(&rows[i]))
-            })
-        };
-        let same = |v: &Value| revisions(v) == revisions(row);
-        // An older version added replaced wording to a row. It has to be that
-        // of the source's fact, unless the fact still cites the row.
-        let extended = |v: &Value| {
-            let added = revisions(v).strip_prefix(revisions(row));
-            added
-                .and_then(<[Value]>::first)
-                .is_some_and(|text| cited(&live, v) || texts.iter().any(|h| h["text"] == *text))
-        };
-        let found = find(&same).or_else(|| find(&extended)).or_else(|| {
-            // No fact leads to this row, but its own older wording can.
-            let mut found = free.iter().filter(|&&i| {
-                let v = &rows[i];
-                v["turn_id"] == row["turn_id"] && (same(v) || extended(v))
-            });
-            let only = found.next().filter(|_| !revisions(row).is_empty());
-            only.filter(|_| found.next().is_none())
-        });
-        if let Some(found) = found.copied() {
-            free.retain(|&i| i != found);
-            let at = saved.iter().position(|v| same_source(v, row));
-            linked.push((found, at, true));
+    if let Value::Array(older) = row["revisions"].take() {
+        if !known["revisions"].is_array() {
+            known["revisions"] = json!([]);
         }
-    }
-    for (at, row) in saved.iter().enumerate() {
-        if linked.iter().any(|(_, n, _)| *n == Some(at)) {
-            continue;
-        }
-        // An older merge joined two rows of the source that cite the same words.
-        let joined = brought.iter().any(|v| same_source(v, row));
-        let found = std::iter::once(row).chain(&quotes(row)).find_map(|quote| {
-            rows.iter().enumerate().position(|(i, v)| {
-                let new = linked.iter().any(|(n, _, new)| *n == i && *new);
-                same_source(v, quote) && new == joined
-            })
-        });
-        linked.extend(found.map(|found| (found, Some(at), false)));
-    }
-    let from = entry["from"].as_str().unwrap_or_default();
-    for (found, at, new) in linked {
-        link(&mut rows[found], from, at, new);
-    }
-}
-/// Link the rows of merges that an older version saved.
-fn trace_older(board: &mut MeetingTopics) {
-    for n in 0..journal(board).len() {
-        let merges = journal(board);
-        let entry = merges[n].clone();
-        if entry[TRACED] == true {
-            continue;
-        }
-        // A destination that was merged later is in that merge's journal.
-        let later = (n + 1..merges.len()).find(|&i| merges[i]["from"] == entry["to"]);
-        let at = entry["to"].as_str().and_then(|id| index(board, id));
-        let found = match (later, at) {
-            (Some(later), _) => {
-                let dest = &mut board.memory["merges"][later]["source"];
-                let related = serde_json::from_value(dest["related"].clone()).unwrap_or_default();
-                dest.get_mut("timeline").map(|rows| (related, rows))
-            }
-            (None, Some(at)) => {
-                let dest = &mut board.topics[at];
-                let rows = dest.fields.get_mut("timeline");
-                rows.map(|rows| (dest.related.clone(), rows))
-            }
-            _ => None,
-        };
-        if let Some((related, rows)) = found
-            && let Some(rows) = rows.as_array_mut()
-        {
-            trace(&entry, &related, rows);
-        }
-        board.memory["merges"][n][TRACED] = json!(true);
-    }
-}
-
-fn links(row: &Value) -> Vec<Value> {
-    row[ORIGIN].as_array().cloned().unwrap_or_default()
-}
-/// The topics that recorded this entry, followed through every earlier merge.
-/// A fact that two topics shared has both.
-fn origins(merges: &[Value], topic: &str, entry: &str) -> Vec<String> {
-    let mut origins = vec![topic.to_owned()];
-    for (n, merge) in merges.iter().enumerate() {
-        if merge["to"] != topic || entry.is_empty() {
-            continue;
-        }
-        let rows = |key: &str| merge[key].as_array().into_iter().flatten();
-        let from = merge["from"].as_str().unwrap_or_default();
-        let before = |at: &Value| {
-            let fact = &merge["source"]["related"][at.as_u64().unwrap_or_default() as usize];
-            self::origins(
-                &merges[..n],
-                from,
-                fact["entry_id"].as_str().unwrap_or_default(),
-            )
-        };
-        if let Some(pair) = rows("facts").find(|pair| pair[1] == entry) {
-            return before(&pair[0]);
-        }
-        if rows("questions").any(|q| q["question_id"] == entry) {
-            return self::origins(&merges[..n], from, entry);
-        }
-        for pair in rows("shared").filter(|pair| pair[1]["entry_id"] == entry) {
-            origins.extend(before(&pair[0]));
-        }
-    }
-    origins
-}
-/// The topics that listed this row, each with its older wording. The first is
-/// the one whose row it is.
-fn listings(merges: &[Value], topic: &str, row: &Value) -> Vec<(String, Value)> {
-    let (brought, joined): (Vec<_>, Vec<_>) =
-        links(row).into_iter().partition(|link| link[2] == true);
-    let mut listings = Vec::new();
-    if brought.is_empty() {
-        listings.push((topic.to_owned(), row["revisions"].clone()));
-    }
-    for link in brought.iter().chain(&joined) {
-        let from = link[0].as_str().unwrap_or_default();
-        let merge = merges
-            .iter()
-            .rposition(|m| m["from"] == from && m["to"] == topic);
-        let saved = merge.and_then(|n| {
-            let at = link[1].as_u64()? as usize;
-            Some((n, merges[n]["source"]["timeline"].get(at)?))
-        });
-        match saved {
-            Some((n, saved)) => listings.extend(self::listings(&merges[..n], from, saved)),
-            None => listings.push((from.to_owned(), row["revisions"].clone())),
-        }
-    }
-    listings
-}
-/// The timeline of entries that a split takes out of `topic`. Two topics can
-/// cite the same words, so each entry takes the row of the topic it came from.
-pub(super) fn split_rows(memory: &Value, topic: &Topic, target: &Topic) -> Vec<Value> {
-    let id = topic_key(topic);
-    let merges = memory["merges"].as_array().map_or(&[][..], Vec::as_slice);
-    let list = topic.fields.get("timeline").and_then(Value::as_array);
-    let rows = list.map_or(&[][..], Vec::as_slice);
-    let last = topic.fields.get("evidence");
-    let last = last.filter(|row| !rows.iter().any(|v| same_source(v, row)));
-    let facts = target
-        .related
-        .iter()
-        .map(|h| (h, origins(merges, &id, &h.entry_id)))
-        .collect::<Vec<_>>();
-    let questions = target
-        .questions
-        .iter()
-        .map(|q| (q, origins(merges, &id, &q.question_id)))
-        .collect::<Vec<_>>();
-    let mut timeline: Vec<Value> = Vec::new();
-    for row in rows.iter().chain(last) {
-        let facts = facts.iter().filter(|(h, _)| {
-            let mut readings = std::iter::once(*h).chain(&h.superseded);
-            readings.any(|h| cites(h, row))
-        });
-        let questions = questions.iter().filter(|(q, _)| {
-            let mut sources = q.sources.iter().chain(&q.answer);
-            sources.any(|proof| row["turn_id"] == proof["turn_id"])
-        });
-        let origins = facts
-            .map(|(_, origins)| origins)
-            .chain(questions.map(|(_, origins)| origins))
-            .collect::<Vec<_>>();
-        if origins.is_empty() {
-            continue;
-        }
-        let wanted = |topic: &String| origins.iter().any(|list| list.contains(topic));
-        let belongs = |row: &Value| wanted(&listings(merges, &id, row)[0].0);
-        // A merge can have joined the row of the entry's topic to this one.
-        let own = |row: &Value| {
-            let mut listings = listings(merges, &id, row).into_iter();
-            let own = listings.find(|(topic, listed)| wanted(topic) && listed.is_array());
-            own.map(|(_, listed)| listed)
-        };
-        let mut copy = row.clone();
-        // Undo of an earlier merge returns rows only to the topics it joined.
-        unlink(&mut copy);
-        if !belongs(row) {
-            let better = |v: &Value| belongs(v) || own(row).is_none() && own(v).is_some();
-            if rows.iter().any(|v| same_source(v, row) && better(v))
-                || timeline.iter().any(|v| same_source(v, row))
-            {
-                continue;
-            }
-            // Only another topic's row cites these words. Take the wording that
-            // the entry's own topic listed for them, if any.
-            copy = plain(row);
-            if let Some(own) = own(row) {
-                copy["revisions"] = own;
+        let list = known["revisions"].as_array_mut().unwrap();
+        for text in older {
+            if !list.contains(&text) {
+                list.push(text);
             }
         }
-        if !timeline.contains(&copy) {
-            timeline.push(copy);
-        }
     }
-    timeline
+    if known["said"].is_null() && row["said"].is_object() {
+        known["said"] = row["said"].take();
+    }
 }
 
 /// Join the earlier readings of a shared fact. Both histories keep their own
@@ -642,135 +377,157 @@ fn join_history(
     }
 }
 
-pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<()> {
+/// Move everything in `from` to `to` and retire its ID. Returns the facts that
+/// got a new address.
+pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result<Vec<Moved>> {
     let pos = index(board, from)
         .filter(|_| from != to && index(board, to).is_some())
         .ok_or_else(unavailable)?;
+    if !board.memory.is_object() {
+        board.memory = json!({});
+    }
     agent_tools::ensure_ids(board);
     let at = index(board, to).ok_or_else(unavailable)?;
     separate_intents(board, pos, at);
-    let source = board.topics.remove(pos);
+    let mut source = board.topics.remove(pos);
     let at = index(board, to).ok_or_else(unavailable)?;
     let dest = &mut board.topics[at];
-    let mut facts = Vec::new();
-    let mut questions = Vec::new();
+    let blank = dest.related.is_empty() && dest.questions.is_empty();
+    if blank && !dest.fields.contains_key("evidence") && timeline(dest).next().is_none() {
+        // A topic without content takes over how the other one stands.
+        if let Some(summary) = source.fields.get("summary") {
+            dest.fields.entry("summary").or_insert(summary.clone());
+        }
+        take_account(dest, &source);
+    }
+    let mut moved = Vec::new();
+    let mut results = Vec::new();
     let mut aliases = Vec::new();
-    let mut imported = Vec::new();
-    let mut evidence = Vec::new();
+    let mut reworded = Vec::new();
+    let mut settled = false;
     let mut counter = dest
         .fields
         .get("next_entry")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    let mut shared = Vec::new();
-    let order = [&source, &*dest]
-        .into_iter()
-        .filter_map(|t| t.fields.get("timeline")?.as_array())
-        .flatten()
+    let order = timeline(&source)
+        .chain(timeline(dest))
         .filter_map(|v| Some((v["turn_id"].as_u64()?, v["index"].as_u64()?)))
         .collect::<BTreeMap<_, _>>();
-    for q in &source.questions {
-        if let Some(same) = dest
-            .questions
-            .iter_mut()
-            .find(|v| (!q.intent.is_empty() && q.intent == v.intent) || v.text == q.text)
-        {
-            // The folded question stays reachable by its own ID.
-            if q.question_id != same.question_id {
-                aliases.push((q.question_id.clone(), same.question_id.clone()));
-            }
-            if replaces(q, same) {
-                let before = json!(same);
-                copy_account(q, same);
-                imported.push(json!({"before":before,"account":account(same)}));
-            }
+    for q in std::mem::take(&mut source.questions) {
+        let same = |v: &store::SpokenQuestion| {
+            (!q.intent.is_empty() && q.intent == v.intent) || v.text == q.text
+        };
+        let Some(same) = dest.questions.iter_mut().find(|v| same(v)) else {
+            dest.questions.push(q);
             continue;
+        };
+        // The folded question stays reachable by its own ID.
+        if q.question_id != same.question_id {
+            aliases.push((q.question_id.clone(), same.question_id.clone()));
         }
-        questions.push(json!(q));
-        dest.questions.push(q.clone());
+        reworded.push((q.text.clone(), same.text.clone()));
+        if replaces(&q, same) {
+            settled |= deferred(same);
+            same.state = q.state;
+            same.known = q.known;
+            same.gaps = q.gaps;
+            same.answer = q.answer;
+        }
     }
     // An action stays apart from an equal one that follows up another question.
     let follows = |h: &store::Highlight| {
         let folded = aliases.iter().find(|(id, _)| *id == h.follow_up);
         folded.map_or_else(|| h.follow_up.clone(), |(_, same)| same.clone())
     };
+    // The board also lists a question among the facts, in the same words.
+    for h in &mut source.related {
+        if h.kind == store::Kind::Question
+            && let Some((_, text)) = reworded.iter().find(|(old, _)| *old == h.text)
+        {
+            h.text.clone_from(text);
+        }
+    }
     let mut own = (0..dest.related.len()).collect::<Vec<_>>();
     for (i, h) in source.related.iter().enumerate() {
+        let task = tasks::task_id(&source, h, i);
         // Both topics hold this fact. Keep one with the history of both. It
-        // pairs with one source entry, so Undo can tell the histories apart.
+        // pairs with one source entry, so equal ones keep their own history.
         let same = |v: &store::Highlight| twins(v, h) && follows(v) == follows(h);
-        if let Some(at) = own.iter().position(|&n| same(&dest.related[n])) {
-            let twin = &mut dest.related[own.remove(at)];
-            shared.push(json!([i, twin]));
+        let entry = if let Some(at) = own.iter().position(|&n| same(&dest.related[n])) {
+            let at = own.remove(at);
+            let twin = &mut dest.related[at];
             join_history(&mut twin.superseded, &h.superseded, &order);
-            continue;
-        }
-        let mut copy = h.clone();
-        loop {
-            let key = format!("e{}-{counter}", h.turn_id);
-            counter += 1;
-            if !dest.related.iter().any(|v| v.entry_id == key) {
-                copy.entry_id = key;
-                break;
+            for (ours, theirs) in [
+                (&mut twin.owner, &h.owner),
+                (&mut twin.deadline, &h.deadline),
+                (&mut twin.intent, &h.intent),
+            ] {
+                if ours.is_empty() {
+                    ours.clone_from(theirs);
+                }
             }
-        }
-        if copy.kind == store::Kind::Action {
-            dest.fields.entry("task_origins").or_insert(json!({}))[&copy.entry_id] =
-                json!(tasks::task_id(&source, h, i));
-        }
-        facts.push(json!([i, copy.entry_id]));
-        dest.related.push(copy);
+            let twin = &dest.related[at];
+            if h.kind == store::Kind::Action {
+                results.push((task, tasks::task_id(dest, twin, at)));
+            }
+            twin.entry_id.clone()
+        } else {
+            let mut copy = h.clone();
+            loop {
+                let key = format!("e{}-{counter}", h.turn_id);
+                counter += 1;
+                if !dest.related.iter().any(|v| v.entry_id == key) {
+                    copy.entry_id = key;
+                    break;
+                }
+            }
+            let entry = copy.entry_id.clone();
+            if copy.kind == store::Kind::Action {
+                dest.fields.entry("task_origins").or_insert(json!({}))[&entry] = json!(task);
+            }
+            dest.related.push(copy);
+            entry
+        };
+        moved.push([
+            (from.to_owned(), h.entry_id.clone()),
+            (to.to_owned(), entry),
+        ]);
     }
     dest.fields.insert("next_entry".into(), json!(counter));
-    let timeline = dest
+    let rows = dest
         .fields
         .entry("timeline")
         .or_insert(json!([]))
         .as_array_mut()
         .ok_or_else(unavailable)?;
-    // Rows of the source stay apart even if they cite the same words now. They
-    // can belong to different topics that were merged into it.
-    let held = timeline.len();
-    let rows = source.fields.get("timeline").and_then(Value::as_array);
-    let rows = rows.into_iter().flatten().enumerate();
     let last = ["evidence", "asked", "question"];
     let last = last.into_iter().filter_map(|key| source.fields.get(key));
-    for (at, item) in rows
-        .map(|(at, item)| (Some(at), item))
-        .chain(last.map(|item| (None, item)))
+    for item in timeline(&source).chain(last).filter(|v| v.is_object()) {
+        cite(rows, item.clone());
+    }
+    rows.sort_by_key(|v| v["index"].as_u64());
+    // An automatic topic parked for a question is covered once that was
+    // answered and nothing else there is deferred.
+    if settled
+        && matches!(dest.status, store::TopicStatus::Deferred)
+        && dest.fields.get("manual") == Some(&json!(false))
+        && !parked(dest)
     {
-        if !item.is_object() {
-            continue;
-        }
-        let known = if at.is_some() { held } else { timeline.len() };
-        let mut known = timeline[..known].iter_mut();
-        if let Some(row) = known.find(|v| same_source(v, item)) {
-            if at.is_some() {
-                link(row, from, at, false);
-            }
-            continue;
-        }
-        let mut item = item.clone();
-        unlink(&mut item);
-        evidence.push(item.clone());
-        link(&mut item, from, at, true);
-        timeline.push(item);
+        dest.status = store::TopicStatus::Covered;
+        dest.fields.insert("progress".into(), json!(dest.status));
     }
-    timeline.sort_by_key(|v| v["index"].as_u64());
-    let old_status = json!(dest.status);
-    let old_progress = dest.fields.get("progress").cloned();
-    // An answer that came with the source can settle what parked this topic.
-    let answered = imported
-        .iter()
-        .any(|row| row["before"]["state"] == "deferred");
-    settle_parked(dest, answered);
-    let merged_status = json!(dest.status);
-    let reopened = merged_status != old_status;
-    if !board.memory.is_object() {
-        board.memory = json!({});
-    }
+    conversation::sync_questions(dest);
+    let memory = &mut board.memory;
     for (id, target) in aliases {
-        board.memory["question_aliases"][id] = json!(target);
+        memory["question_aliases"][id] = json!(target);
+    }
+    for (old, kept) in results {
+        // Somebody may have marked only one of two equal tasks.
+        let result = memory["task_results"][&old].clone();
+        if result.is_object() && memory["task_results"][&kept].is_null() {
+            memory["task_results"][kept] = result;
+        }
     }
     // Only close a typed action when the last two distinct destinations
     // of that suggestion are being joined. Other hints stay independent.
@@ -791,390 +548,28 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             .map(|v| canonical(board, v.as_str().unwrap_or_default()))
             .collect::<std::collections::BTreeSet<_>>();
         if targets.len() == 2 && targets.contains(from) && targets.contains(to) {
-            completed.push(json!({"index":i,"state":h["state"]}));
+            completed.push(i);
         }
     }
-    for item in &mut completed {
-        let target = board.memory["history"][item["index"].as_u64().unwrap() as usize].clone();
+    for i in completed {
+        let target = board.memory["history"][i].clone();
         if let Some(pins) = board.memory.get_mut("pins").and_then(Value::as_array_mut)
             && let Some(i) = pins
                 .iter()
                 .position(|p| p["text"] == target["text"] && p["id"] == target["id"])
         {
-            item["pin"] = pins.remove(i);
+            pins.remove(i);
         }
-        let row = &mut board.memory["history"][item["index"].as_u64().unwrap() as usize];
+        let row = &mut board.memory["history"][i];
         row["state"] = json!(Stage::Addressed);
         row["completed_merge"] = json!(true);
     }
-    let mut linked = Vec::new();
-    let mut moved_pins = Vec::new();
-    for (i, h) in board
-        .memory
-        .get_mut("history")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        if h["id"] == from {
-            h["id"] = json!(to);
-            linked.push(i);
-        }
-    }
-    for p in board
-        .memory
-        .get_mut("pins")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if p["id"] == from {
-            moved_pins.push(p["text"].clone());
-            p["id"] = json!(to);
-        }
-    }
-    if !board.memory["merges"].is_array() {
-        board.memory["merges"] = json!([]);
-    }
-    board.memory["merges"].as_array_mut().unwrap().push(json!({
-        "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"shared":shared,"questions":questions,
-        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"imported":imported,"reopened":reopened,"merged_status":merged_status,"status":old_status,"progress":old_progress,
-        TRACED:true
-    }));
+    redirect(&mut board.memory, from, |_| to.to_owned());
+    board.memory[MERGED][from] = json!(to);
+    board.memory[TITLES][hint_key(&source.title)] = json!(to);
     board.memory["merge_offer"] = Value::Null;
     tasks::sync_follow_ups(board);
-    Ok(())
-}
-
-pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) -> Result<()> {
-    trace_older(board);
-    let entry = board
-        .memory
-        .get_mut("merges")
-        .and_then(Value::as_array_mut)
-        .and_then(Vec::pop)
-        .ok_or_else(unavailable)?;
-    let mut source: Topic =
-        serde_json::from_value(entry["source"].clone()).map_err(|e| e.to_string())?;
-    let from = topic_key(&source);
-    let parked_for = source
-        .questions
-        .iter()
-        .filter(|q| deferred(q))
-        .map(|q| q.question_id.clone())
-        .collect::<Vec<_>>();
-    let at = index(board, entry["to"].as_str().ok_or_else(unavailable)?).ok_or_else(unavailable)?;
-    if index(board, &from).is_some() {
-        return Err(unavailable());
-    }
-    // Take back the accounts that came with the source, unless they changed.
-    let mut revised = false;
-    for row in entry["imported"].as_array().into_iter().flatten() {
-        let mut restored = false;
-        let before: store::SpokenQuestion =
-            serde_json::from_value(row["before"].clone()).map_err(|e| e.to_string())?;
-        for (i, topic) in board.topics.iter_mut().enumerate() {
-            let Some(q) = topic
-                .questions
-                .iter_mut()
-                .find(|q| q.question_id == before.question_id && account(q) == row["account"])
-            else {
-                continue;
-            };
-            copy_account(&before, q);
-            restored = true;
-            // The target gets its own status back below.
-            if i != at {
-                conversation::sync_questions(topic);
-            }
-        }
-        revised |= !restored;
-    }
-    let dest = &mut board.topics[at];
-    if entry["new_title"] == dest.title
-        && let Some(previous) = entry["previous_title"].as_str()
-    {
-        dest.title = previous.to_owned();
-    }
-    // A fact that left the destination was split off or withdrawn there. The
-    // saved copy must not bring it back.
-    let mut gone = Vec::new();
-    let mut replaced = false;
-    // A shared fact stays in both topics. A change made while they were merged
-    // applies to both, and each keeps only the history it had.
-    // An older merge can have folded it into an entry that leaves below.
-    for row in entry["shared"].as_array().into_iter().flatten() {
-        let Some(i) = row[0].as_u64().map(|n| n as usize) else {
-            continue;
-        };
-        let before: store::Highlight =
-            serde_json::from_value(row[1].clone()).map_err(|e| e.to_string())?;
-        // Entries saved before they had IDs cannot be followed.
-        let Some(original) = source
-            .related
-            .get_mut(i)
-            .filter(|_| !before.entry_id.is_empty())
-        else {
-            continue;
-        };
-        let Some(at) = dest
-            .related
-            .iter()
-            .position(|h| h.entry_id == before.entry_id)
-        else {
-            gone.push(i);
-            continue;
-        };
-        let only = |a: &store::Highlight, b: &store::Highlight| {
-            a.superseded
-                .iter()
-                .filter(|h| !b.superseded.iter().any(|other| other.same_reading(h)))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let (ours, theirs) = (only(&before, original), only(original, &before));
-        // Each copy of an action follows up its own topic's question, unless
-        // the link changed while the topics were merged.
-        let own = original.follow_up.clone();
-        let follows = |h: &store::Highlight| {
-            if h.follow_up == before.follow_up {
-                own.clone()
-            } else {
-                h.follow_up.clone()
-            }
-        };
-        let fact = &mut dest.related[at];
-        if !fact.same_reading(&before) {
-            let mut copy = fact.clone();
-            if copy.disown(&ours, rows) {
-                // The topics can cite, assign or date the shared fact differently.
-                if let Some(old) = copy.superseded.iter_mut().find(|h| h.same_reading(&before)) {
-                    let follow_up = follows(old);
-                    *old = original.clone();
-                    old.superseded.clear();
-                    old.follow_up = follow_up;
-                }
-                copy.entry_id.clone_from(&original.entry_id);
-                copy.follow_up = follows(&copy);
-                replaced |= !copy.restates(original);
-                *original = copy;
-            } else {
-                gone.push(i);
-            }
-        } else {
-            original.follow_up = follows(fact);
-        }
-        if !fact.disown(&theirs, rows) {
-            dest.related.remove(at);
-        }
-    }
-    for key in entry["facts"].as_array().into_iter().flatten() {
-        if let Some(i) = dest.related.iter().position(|h| key[1] == h.entry_id) {
-            let mut fact = dest.related.remove(i);
-            if let Some(map) = dest
-                .fields
-                .get_mut("task_origins")
-                .and_then(Value::as_object_mut)
-            {
-                map.remove(&fact.entry_id);
-            }
-            if let Some(original) = key[0]
-                .as_u64()
-                .and_then(|n| source.related.get_mut(n as usize))
-            {
-                fact.entry_id.clone_from(&original.entry_id);
-                replaced |= !fact.restates(original);
-                *original = fact;
-            }
-        } else {
-            gone.extend(key[0].as_u64().map(|n| n as usize));
-        }
-    }
-    // The saved summary describes the reading from before the merge.
-    if replaced || !gone.is_empty() {
-        source.fields.remove("summary");
-    }
-    for q in entry["questions"].as_array().into_iter().flatten() {
-        if let Some(pos) = dest.questions.iter().position(|v| {
-            if let Some(id) = q["question_id"].as_str().filter(|id| !id.is_empty()) {
-                v.question_id == id
-            } else if v.intent.is_empty() {
-                q["text"] == v.text
-            } else {
-                q["intent"] == v.intent
-            }
-        }) {
-            let current = dest.questions.remove(pos);
-            if let Some(old) = source.questions.iter_mut().find(|v| json!(v) == *q) {
-                *old = current;
-            }
-        }
-    }
-    // Earlier versions lent an unnumbered question the source's ID. It gets
-    // its own one later.
-    for q in &mut dest.questions {
-        if listed(&entry["adopted"], &q.question_id) {
-            q.question_id.clear();
-        }
-    }
-    let left = |q: &store::SpokenQuestion| {
-        entry[MOVED_QUESTIONS]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|row| row[0] == q.question_id || q.question_id.is_empty() && row[1] == q.text)
-    };
-    let (elsewhere, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut source.questions)
-        .into_iter()
-        .partition(left);
-    source.questions = rest;
-    let elsewhere = elsewhere.iter().map(asked).collect::<Vec<_>>();
-    let mut at = 0..;
-    source
-        .related
-        .retain(|_| at.next().is_some_and(|i| !gone.contains(&i)));
-    let answered = source
-        .questions
-        .iter()
-        .any(|q| !q.pending() && !deferred(q) && parked_for.contains(&q.question_id));
-    settle_parked(&mut source, answered);
-    // A fact corrected during the merge keeps its new citations. The destination
-    // gives back the source's rows that its own facts do not cite.
-    if let Some(Value::Array(rows)) = dest.fields.remove("timeline") {
-        let mut own = source.fields.remove("timeline").unwrap_or(json!([]));
-        let mut kept = Vec::new();
-        let mut imported = Vec::new();
-        for mut row in rows {
-            let links = unlink(&mut row);
-            let (mine, rest): (Vec<_>, Vec<_>) = links.into_iter().partition(|v| v[0] == from);
-            for link in &mine {
-                // A new quote of the source's fact also applies to its saved
-                // row. Everything else on that row stays as the topic had it.
-                if let Some(saved) = link[1].as_u64().and_then(|n| own.get_mut(n as usize))
-                    && cited(&source, &row)
-                    && !cited(&source, saved)
-                {
-                    let links = unlink(saved);
-                    let listed = saved["revisions"].take();
-                    *saved = plain(&row);
-                    if !links.is_empty() {
-                        saved[ORIGIN] = json!(links);
-                    }
-                    if listed.is_array() {
-                        saved["revisions"] = listed;
-                    }
-                }
-            }
-            if mine.iter().any(|link| link[2] == true) {
-                imported.push(row);
-                continue;
-            }
-            if !rest.is_empty() {
-                row[ORIGIN] = json!(rest);
-            }
-            kept.push(row);
-        }
-        let holds = |list: &[Value], row: &Value| list.iter().any(|v| same_source(v, row));
-        if let Some(own) = own.as_array_mut() {
-            let saved = own.len();
-            for row in kept.iter().chain(&imported) {
-                if cited(&source, row) && !holds(own, row) {
-                    own.push(plain(row));
-                }
-            }
-            if own.len() > saved {
-                own.sort_by_key(|v| v["index"].as_u64());
-            }
-        }
-        if own != json!([]) {
-            source.fields.insert("timeline".into(), own);
-        }
-        let before = kept.len();
-        for row in &imported {
-            if cited(dest, row) && !holds(&kept, row) {
-                kept.push(plain(row));
-            }
-        }
-        if kept.len() > before {
-            kept.sort_by_key(|v| v["index"].as_u64());
-        }
-        dest.fields.insert("timeline".into(), json!(kept));
-    }
-    if entry["reopened"] == true
-        && dest.fields.get("manual") != Some(&Value::Bool(true))
-        && json!(dest.status) == *entry.get("merged_status").unwrap_or(&json!("open"))
-    {
-        dest.status = serde_json::from_value(entry["status"].clone()).map_err(|e| e.to_string())?;
-        if entry["progress"].is_null() {
-            dest.fields.remove("progress");
-        } else {
-            dest.fields
-                .insert("progress".into(), entry["progress"].clone());
-        }
-    }
-    // A revised account stays here and can settle what parked the topic.
-    settle_parked(dest, revised);
-    // The restored questions answer to their own IDs again.
-    if let Some(aliases) = board
-        .memory
-        .get_mut("question_aliases")
-        .and_then(Value::as_object_mut)
-    {
-        for q in &source.questions {
-            aliases.remove(&q.question_id);
-        }
-    }
-    let pos = entry["pos"].as_u64().unwrap_or_default() as usize;
-    board.topics.insert(pos.min(board.topics.len()), source);
-    // An older merge into this topic refers to the same questions.
-    moved_out(&mut board.memory, &from, &elsewhere);
-    for prior in entry["completed"].as_array().into_iter().flatten() {
-        if let Some(i) = prior["index"].as_u64()
-            && let Some(h) = board.memory["history"].get_mut(i as usize)
-            && h["completed_merge"] == true
-            && opportunities::stage(h) == Some(Stage::Addressed)
-        {
-            h["state"] = prior["state"].clone();
-            h.as_object_mut().unwrap().remove("completed_merge");
-            if prior["pin"].is_object() {
-                if !board.memory["pins"].is_array() {
-                    board.memory["pins"] = json!([]);
-                }
-                board.memory["pins"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(prior["pin"].clone());
-            }
-        }
-    }
-    let mut pinned = entry["pins"].as_array().cloned().unwrap_or_default();
-    for n in entry["linked"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_u64)
-    {
-        if let Some(h) = board.memory["history"].get_mut(n as usize)
-            && h["id"] == entry["to"]
-        {
-            h["id"] = json!(from);
-            pinned.push(h["text"].clone());
-        }
-    }
-    for p in board
-        .memory
-        .get_mut("pins")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if p["id"] == entry["to"] && pinned.contains(&p["text"]) {
-            p["id"] = json!(from);
-        }
-    }
-    tasks::sync_follow_ups(board);
-    Ok(())
+    Ok(moved)
 }
 impl Desktop {
     pub(super) fn merge_dialog(&self, cx: &Context<Self>) -> Div {
@@ -1196,13 +591,37 @@ impl Desktop {
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len)
             };
-            d=d.child(self.small(tr("Combined title","Połączony tytuł")))
-              .child(div().font_weight(FontWeight::BOLD).child(format!("{} + {}",b.title,a.title)))
-              .child(self.small(format!("{} · {} + {}",tr("History","Historia"),count(b),count(a))))
-              .child(tr("Notes, questions, tasks and hint history will follow the destination. You can undo this merge.","Notatki, pytania, zadania i historia podpowiedzi trafią do tematu docelowego. Możesz cofnąć połączenie."))
-              .child(row().flex_wrap().gap_1()
-                .child(self.button(A::Merge(from.clone(),String::new()),tr("Change destination","Zmień cel"),cx))
-                .child(self.button(A::ApplyMerge,tr("Merge","Połącz"),cx).primary()));
+            d = d
+                .child(self.small(tr("Combined title", "Połączony tytuł")))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("{} + {}", b.title, a.title)),
+                )
+                .child(self.small(format!(
+                    "{} · {} + {}",
+                    tr("History", "Historia"),
+                    count(b),
+                    count(a)
+                )))
+                .child(tr(
+                    "Notes, questions, tasks and hint history will follow the destination.",
+                    "Notatki, pytania, zadania i historia podpowiedzi trafią do tematu docelowego.",
+                ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(self.button(
+                            A::Merge(from.clone(), String::new()),
+                            tr("Change destination", "Zmień cel"),
+                            cx,
+                        ))
+                        .child(
+                            self.button(A::ApplyMerge, tr("Merge", "Połącz"), cx)
+                                .primary(),
+                        ),
+                );
         } else {
             d = d.child(self.small(if source.is_some() {
                 tr("Choose the topic to keep", "Wybierz temat do zachowania")
@@ -1231,30 +650,6 @@ impl Desktop {
     }
     pub(super) fn merge_tools(&self, chat: bool, cx: &Context<Self>) -> Div {
         let mut d = column().flex_shrink_0().gap_1();
-        if let Some(last) = journal(&self.topics).last()
-            && last["to"]
-                .as_str()
-                .is_some_and(|id| index(&self.topics, id).is_some())
-        {
-            d = d.child(
-                row()
-                    .gap_1()
-                    .child(
-                        self.button(A::UndoMerge, tr("Undo merge", "Cofnij połączenie"), cx)
-                            .text_xs(),
-                    )
-                    .child(
-                        self.small(
-                            last["source"]["title"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        )
-                        .flex_1()
-                        .truncate(),
-                    ),
-            );
-        }
         let offer = &self.topics.memory["merge_offer"];
         if chat && self.topics.topics.len() > 1 {
             d = d.child(
@@ -1316,10 +711,6 @@ impl Desktop {
             .collect()
     }
     pub(super) fn targets_current(&self, intent: &actions::Intent, snapshot: &[Value]) -> bool {
-        use actions::VoiceAction::*;
-        if intent.action == UndoMerge {
-            return snapshot == self.command_topics();
-        }
         if intent.topic_ids.is_empty() {
             return true;
         }
@@ -1344,7 +735,6 @@ impl Desktop {
             (MergeTopics, [dest, from @ ..]) if !from.is_empty() => {
                 self.merge_group(from, dest, &intent.text, w, cx)
             }
-            (UndoMerge, []) => self.change_merge(true, w, cx),
             (CoverTopic | DeferTopic | ReopenTopic, [id]) => {
                 let at = index(&self.topics, id).ok_or_else(unavailable)?;
                 self.command(
@@ -1364,24 +754,12 @@ impl Desktop {
         }
     }
 
-    pub(super) fn change_merge(
-        &mut self,
-        undoing: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if undoing {
-            let last = journal(&self.topics).last().ok_or_else(unavailable)?;
-            let to = last["to"].as_str().ok_or_else(unavailable)?.to_owned();
-            self.merge_group(&[], &to, "", w, cx)
-        } else {
-            let (from, to) = self.session.merge_pair.clone();
-            self.merge_group(&[from], &to, "", w, cx)
-        }
+    pub(super) fn apply_merge(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let (from, to) = self.session.merge_pair.clone();
+        self.merge_group(&[from], &to, "", w, cx)
     }
 
-    // Stage every source before publishing any changes. Keep one journal entry
-    // per source so the existing Undo action restores links in reverse order.
+    // Stage every source before publishing any changes.
     fn merge_group(
         &mut self,
         sources: &[String],
@@ -1390,96 +768,29 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let undoing = sources.is_empty();
         let mut next = self.topics.clone();
-        let fallback;
-        let title = if !undoing && title.trim().is_empty() {
-            fallback = std::iter::once(to)
+        let title = if title.trim().is_empty() {
+            std::iter::once(to)
                 .chain(sources.iter().map(String::as_str))
                 .filter_map(|id| index(&next, id).map(|i| next.topics[i].title.as_str()))
                 .collect::<Vec<_>>()
-                .join(" + ");
-            fallback.as_str()
+                .join(" + ")
         } else {
-            title
+            title.to_owned()
         };
-        let mut hints = self.hints.clone();
-        let mut affected = Vec::new();
-        if undoing {
-            let last = journal(&next).last().ok_or_else(unavailable)?;
-            let from = last["from"].as_str().ok_or_else(unavailable)?.to_owned();
-            let moved = last["unrecorded"].as_array().cloned().unwrap_or_default();
-            undo(&mut next, &self.turns)?;
-            conversation::reconcile_turns(&mut next, &self.transcript, &self.turns);
-            for h in &mut hints {
-                if h.record.is_none()
-                    && h.topic == to
-                    && moved.contains(&json!([h.hint_id, h.text]))
-                {
-                    h.topic.clone_from(&from);
-                }
-            }
-            affected.push(from);
-        } else {
-            for from in sources {
-                combine(&mut next, from, to)?;
-                let mut moved = Vec::new();
-                for h in &mut hints {
-                    if h.record.is_none() && h.topic == *from {
-                        moved.push(json!([h.hint_id, h.text]));
-                        h.topic = to.to_owned();
-                    }
-                }
-                next.memory["merges"]
-                    .as_array_mut()
-                    .and_then(|v| v.last_mut())
-                    .ok_or_else(unavailable)?["unrecorded"] = json!(moved);
-                affected.push(from.clone());
-            }
-            if !title.is_empty() {
-                let at = index(&next, to).ok_or_else(unavailable)?;
-                if next
-                    .topics
-                    .iter()
-                    .enumerate()
-                    .any(|(i, t)| i != at && hint_key(&t.title) == hint_key(title))
-                {
-                    return Err(unavailable());
-                }
-                let dest = &mut next.topics[at];
-                let entry = next.memory["merges"]
-                    .as_array_mut()
-                    .and_then(|v| v.last_mut())
-                    .ok_or_else(unavailable)?;
-                entry["previous_title"] = json!(dest.title);
-                entry["new_title"] = json!(title);
-                dest.fields.insert("id".into(), json!(to));
-                dest.title = title.to_owned();
-            }
+        for from in sources {
+            combine(&mut next, from, to)?;
         }
+        let at = index(&next, to).ok_or_else(unavailable)?;
+        let key = hint_key(&title);
+        let mut others = next.topics.iter().enumerate();
+        if others.any(|(i, t)| i != at && hint_key(&t.title) == key) {
+            return Err(unavailable());
+        }
+        retitle(&mut next, at, title);
+        let mut hints = self.hints.clone();
         for h in &mut hints {
-            if let Some(i) = h.record
-                && let Some(row) = opportunities::history(&next).get(i)
-            {
-                if row["completed_merge"] == true {
-                    h.hidden = true;
-                    h.pinned = false;
-                } else if undoing && self.topics.memory["history"][i]["completed_merge"] == true {
-                    h.pinned = next.memory["pins"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|p| p["text"] == h.text && p["id"] == row["id"]);
-                    h.hidden = !h.pinned && opportunities::stage(row) != Some(Stage::Live);
-                }
-            }
-            if let Some(id) = h
-                .record
-                .and_then(|i| opportunities::history(&next).get(i))
-                .and_then(|v| v["id"].as_str())
-            {
-                h.topic = id.to_owned();
-            }
+            h.follow(&next);
         }
         let old = std::mem::replace(&mut self.hints, hints);
         if let Err(e) = self.commit_topics(next, cx) {
@@ -1490,71 +801,46 @@ impl Desktop {
         self.session.undone = None;
         self.session.revision += 1;
         self.discard_held_hints();
-        self.session.socket.invalidate(if undoing {
-            "merge_undone"
-        } else {
-            "topic_merge"
-        });
-        for from in &affected {
-            self.meeting_event(
-                json!({"kind":if undoing{"merge_undone"}else{"topics_merged"},"from":from,"to":to}),
-            );
+        self.session.socket.invalidate("topic_merge");
+        for from in sources {
+            self.meeting_event(json!({"kind":"topics_merged","from":from,"to":to}));
         }
         if self.ui.modal == Some(Page::Merge) {
             self.close_modal(w, cx);
         }
-        if let Some(i) = index(&self.topics, if undoing { &affected[0] } else { to }) {
+        if let Some(i) = index(&self.topics, to) {
             self.reveal_topic(i, w);
         }
-        self.ui.confirm(if undoing {
-            tr("Merge undone", "Cofnięto połączenie")
-        } else {
-            tr("Topics merged", "Połączono tematy")
-        });
+        self.ui.confirm(tr("Topics merged", "Połączono tematy"));
         Ok(())
+    }
+}
+
+impl Hint {
+    /// A card follows its topic across a merge or a split.
+    pub(super) fn follow(&mut self, board: &MeetingTopics) {
+        let row = self
+            .record
+            .and_then(|i| opportunities::history(board).get(i));
+        if row.is_some_and(|row| row["completed_merge"] == true) {
+            self.hidden = true;
+            self.pinned = false;
+        }
+        self.topic = match row.and_then(|row| row["id"].as_str()) {
+            Some(id) => id.to_owned(),
+            None => successor(board, &self.topic).to_owned(),
+        };
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::{canonical, combine, conversation, store, undo};
+    // The glob import of the parent brings another `test` attribute.
+    use super::{MeetingTopics, alias, canonical, combine, store, tasks, timeline};
     use serde_json::json;
-    #[test]
-    fn shifted_evidence_and_updated_answers_move_back_on_undo() {
-        let mut board:store::MeetingTopics=serde_json::from_value(json!({"topics":[
-            {"id":"src","title":"Water","status":"open","timeline":[{"turn_id":5,"index":4,"quote":"How much?"}],
-             "questions":[{"text":"How much?","intent":"","state":"open","sources":[]}],
-             "related":[{"kind":"action","entry_id":"e5-0","text":"Measure water","turn_id":5,"quote":"Measure"}]},
-            {"id":"dst","title":"Recipe","status":"open"}],
-            "memory":{"pins":[{"id":"src","text":"Check amount"}],"task_results":{"src/e5-0":{"outcome":"completed"}}}
-        })).unwrap();
-        combine(&mut board, "src", "dst").unwrap();
-        assert_eq!(canonical(&board, "src"), "dst");
-        assert_eq!(board.memory["pins"][0]["id"], "dst");
-        assert_eq!(
-            super::tasks::task_id(&board.topics[0], &board.topics[0].related[0], 0),
-            "src/e5-0"
-        );
-        board.topics[0].fields.get_mut("timeline").unwrap()[0]["index"] = json!(7);
-        board.topics[0].questions[0].known = "Two cups".into();
-        let before = board.topics.clone();
-        let turns =
-            [json!({"index":0,"turn_id":8,"text":"Add salt","speaker":"Ada","time":"00:12"})];
-        conversation::merge(&mut board,&before,&turns,0..1,&json!({"phase":"discussion","changes":[{"id":"src","turn_id":8,"quote":"Add salt","text":"Season","kind":"observation"}]}),Some("")).unwrap();
-        assert!(board.topics[0].related.iter().any(|h| h.text == "Season"));
-        undo(&mut board, &[]).unwrap();
-        assert_eq!(board.topics[0].questions[0].known, "Two cups");
-        assert!(board.topics[1].questions.is_empty());
-        assert_eq!(
-            board.topics[1].fields["timeline"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(board.topics[1].fields["timeline"][0]["turn_id"], 8);
-        assert_eq!(board.memory["pins"][0]["id"], "src");
-    }
 
     /// Two topics, each with a question deferred at turn 2 and its follow-up.
     /// An answer comes at turn 3.
-    fn pair(questions: [(&str, bool); 2]) -> store::MeetingTopics {
+    fn pair(questions: [(&str, bool); 2]) -> MeetingTopics {
         let topics = questions.iter().zip(["a", "b"]).map(|((text, answered), id)| {
             let proof = |turn: u64, quote: &str| json!({"turn_id":turn,"index":turn - 1,"quote":quote});
             let (state, known, answer) = if *answered {
@@ -1571,16 +857,98 @@ mod tests {
                     "quote":"Later","follow_up":format!("q-{id}")}]})
         }).collect::<Vec<_>>();
         let mut board = serde_json::from_value(json!({"topics":topics})).unwrap();
-        super::tasks::sync_follow_ups(&mut board);
+        tasks::sync_follow_ups(&mut board);
         board
     }
-    fn done(board: &store::MeetingTopics) -> [bool; 2] {
+    fn done(board: &MeetingTopics) -> [bool; 2] {
         ["a/e2-0", "b/e2-0"].map(|id| {
-            let rows = super::tasks::context(board);
+            let rows = tasks::context(board);
             rows.iter().find(|r| r["id"] == id).unwrap()["outcome"] == "completed"
         })
     }
     const DIRECTIONS: [(&str, &str); 2] = [("a", "b"), ("b", "a")];
+
+    #[test]
+    fn a_merge_is_permanent_and_leaves_no_copy_of_the_source() {
+        let mut board: MeetingTopics = serde_json::from_str(
+            r#"{"topics":[
+            {"id":"src","title":"Water","status":"open","timeline":[
+                {"turn_id":5,"index":4,"quote":"How much?","said":{"ids":[4,5],"at":[3,4]}},
+                {"turn_id":6,"index":5,"quote":"Later","revisions":["Two cups"]}],
+             "questions":[{"text":"How much?","intent":"","state":"partial","known":"Some","gaps":["amount"],"sources":[]}],
+             "related":[{"kind":"action","entry_id":"e5-0","text":"Measure water","turn_id":5,"quote":"Measure","owner":"Ada"}]},
+            {"id":"dst","title":"Recipe","status":"open","timeline":[
+                {"turn_id":5,"index":4,"quote":"How much?"},
+                {"turn_id":6,"index":5,"quote":"Later","revisions":["One cup"]}],
+             "questions":[{"text":"How much?","intent":"","state":"open","sources":[]}],
+             "related":[{"kind":"action","entry_id":"e5-3","text":"Measure water","turn_id":5,"quote":"Measure"},
+                {"kind":"action","entry_id":"e5-4","text":"Measure water","turn_id":5,"quote":"Measure","owner":"Ben"}]}],
+            "memory":{"pins":[{"id":"src","text":"Check amount"}],
+                "resolved_hints":[{"topic":"src","text":"Ask"}],
+                "task_results":{"src/e5-0":{"outcome":"completed","manual":true}}}
+        }"#,
+        )
+        .unwrap();
+        let moved = combine(&mut board, "src", "dst").unwrap();
+        let address = |topic: &str, entry: &str| (topic.to_owned(), entry.to_owned());
+        assert_eq!(moved, [[address("src", "e5-0"), address("dst", "e5-3")]]);
+        assert_eq!(canonical(&board, "src"), "dst");
+        assert_eq!(alias(&board.memory, "water").as_deref(), Some("dst"));
+        assert_eq!(board.memory["pins"][0]["id"], "dst");
+        assert_eq!(board.memory["resolved_hints"][0]["topic"], "dst");
+        let topic = &board.topics[0];
+        // Equal tasks join with their result. One of somebody else stays apart.
+        let tasks = tasks::context(&board);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["outcome"], "completed");
+        assert_eq!(
+            [&topic.related[0].owner, &topic.related[1].owner],
+            ["Ada", "Ben"]
+        );
+        // The question keeps what was already known.
+        assert_eq!(topic.questions.len(), 1);
+        assert_eq!(topic.questions[0].known, "Some");
+        assert_eq!(topic.questions[0].gaps, ["amount"]);
+        assert_eq!(
+            topic.fields["timeline"],
+            json!([{"turn_id":5,"index":4,"quote":"How much?","said":{"ids":[4,5],"at":[3,4]}},
+                {"turn_id":6,"index":5,"quote":"Later","revisions":["One cup","Two cups"]}])
+        );
+        let saved = json!(board).to_string();
+        for old in ["merges", "merged_from", "traced", "Water"] {
+            assert!(!saved.contains(old), "{old} {saved}");
+        }
+    }
+
+    #[test]
+    fn rows_without_turn_ids_stay_apart_by_position() {
+        let mut board: MeetingTopics = serde_json::from_value(json!({"topics":[
+            {"id":"a","title":"A","status":"open","timeline":[{"index":1,"quote":"Yes"}]},
+            {"id":"b","title":"B","status":"open","timeline":[{"index":3,"quote":"Yes"}]}]}))
+        .unwrap();
+        combine(&mut board, "a", "b").unwrap();
+        let rows = timeline(&board.topics[0]).map(|v| v["index"].clone());
+        assert_eq!(rows.collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn an_empty_topic_takes_over_the_account_of_the_other_one() {
+        let source = json!({"id":"a","title":"A","status":"open","summary":"Sum","known":"Known",
+            "gaps":["Date"],"kind":"question","detail":"Date","quote":"When?",
+            "evidence":{"turn_id":1,"index":0,"quote":"When?"}});
+        let mut board: MeetingTopics = serde_json::from_value(json!({"topics":[source,
+            {"id":"b","title":"B","status":"open","manual":true}]}))
+        .unwrap();
+        combine(&mut board, "a", "b").unwrap();
+        let now = json!(board.topics[0]);
+        for key in [
+            "summary", "known", "gaps", "kind", "detail", "quote", "evidence",
+        ] {
+            assert_eq!(now[key], source[key], "{key}");
+        }
+        assert_eq!(now["title"], "B");
+        assert_eq!(now["timeline"], json!([source["evidence"]]));
+    }
 
     #[test]
     fn a_shared_intent_cannot_settle_a_different_question() {
@@ -1592,66 +960,20 @@ mod tests {
             assert_eq!(done(&board), [false, true]);
             // The unanswered question keeps the topic parked.
             assert_eq!(json!(board.topics[0].status), "deferred");
-            board = serde_json::from_value(json!(board)).unwrap();
-            undo(&mut board, &[]).unwrap();
-            assert_eq!(done(&board), [false, true]);
-            for (id, status) in [("a", "deferred"), ("b", "covered")] {
-                let at = super::index(&board, id).unwrap();
-                assert_eq!(json!(board.topics[at].status), status);
-                assert_eq!(board.topics[at].questions.len(), 1);
-            }
         }
     }
 
     #[test]
-    fn undo_takes_back_an_answer_that_came_with_the_merge() {
+    fn an_answer_settles_the_same_question_of_both_topics() {
         for (from, to) in DIRECTIONS {
-            for revised in [false, true] {
-                let mut board = pair([("Who owns it?", false), ("Who owns it?", true)]);
-                let before = json!(board.topics);
-                combine(&mut board, from, to).unwrap();
-                // One question, answered for both follow-ups.
-                assert_eq!(board.topics[0].questions.len(), 1);
-                assert_eq!(
-                    board.topics[0].questions[0].state,
-                    store::AnswerState::Answered
-                );
-                assert_eq!(json!(board.topics[0].status), "covered");
-                assert_eq!(done(&board), [true, true]);
-                board = serde_json::from_value(json!(board)).unwrap();
-                if revised {
-                    // Only an answer that the merge brought can stay behind.
-                    board.topics[0].questions[0].known = "Maria and Ben".into();
-                }
-                undo(&mut board, &[]).unwrap();
-                let at = super::index(&board, to).unwrap();
-                if revised {
-                    // A later account belongs to the target.
-                    assert_eq!(board.topics[at].questions[0].known, "Maria and Ben");
-                    assert_eq!(json!(board.topics[at].status), "covered");
-                    assert_eq!(
-                        done(&board),
-                        if to == "a" {
-                            [true, true]
-                        } else {
-                            [false, true]
-                        }
-                    );
-                    continue;
-                }
-                assert_eq!(done(&board), [false, true]);
-                for id in ["a", "b"] {
-                    let now = json!(board.topics[super::index(&board, id).unwrap()]);
-                    let old = before
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|t| t["id"] == id)
-                        .unwrap();
-                    assert_eq!(now["questions"], old["questions"]);
-                    assert_eq!(now["status"], old["status"]);
-                }
-            }
+            let mut board = pair([("Who owns it?", false), ("Who owns it?", true)]);
+            combine(&mut board, from, to).unwrap();
+            // One question, answered for both follow-ups.
+            let topic = &board.topics[0];
+            assert_eq!(topic.questions.len(), 1);
+            assert_eq!(topic.questions[0].state, store::AnswerState::Answered);
+            assert_eq!(json!(topic.status), "covered");
+            assert_eq!(done(&board), [true, true]);
         }
     }
 
@@ -1664,22 +986,12 @@ mod tests {
             board.topics[0].questions[0].answer = Some(late.clone());
             board.topics[0].related[0].turn_id = 5;
             board.topics[0].fields["timeline"][1] = late;
-            let before = json!(board.topics);
             combine(&mut board, from, to).unwrap();
             let topic = &board.topics[0];
             assert_eq!(topic.questions.len(), 1);
             assert_eq!(topic.questions[0].state, store::AnswerState::Deferred);
             assert_eq!(json!(topic.status), "deferred");
             assert_eq!(done(&board), [false, false]);
-            board = serde_json::from_value(json!(board)).unwrap();
-            undo(&mut board, &[]).unwrap();
-            assert_eq!(done(&board), [false, true]);
-            for old in before.as_array().unwrap() {
-                let at = super::index(&board, old["id"].as_str().unwrap()).unwrap();
-                let now = json!(board.topics[at]);
-                assert_eq!(now["questions"], old["questions"]);
-                assert_eq!(now["status"], old["status"]);
-            }
         }
     }
 
@@ -1707,8 +1019,7 @@ mod tests {
                 let mut board = pair([("Who owns it?", answered), ("Who owns it?", true)]);
                 board.topics[1].questions[0].answer =
                     Some(json!({"turn_id":4,"index":3,"quote":"Ben does","superseded":true}));
-                super::tasks::sync_follow_ups(&mut board);
-                let before = json!(board.topics);
+                tasks::sync_follow_ups(&mut board);
                 assert_eq!(done(&board), [answered, false]);
                 combine(&mut board, from, to).unwrap();
                 let topic = &board.topics[0];
@@ -1722,15 +1033,6 @@ mod tests {
                 let status = if answered { "covered" } else { "deferred" };
                 assert_eq!(json!(topic.status), status);
                 assert_eq!(done(&board), [answered, answered]);
-                board = serde_json::from_value(json!(board)).unwrap();
-                undo(&mut board, &[]).unwrap();
-                assert_eq!(done(&board), [answered, false]);
-                for old in before.as_array().unwrap() {
-                    let at = super::index(&board, old["id"].as_str().unwrap()).unwrap();
-                    let now = json!(board.topics[at]);
-                    assert_eq!(now["questions"], old["questions"]);
-                    assert_eq!(now["status"], old["status"]);
-                }
             }
         }
     }

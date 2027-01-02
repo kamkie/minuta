@@ -4,9 +4,13 @@ use super::{
     Ledger, Meeting, Op, Reject, Status, checked, conversation, fingerprint, hint_key, line, merge,
     tasks, topic_key,
 };
-use crate::store::{AnswerState, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus};
+use crate::desktop::merge::Moved;
+use crate::store::{
+    AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A structural size limit. It says nothing about what the facts mean.
 pub(super) const SPLIT_FACTS: usize = 12;
@@ -26,9 +30,7 @@ pub(super) enum BoardOp {
     },
     SplitTopic {
         source_topic_id: String,
-        new_title: String,
-        new_summary: Option<String>,
-        move_entry_ids: Vec<String>,
+        topics: Vec<Part>,
     },
     MergeTopics {
         source_topic_ids: Vec<String>,
@@ -78,6 +80,22 @@ pub(super) enum BoardOp {
     },
 }
 
+/// One of the topics that replace a split one.
+#[derive(Deserialize)]
+pub(super) struct Part {
+    title: String,
+    summary: Option<String>,
+    entry_ids: Vec<String>,
+}
+
+/// What an operation did beyond its receipt.
+#[derive(Default)]
+pub(super) struct Effects {
+    /// The topic before the user changed its status.
+    pub undo: Option<Topic>,
+    pub moved: Vec<Moved>,
+}
+
 impl BoardOp {
     /// Whether the operation writes a summary, going by its own fields only.
     pub fn summarizes(&self) -> bool {
@@ -85,7 +103,6 @@ impl BoardOp {
             Self::CreateTopic { summary, .. } | Self::UpdateTopic { summary, .. } => {
                 summary.is_some()
             }
-            Self::SplitTopic { new_summary, .. } => new_summary.is_some(),
             _ => false,
         }
     }
@@ -95,11 +112,11 @@ impl BoardOp {
 /// calls of the same turn may use them too.
 #[derive(Clone, Default)]
 pub(super) struct Refs {
-    known: std::collections::BTreeMap<String, String>,
+    known: BTreeMap<String, String>,
     // An entry ID means something only within its topic.
-    facts: std::collections::BTreeMap<String, (String, String)>,
+    facts: BTreeMap<String, (String, String)>,
     // Names whose item was refused, or could mean two things.
-    unclear: std::collections::BTreeSet<String>,
+    unclear: BTreeSet<String>,
 }
 
 impl Refs {
@@ -120,16 +137,12 @@ impl Refs {
             }
             Ok(())
         };
-        let fields = op.as_object_mut().into_iter().flatten();
-        for (key, value) in fields {
+        for (key, value) in fields(op) {
             if key.ends_with("_id") {
                 swap(value)?;
             } else if key.ends_with("_ids") || key == "merge_targets" {
-                value
-                    .as_array_mut()
-                    .into_iter()
-                    .flatten()
-                    .try_for_each(swap)?;
+                let mut items = value.as_array_mut().into_iter().flatten();
+                items.try_for_each(swap)?;
             }
         }
         let Some(owner) = op["topic_id"].as_str().or(op["source_topic_id"].as_str()) else {
@@ -140,35 +153,40 @@ impl Refs {
             let Some((home, entry)) = value.as_str().and_then(|name| self.facts.get(name)) else {
                 return Ok(());
             };
-            // A merge renumbers the fact. After a split or a removal the name
-            // must not reach whatever else the topic holds.
-            let (_, entry) = merge::current_entry(&board.memory, home, entry)
-                .filter(|(home, entry)| {
-                    *home == owner
-                        && topic(board, home).is_ok_and(|at| {
-                            let facts = &board.topics[at].related;
-                            facts.iter().any(|h| h.entry_id == *entry)
-                        })
-                })
-                .ok_or_else(|| {
-                    Reject::invalid(
-                        "moved_ref",
-                        "This topic does not hold the fact with this ref. Use the fact's current topic and entry ID.",
-                    )
-                })?;
+            // After a split or a removal the name must not reach whatever
+            // else the topic holds.
+            let held = *home == owner
+                && topic(board, home).is_ok_and(|at| {
+                    let facts = &board.topics[at].related;
+                    facts.iter().any(|h| h.entry_id == *entry)
+                });
+            if !held {
+                return Err(Reject::invalid(
+                    "moved_ref",
+                    "This topic does not hold the fact with this ref. Use the fact's current topic and entry ID.",
+                ));
+            }
             *value = json!(entry);
             Ok(())
         };
-        for (key, value) in op.as_object_mut().into_iter().flatten() {
+        for (key, value) in fields(op) {
             if key.ends_with("_id") {
                 swap(value)?;
+            } else if key == "entry_ids" {
+                let mut items = value.as_array_mut().into_iter().flatten();
+                items.try_for_each(swap)?;
             }
         }
-        op.get_mut("move_entry_ids")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-            .try_for_each(swap)
+        Ok(())
+    }
+
+    /// Names keep their fact when a merge or a split moves it.
+    pub fn follow(&mut self, moved: &[Moved]) {
+        for place in self.facts.values_mut() {
+            if let Some([_, now]) = moved.iter().find(|[before, _]| before == place) {
+                place.clone_from(now);
+            }
+        }
     }
 
     /// Refuse a name that already means something else. It stays unusable
@@ -205,6 +223,20 @@ impl Refs {
     }
 }
 
+/// The fields of an operation and of the topics it lists.
+fn fields(op: &mut Value) -> impl Iterator<Item = (&String, &mut Value)> {
+    let (lists, plain): (Vec<_>, Vec<_>) = op
+        .as_object_mut()
+        .into_iter()
+        .flatten()
+        .partition(|(key, _)| *key == "topics");
+    let listed = lists
+        .into_iter()
+        .filter_map(|(_, list)| list.as_array_mut());
+    let listed = listed.flatten().filter_map(Value::as_object_mut).flatten();
+    plain.into_iter().chain(listed)
+}
+
 pub(super) fn fact_count(topic: &Topic) -> usize {
     topic
         .related
@@ -213,8 +245,33 @@ pub(super) fn fact_count(topic: &Topic) -> usize {
         .count()
 }
 
-/// Give every question a permanent address, including those saved earlier.
+/// Give every question and fact a permanent address, including those saved
+/// before they had one.
 pub(in crate::desktop) fn ensure_ids(board: &mut MeetingTopics) {
+    for topic in &mut board.topics {
+        for i in 0..topic.related.len() {
+            if !topic.related[i].entry_id.is_empty() {
+                continue;
+            }
+            let h = &topic.related[i];
+            let mut next = topic.fields.get("next_entry").and_then(Value::as_u64);
+            let id = loop {
+                let slot = next.unwrap_or_default();
+                next = Some(slot + 1);
+                let id = format!("e{}-{slot}", h.turn_id);
+                if !topic.related.iter().any(|h| h.entry_id == id) {
+                    break id;
+                }
+            };
+            if h.kind == Kind::Action {
+                // Its result is stored under the ID it had by position.
+                let task = tasks::task_id(topic, h, i);
+                topic.fields.entry("task_origins").or_insert(json!({}))[&id] = json!(task);
+            }
+            topic.fields.insert("next_entry".into(), json!(next));
+            topic.related[i].entry_id = id;
+        }
+    }
     number(
         &mut board.memory,
         board.topics.iter_mut().flat_map(|t| &mut t.questions),
@@ -330,6 +387,11 @@ pub(super) fn closed_by_user(topic: &Topic) -> bool {
 
 fn owned_title(topic: &Topic) -> bool {
     topic.fields.get("automatic_title") != Some(&json!(true))
+}
+
+/// A split removes the topic, so one the user added or closed stays whole.
+pub(super) fn splittable(topic: &Topic) -> bool {
+    !owned_title(topic) && !closed_by_user(topic)
 }
 
 fn guard_open(topic: &Topic) -> Result<(), Reject> {
@@ -486,7 +548,7 @@ pub(super) fn apply(
     ledger: &Ledger,
     base: u64,
     op: BoardOp,
-    undo: &mut Option<Topic>,
+    effects: &mut Effects,
 ) -> Op {
     match op {
         BoardOp::CreateTopic { title, summary } => {
@@ -538,7 +600,7 @@ pub(super) fn apply(
                     TopicStatus::Covered => A::Cover(at),
                     TopicStatus::Deferred => A::Later(at),
                 };
-                *undo = action.set_topic_status(board);
+                effects.undo = action.set_topic_status(board);
             } else if let Some(status) = status
                 && json!(status) != json!(board.topics[at].status)
             {
@@ -581,18 +643,12 @@ pub(super) fn apply(
         }
         BoardOp::SplitTopic {
             source_topic_id,
-            new_title,
-            new_summary,
-            move_entry_ids,
-        } => split(
-            board,
-            ledger,
-            base,
-            &source_topic_id,
-            &new_title,
-            new_summary.as_deref(),
-            &move_entry_ids,
-        ),
+            topics,
+        } => {
+            let (reply, moved) = split(m, board, turns, ledger, base, &source_topic_id, topics)?;
+            effects.moved = moved;
+            Ok(reply)
+        }
         BoardOp::MergeTopics {
             source_topic_ids,
             target_topic_id,
@@ -604,6 +660,7 @@ pub(super) fn apply(
             &source_topic_ids,
             &target_topic_id,
             combined_title.as_deref(),
+            &mut effects.moved,
         ),
         BoardOp::AddFact {
             topic_id,
@@ -1025,105 +1082,275 @@ pub(super) fn apply(
 const MANUAL: &str = "manual";
 const PROGRESS: &str = "progress";
 
+/// Every fact and question of a topic with its ID and text. The board also
+/// lists a question among the facts. That entry follows the question.
+fn members(topic: &Topic) -> Vec<(&str, &str)> {
+    let facts = topic
+        .related
+        .iter()
+        .filter(|h| asked_by(topic, h).is_none())
+        .map(|h| (h.entry_id.as_str(), h.text.as_str()));
+    let questions = topic
+        .questions
+        .iter()
+        .map(|q| (q.question_id.as_str(), q.text.as_str()));
+    facts.chain(questions).collect()
+}
+fn asked_by<'a>(topic: &'a Topic, h: &Highlight) -> Option<&'a SpokenQuestion> {
+    let mut questions = topic.questions.iter();
+    questions.find(|q| h.kind == Kind::Question && q.text == h.text)
+}
+
+/// The new topic of every item. A refusal names the items that are wrong, for
+/// an agent that does not know all IDs of the topic.
+fn assign(topic: &Topic, parts: &[Part]) -> Result<BTreeMap<String, usize>, Reject> {
+    let members = members(topic);
+    let mut homes = BTreeMap::new();
+    let (mut unknown, mut repeated) = (Vec::new(), Vec::new());
+    for (n, part) in parts.iter().enumerate() {
+        for id in part.entry_ids.iter().map(|id| id.trim()) {
+            if !members.iter().any(|(member, _)| *member == id) {
+                unknown.push(id);
+            } else if homes.insert(id.to_owned(), n).is_some_and(|old| old != n) {
+                repeated.push(id);
+            }
+        }
+    }
+    let missing = members
+        .iter()
+        .filter(|(id, _)| !homes.contains_key(*id))
+        .map(|(id, text)| format!("{id} ({})", text.chars().take(80).collect::<String>()))
+        .collect::<Vec<_>>();
+    let missing = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" Not assigned yet: {}.", missing.join("; "))
+    };
+    let (code, detail) = if !unknown.is_empty() {
+        let ids = unknown.join(", ");
+        ("unknown_entry", format!("Not in this topic: {ids}."))
+    } else if !repeated.is_empty() {
+        let ids = repeated.join(", ");
+        ("duplicate_entry", format!("In more than one topic: {ids}."))
+    } else if !missing.is_empty() {
+        let rule = "Every item needs one of the new topics.";
+        ("unassigned_entries", rule.to_owned())
+    } else if let Some(empty) = (0..parts.len()).find(|n| !homes.values().any(|home| home == n)) {
+        let title = &parts[empty].title;
+        ("empty_topic", format!("Give “{title}” a fact or question."))
+    } else {
+        return Ok(homes);
+    };
+    Err(Reject::invalid(code, detail + &missing))
+}
+
+/// Divide the timeline. A row goes to every topic that cites it. Context that
+/// nothing cites stays with the evidence from its caption or right before it.
+fn divide(item: &Topic, parts: &mut [Topic], turns: &[Value]) {
+    let proofs = |t: &Topic| {
+        let questions = t.questions.iter();
+        let proofs = questions.flat_map(|q| q.sources.iter().chain(&q.answer));
+        proofs.cloned().collect::<Vec<_>>()
+    };
+    let asked = parts.iter().map(proofs).collect::<Vec<_>>();
+    let mut rows = merge::timeline(item).cloned().collect::<Vec<_>>();
+    if let Some(last) = item.fields.get("evidence") {
+        merge::cite(&mut rows, last.clone());
+    }
+    rows.sort_by_key(|row| row["index"].as_u64());
+    let homes = |cited: &dyn Fn(&Topic, &[Value]) -> bool| {
+        let homes = parts.iter().zip(&asked).enumerate();
+        homes
+            .filter(|(_, (t, asked))| cited(t, asked))
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>()
+    };
+    let owners = rows
+        .iter()
+        .map(|row| {
+            let exact = homes(&|t, asked| {
+                let mut readings = t
+                    .related
+                    .iter()
+                    .flat_map(|h| [h].into_iter().chain(&h.superseded));
+                readings.any(|h| merge::cites(h, row))
+                    || asked.iter().any(|proof| merge::same_source(proof, row))
+            });
+            if !exact.is_empty() {
+                return exact;
+            }
+            homes(&|t, asked| {
+                t.related.iter().any(|h| row["turn_id"] == h.turn_id)
+                    || asked.iter().any(|proof| row["turn_id"] == proof["turn_id"])
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut near = owners.iter().find(|homes| !homes.is_empty()).cloned();
+    let mut lists = vec![Vec::new(); parts.len()];
+    for (row, owners) in rows.iter().zip(owners) {
+        if !owners.is_empty() {
+            near = Some(owners);
+        }
+        for n in near.as_deref().unwrap_or(&[0]) {
+            merge::cite(&mut lists[*n], row.clone());
+        }
+    }
+    for ((part, mut list), asked) in parts.iter_mut().zip(lists).zip(asked) {
+        // Every item keeps its own evidence, also if the old topic listed
+        // other words from that caption only.
+        for h in part.related.iter().filter(|h| h.kind != Kind::Question) {
+            if !list.iter().any(|row| merge::cites(h, row))
+                && let Some(turn) = turns.iter().find(|t| t["turn_id"] == h.turn_id)
+            {
+                list.push(conversation::evidence(turn, &h.quote));
+            }
+        }
+        for proof in asked {
+            if !list.iter().any(|row| row["turn_id"] == proof["turn_id"]) {
+                let quote = proof["quote"].as_str().unwrap_or_default();
+                let mut row = conversation::evidence(&proof, quote);
+                if proof["said"].is_object() {
+                    row["said"] = proof["said"].clone();
+                }
+                list.push(row);
+            }
+        }
+        list.sort_by_key(|row| row["index"].as_u64());
+        part.fields.insert("timeline".into(), json!(list));
+    }
+}
+
+/// The running account of a topic goes with the evidence it came from. The
+/// other new topics start from their own latest evidence.
+fn hand_over(item: &Topic, parts: &mut [Topic]) {
+    let intent = item.fields.get("intent");
+    let proof = item.fields.get("evidence");
+    let asks = |t: &Topic| t.questions.iter().any(|q| intent == Some(&json!(q.intent)));
+    let holds = |t: &Topic| {
+        proof.is_some_and(|proof| merge::timeline(t).any(|row| merge::same_source(row, proof)))
+    };
+    let owner = parts
+        .iter()
+        .position(|t| holds(t) && asks(t))
+        .or_else(|| parts.iter().position(holds))
+        .or_else(|| parts.iter().position(asks))
+        .unwrap_or_default();
+    for (n, part) in parts.iter_mut().enumerate() {
+        let cited = |row: &&Value| {
+            part.related.iter().any(|h| merge::cites(h, row))
+                || part
+                    .questions
+                    .iter()
+                    .flat_map(|q| q.sources.iter().chain(&q.answer))
+                    .any(|proof| row["turn_id"] == proof["turn_id"])
+        };
+        let latest = merge::timeline(part).filter(cited).last().cloned();
+        if let Some(latest) = latest {
+            part.quote = latest["quote"].as_str().unwrap_or_default().into();
+            part.fields.insert("evidence".into(), latest);
+            let kind = part.related.last().map_or(Kind::Question, |h| h.kind);
+            part.fields.insert("kind".into(), json!(kind));
+        }
+        if n == owner {
+            merge::take_account(part, item);
+        }
+    }
+}
+
+/// Replace a topic with new ones that share out everything it holds.
 fn split(
+    m: &Meeting,
     board: &mut MeetingTopics,
+    turns: &[Value],
     ledger: &Ledger,
     base: u64,
     source: &str,
-    title: &str,
-    summary: Option<&str>,
-    ids: &[String],
-) -> Op {
+    parts: Vec<Part>,
+) -> Result<(Value, Vec<Moved>), Reject> {
     let at = topic(board, source)?;
     let from = topic_key(&board.topics[at]);
     guard_open(&board.topics[at])?;
-    ledger.fresh(&topic_item(&from), base)?;
-    let title = line(title, 180, "new_title")?;
-    free_title(board, &title, None)?;
-    if ids.is_empty() {
-        return Err(Reject::invalid("nothing_to_move", ""));
+    if owned_title(&board.topics[at]) && !m.private_command {
+        return Err(Reject::locked(
+            "user_topic",
+            "The user added this topic. Leave it in place.",
+        ));
     }
-    for id in ids {
-        let item = &board.topics[at];
-        let key = if !id.is_empty() && item.related.iter().any(|h| h.entry_id == *id) {
+    ledger.fresh(&topic_item(&from), base)?;
+    if parts.len() < 2 {
+        return Err(Reject::invalid(
+            "two_topics_required",
+            "Name at least two new topics. Use update_topic to rename this one.",
+        ));
+    }
+    let homes = assign(&board.topics[at], &parts)?;
+    for id in homes.keys() {
+        let fact = board.topics[at].related.iter().any(|h| h.entry_id == *id);
+        let key = if fact {
             fact_item(&from, id)
-        } else if item.questions.iter().any(|q| q.question_id == *id) {
-            question_item(id)
         } else {
-            return Err(Reject::invalid(
-                "unknown_entry",
-                "move_entry_ids must belong to the source topic.",
-            ));
+            question_item(id)
         };
         ledger.fresh(&key, base)?;
     }
-    let new = create(board, title, summary)?;
-    let mut target = board.topics.remove(new);
-    let item = &mut board.topics[at];
-    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut item.questions)
-        .into_iter()
-        .partition(|q| ids.contains(&q.question_id));
-    item.questions = kept;
-    let mut stay = Vec::new();
-    for (i, h) in std::mem::take(&mut item.related).into_iter().enumerate() {
-        // The board also lists a question among the topic's entries.
-        let asked = h.kind == Kind::Question && gone.iter().any(|q| q.text == h.text);
-        if !asked && !ids.contains(&h.entry_id) {
-            stay.push(h);
-            continue;
-        }
+    let first = board.topics.len();
+    for part in parts {
+        let title = line(&part.title, 180, "title")?;
+        // The old title is free again.
+        free_title(board, &title, Some(at))?;
+        create(board, title, part.summary.as_deref())?;
+    }
+    let mut parts = board.topics.split_off(first);
+    let item = board.topics[at].clone();
+    let mut moved = Vec::new();
+    for q in &item.questions {
+        parts[homes[&q.question_id]].questions.push(q.clone());
+    }
+    for (i, h) in item.related.iter().enumerate() {
+        let home = asked_by(&item, h).map_or(&h.entry_id, |q| &q.question_id);
+        let part = &mut parts[homes[home]];
+        let address = |topic: &str| (topic.to_owned(), h.entry_id.clone());
+        moved.push([address(&from), address(&topic_key(part))]);
         if h.kind == Kind::Action {
             // A completed task keeps its result under the original task ID.
-            let id = tasks::task_id(item, &h, i);
-            target.fields.entry("task_origins").or_insert(json!({}))[&h.entry_id] = json!(id);
+            part.fields.entry("task_origins").or_insert(json!({}))[&h.entry_id] =
+                json!(tasks::task_id(&item, h, i));
         }
-        target.related.push(h);
+        part.related.push(h.clone());
     }
-    item.related = stay;
-    target.questions = gone;
-    if fact_count(item) == 0 && item.questions.is_empty() {
-        return Err(Reject::invalid(
-            "nothing_left",
-            "Rename the topic instead of moving every entry.",
-        ));
+    divide(&item, &mut parts, turns);
+    hand_over(&item, &mut parts);
+    for part in &mut parts {
+        for key in ["next_entry", MANUAL] {
+            if let Some(value) = item.fields.get(key) {
+                part.fields.insert(key.into(), value.clone());
+            }
+        }
+        // A topic parked for a question leaves its other subjects as they are.
+        part.status = match item.status {
+            TopicStatus::Deferred if merge::parked(&item) && !merge::parked(part) => {
+                if part.questions.is_empty() {
+                    TopicStatus::Open
+                } else {
+                    TopicStatus::Covered
+                }
+            }
+            _ => item.status.clone(),
+        };
+        if conversation::open(part) && !conversation::open(&item) {
+            part.fields.remove(MANUAL);
+        }
+        conversation::sync_questions(part);
+        if !part.questions.iter().any(SpokenQuestion::pending) {
+            part.fields.insert(PROGRESS.into(), json!(part.status));
+        }
     }
-    if let Some(next) = item.fields.get("next_entry") {
-        target.fields.insert("next_entry".into(), next.clone());
-    }
-    // Copy the cited history. The source still shows how its account evolved.
-    let current = |row: &Value| {
-        target.related.iter().any(|h| merge::cites(h, row))
-            || target
-                .questions
-                .iter()
-                .flat_map(|q| q.sources.iter().chain(&q.answer))
-                .any(|proof| row["turn_id"] == proof["turn_id"])
-    };
-    let mut timeline = merge::split_rows(&board.memory, item, &target);
-    timeline.sort_by_key(|row| row["index"].as_u64());
-    let proof = timeline.iter().rfind(|row| current(row)).cloned();
-    if let Some(proof) = proof {
-        target.quote = proof["quote"].as_str().unwrap_or_default().into();
-        target.fields.insert("evidence".into(), proof);
-        let kind = target.related.last().map_or(Kind::Question, |h| h.kind);
-        target.fields.insert("kind".into(), json!(kind));
-    }
-    target.fields.insert("timeline".into(), json!(timeline));
-    conversation::sync_questions(&mut target);
-    let to = topic_key(&target);
-    let (count, left) = (fact_count(&target), fact_count(item));
-    let asked = target
-        .questions
+    let made = parts
         .iter()
-        .map(merge::asked)
+        .map(|t| json!({"topic_id":topic_key(t),"title":t.title,"fact_count":fact_count(t)}))
         .collect::<Vec<_>>();
-    board.topics.push(target);
-    // Undoing an earlier merge must leave these questions here.
-    merge::moved_out(&mut board.memory, &from, &asked);
-    Ok(
-        json!({"topic_id":to,"source_topic_id":from,"moved":ids.len(),
-        "fact_count":count,"source_fact_count":left}),
-    )
+    merge::replace(board, at, parts);
+    Ok((json!({"removed_topic_id":from,"topics":made}), moved))
 }
 
 fn join(
@@ -1133,6 +1360,7 @@ fn join(
     sources: &[String],
     target: &str,
     title: Option<&str>,
+    moved: &mut Vec<Moved>,
 ) -> Op {
     let at = topic(board, target)?;
     let to = topic_key(&board.topics[at]);
@@ -1170,8 +1398,10 @@ fn join(
         return Err(Reject::invalid("nothing_to_merge", ""));
     }
     for id in &from {
-        merge::combine(board, id, &to)
-            .map_err(|_| Reject::new(Status::Stale, "topics_changed", ""))?;
+        moved.extend(
+            merge::combine(board, id, &to)
+                .map_err(|_| Reject::new(Status::Stale, "topics_changed", ""))?,
+        );
     }
     let at = topic(board, &to)?;
     if let Some(title) = title.filter(|s| !s.trim().is_empty()) {
@@ -1184,14 +1414,7 @@ fn join(
                 ));
             }
             free_title(board, &title, Some(at))?;
-            let old = std::mem::replace(&mut board.topics[at].title, title.clone());
-            if let Some(entry) = board.memory["merges"]
-                .as_array_mut()
-                .and_then(|rows| rows.last_mut())
-            {
-                entry["previous_title"] = json!(old);
-                entry["new_title"] = json!(title);
-            }
+            merge::retitle(board, at, title);
         }
     }
     let questions = board.topics[at]

@@ -1,0 +1,521 @@
+//! Splits replace a topic, merges are permanent, and boards from versions that
+//! could undo a merge still open.
+use super::*;
+
+const PLAN: &str = "[00:01] Ada · We ordered 40 trays of salmon\n\
+[00:05] Ben · Who brings the rice? Who chairs?\n\
+[00:09] Ada · Let's come back to who chairs. I will ask HR\n\
+[00:12] Ben · Ben brings the rice on Friday\n\
+[00:15] Ada · Delivery costs 120 euro\n\
+[00:18] Ada · It costs 150 euro after all\n\
+[00:20] Ben · The venue is close";
+
+/// A topic that covers the food, its costs and a deferred question.
+fn plan() -> (Live, String, [String; 3]) {
+    let mut live = Live::new(PLAN);
+    let id = party(&mut live);
+    let food = live.fact(&id, 1, "40 trays", "Salmon ordered");
+    let cost = live.fact(&id, 5, "120 euro", "Delivery costs 120 euro");
+    let reply = live.board(json!([
+        {"op":"add_fact","topic_id":id,"replaces_entry_id":cost,"kind":"observation",
+            "text":"Delivery costs 150 euro","turn_id":6,"quote":"150 euro"},
+        {"op":"open_question","topic_id":id,"text":"Who brings the rice?","intent":"rice","turn_ids":[2]},
+        {"op":"open_question","topic_id":id,"text":"Who chairs?","intent":"chair","turn_ids":[2]},
+        {"op":"update_question","question_id":"q-2","state":"deferred","known":"Ask HR",
+            "answer_turn_id":3,"answer_quote":"come back to who chairs"},
+        {"op":"add_fact","topic_id":id,"kind":"action","text":"Ask HR who chairs","turn_id":3,
+            "quote":"I will ask HR","follow_up_question_id":"q-2"},
+        {"op":"update_question","question_id":"q-1","state":"answered","answer":"Ben",
+            "answer_turn_id":4,"answer_quote":"Ben brings the rice"},
+        {"op":"update_topic","topic_id":id,"summary":"Food and costs"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 7], "{reply}");
+    let ask = reply["results"][4]["entry_id"].as_str().unwrap().into();
+    (live, id, [food, cost, ask])
+}
+
+/// Turn and quote of every timeline row.
+fn rows(live: &Live, id: &str) -> Value {
+    merge::timeline(live.topic(id))
+        .map(|v| json!([v["turn_id"], v["quote"]]))
+        .collect()
+}
+
+#[test]
+fn a_split_replaces_the_topic_and_shares_out_everything() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let before = live.topic(&id).clone();
+    let task = format!("{id}/{ask}");
+    live.topics.memory["task_results"][&task] = json!({"manual":true,"outcome":"completed"});
+    live.topics.memory["history"] = json!([
+        {"id":id,"intent":"chair","text":"Who could chair?"},
+        {"id":id,"intent":"x","question_intent":"rice","text":"Ask about rice"},
+        {"id":id,"intent":"y","source":{"turn_id":6},"text":"Ask about 150 euro"},
+        {"id":id,"intent":"z","source_turn_ids":[1],"text":"Ask about salmon"},
+        {"id":id,"intent":"w","text":"Something else"}]);
+    live.topics.memory["pins"] = json!([{"id":id,"intent":"chair","text":"Who could chair?"}]);
+    let [meal, costs, chair] = split(
+        &mut live,
+        &id,
+        [
+            ("Food", json!([food, "q-1"])),
+            ("Costs", json!([cost])),
+            ("Chair", json!(["q-2", ask])),
+        ],
+    );
+    let ids = live.topics.topics.iter().map(topic_key).collect::<Vec<_>>();
+    assert_eq!(ids, [meal.clone(), costs.clone(), chair.clone()]);
+    assert!(!ids.contains(&id));
+    // Every item moved once, with its ID and its earlier reading.
+    let listed = |topics: &[crate::store::Topic]| {
+        let facts = topics.iter().flat_map(|t| &t.related);
+        let mut facts = facts.map(|h| json!(h).to_string()).collect::<Vec<_>>();
+        facts.sort();
+        facts
+    };
+    assert_eq!(
+        listed(&live.topics.topics),
+        listed(std::slice::from_ref(&before))
+    );
+    assert_eq!(live.topic(&costs).related[0].superseded[0].turn_id, 5);
+    for (id, question) in [(&meal, "q-1"), (&chair, "q-2")] {
+        let asked = &live.topic(id).questions;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].question_id, question);
+    }
+    // Each topic lists its own evidence. All rows are still there.
+    assert_eq!(
+        rows(&live, &costs),
+        json!([[5, "120 euro"], [6, "150 euro"]])
+    );
+    assert_eq!(live.topic(&costs).fields["evidence"]["quote"], "150 euro");
+    let all = live.topics.topics.iter().flat_map(merge::timeline);
+    let all = all.cloned().collect::<Vec<_>>();
+    for row in merge::timeline(&before) {
+        assert!(all.iter().any(|v| merge::same_source(v, row)), "{row}");
+    }
+    for topic in &live.topics.topics {
+        let facts = topic.related.iter();
+        for h in facts.filter(|h| h.kind != crate::store::Kind::Question) {
+            assert!(merge::timeline(topic).any(|row| merge::cites(h, row)));
+        }
+        assert!(!topic.fields.contains_key("summary"));
+        assert_eq!(topic.fields["automatic_title"], true);
+    }
+    // Hints follow their subject. The first topic gets the rest.
+    let homes = opportunities::history(&live.topics).iter();
+    let homes = homes.map(|row| row["id"].as_str().unwrap());
+    assert_eq!(
+        homes.collect::<Vec<_>>(),
+        [&chair, &meal, &costs, &meal, &meal]
+    );
+    assert_eq!(live.topics.memory["pins"][0]["id"], chair.as_str());
+    assert_eq!(merge::successor(&live.topics, &id), meal);
+    // The task keeps its result under its first ID.
+    let tasks = tasks::context(&live.topics);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], task.as_str());
+    assert_eq!(tasks[0]["outcome"], "completed");
+    // The old ID is no address for new facts, and nothing else gets it.
+    reopen(&mut live);
+    let reply = live.board(json!([
+        {"op":"add_fact","topic_id":id,"kind":"observation","text":"Close","turn_id":7,"quote":"close"},
+        {"op":"create_topic","title":"Venue"}]));
+    assert_eq!(reply["results"][0]["code"], "unknown_topic");
+    assert_ne!(reply["results"][1]["topic_id"], id.as_str());
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(live.topic(&costs).related.len(), 1);
+}
+
+#[test]
+fn a_split_follow_up_is_settled_by_an_answer_in_another_topic() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let [_, people] = split(
+        &mut live,
+        &id,
+        [
+            ("Food", json!([food, cost, ask, "q-1"])),
+            ("People", json!(["q-2"])),
+        ],
+    );
+    let reply = live.board(
+        json!([{"op":"update_question","question_id":"q-2","state":"answered",
+        "answer":"Ben","answer_turn_id":4,"answer_quote":"Ben brings the rice"}]),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(reply["results"][0]["topic_id"], people.as_str());
+    assert_eq!(tasks::context(&live.topics)[0]["outcome"], "completed");
+}
+
+#[test]
+fn a_split_has_to_give_every_item_exactly_one_topic() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let before = json!(live.topics);
+    let all = json!([food, cost, ask, "q-1", "q-2"]);
+    let part = |title: &str, ids: Value| json!({"title":title,"entry_ids":ids});
+    for (parts, code, detail) in [
+        (
+            vec![part("A", all.clone())],
+            "two_topics_required",
+            "two new topics",
+        ),
+        (
+            vec![part("A", all.clone()), part("B", json!([]))],
+            "empty_topic",
+            "“B”",
+        ),
+        (
+            vec![part("A", all.clone()), part("B", json!([cost]))],
+            "duplicate_entry",
+            cost.as_str(),
+        ),
+        (
+            vec![
+                part("A", json!([food, cost])),
+                part("B", json!([ask, "q-2"])),
+            ],
+            "unassigned_entries",
+            "q-1 (Who brings the rice?)",
+        ),
+        // One refusal tells an agent without IDs everything it needs.
+        (
+            vec![part("A", json!(["e9-9"])), part("B", json!(["q-2"]))],
+            "unknown_entry",
+            "(Salmon ordered)",
+        ),
+        (
+            vec![
+                part("A", json!([food])),
+                part("a", json!([cost, ask, "q-1", "q-2"])),
+            ],
+            "duplicate_title",
+            "title",
+        ),
+    ] {
+        let reply = live.board(json!([{"op":"split_topic","source_topic_id":id,"topics":parts}]));
+        let result = &reply["results"][0];
+        assert_eq!(result["code"], code, "{result}");
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains(detail), "{message}");
+        assert_eq!(json!(live.topics), before, "{code}");
+    }
+    // The earlier contract would have left the old topic in place.
+    let reply = live.board(json!([{"op":"split_topic","source_topic_id":id,
+        "new_title":"Food","move_entry_ids":[food]}]));
+    assert_eq!(reply["results"][0]["code"], "invalid_params");
+    assert_eq!(json!(live.topics), before);
+}
+
+#[test]
+fn a_split_respects_newer_changes_and_topics_of_the_user() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let op = json!([{"op":"split_topic","source_topic_id":id,"topics":[
+        {"title":"Food","entry_ids":[food, "q-1"]},
+        {"title":"Costs","entry_ids":[cost, ask, "q-2"]}]}]);
+    let base = live.rev("board_rev");
+    live.board(
+        json!([{"op":"add_fact","topic_id":id,"replaces_entry_id":cost,"kind":"observation",
+        "text":"Delivery is free","turn_id":7,"quote":"close"}]),
+    );
+    let reply = live.call(spec::BOARD, json!({"base_rev":base,"ops":op}));
+    assert_eq!(statuses(&reply), ["stale"], "{reply}");
+    live.topics.topics[0].fields.remove("automatic_title");
+    let reply = live.board(op.clone());
+    assert_eq!(reply["results"][0]["code"], "user_topic");
+    // The user can ask for it.
+    let rev = live.rev("board_rev");
+    let call = ToolCall {
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        call_id: "command".into(),
+        namespace: Some(NAMESPACE.into()),
+        tool: spec::BOARD.into(),
+        arguments: json!({"base_rev":rev,"ops":op}),
+        supported_result_format: None,
+    };
+    let out = live.lend(|engine, m| {
+        m.private_command = true;
+        engine.call(m, &call)
+    });
+    assert_eq!(statuses(&out.reply), ["ok"], "{}", out.reply);
+    assert_eq!(live.topics.topics.len(), 2);
+}
+
+#[test]
+fn a_split_of_a_parked_topic_parks_only_the_deferred_question() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let reply = live.board(json!([{"op":"update_topic","topic_id":id,"status":"deferred"}]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    let ids = split(
+        &mut live,
+        &id,
+        [
+            ("Rice", json!(["q-1"])),
+            ("Costs", json!([food, cost])),
+            ("Chair", json!(["q-2", ask])),
+        ],
+    );
+    for (id, status) in ids.iter().zip(["covered", "open", "deferred"]) {
+        let topic = live.topic(id);
+        assert_eq!(json!(topic.status), status);
+        assert_eq!(topic.fields["progress"], status);
+    }
+}
+
+/// Two facts cite one caption. After an edit one of them gets another quote.
+#[test]
+fn a_requoted_fact_keeps_its_own_evidence_through_a_split() {
+    for older in [false, true] {
+        for requoted in [0, 1] {
+            let mut live = Live::new(PLAN);
+            let id = party(&mut live);
+            let facts = ["Salmon ordered", "The order is large"]
+                .map(|text| live.fact(&id, 1, "40 trays", text));
+            live.rows[0].edit_wording("We ordered forty trays".into());
+            let reply = live.board(json!([{"op":"revise_source","topic_id":id,
+                "entry_id":facts[requoted],"turn_id":1,"quote":"forty trays","reanchor":true}]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            assert_eq!(
+                rows(&live, &id),
+                json!([[1, "40 trays"], [1, "forty trays"]])
+            );
+            if older {
+                // Older versions left the second row out.
+                let rows = live.topics.topics[0].fields.get_mut("timeline").unwrap();
+                rows.as_array_mut().unwrap().pop();
+            }
+            let ids = split(
+                &mut live,
+                &id,
+                [("A", json!([facts[0]])), ("B", json!([facts[1]]))],
+            );
+            for (n, id) in ids.iter().enumerate() {
+                let quote = ["40 trays", "forty trays"][usize::from(n == requoted)];
+                let case = format!("{older} {requoted} {n}");
+                assert_eq!(rows(&live, id), json!([[1, quote]]), "{case}");
+                let topic = live.topic(id);
+                assert_eq!(topic.fields["evidence"]["quote"], quote, "{case}");
+                assert_eq!(topic.fields["evidence"]["index"], 0, "{case}");
+                assert_eq!(topic.quote, quote, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn requoting_facts_to_the_same_words_lists_them_once() {
+    let mut live = Live::new(PLAN);
+    let id = party(&mut live);
+    let facts = [("40 trays", "Salmon ordered"), ("salmon", "It is fish")]
+        .map(|(quote, text)| live.fact(&id, 1, quote, text));
+    live.rows[0].edit_wording("We ordered forty".into());
+    for entry in facts {
+        let reply = live.board(json!([{"op":"revise_source","topic_id":id,
+            "entry_id":entry,"turn_id":1,"quote":"forty","reanchor":true}]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    }
+    assert_eq!(rows(&live, &id), json!([[1, "forty"]]));
+}
+
+#[test]
+fn context_rows_stay_with_the_evidence_around_them() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let list = live.topics.topics[0].fields.get_mut("timeline").unwrap();
+    let list = list.as_array_mut().unwrap();
+    for (turn, quote) in [(6, "after all"), (7, "venue")] {
+        list.push(json!({"turn_id":turn,"index":turn - 1,"quote":quote}));
+    }
+    let [_, costs] = split(
+        &mut live,
+        &id,
+        [
+            ("Food", json!([food, ask, "q-1", "q-2"])),
+            ("Costs", json!([cost])),
+        ],
+    );
+    assert_eq!(
+        rows(&live, &costs),
+        json!([
+            [5, "120 euro"],
+            [6, "150 euro"],
+            [6, "after all"],
+            [7, "venue"]
+        ])
+    );
+}
+
+#[test]
+fn facts_saved_without_ids_can_be_split() {
+    let mut live = Live::new(PLAN);
+    live.topics = serde_json::from_value(
+        json!({"topics":[{"id":"old","title":"Old","status":"open","automatic_title":true,"related":[
+            {"kind":"action","text":"Order salmon","turn_id":1,"quote":"40 trays"},
+            {"kind":"observation","text":"Costs 120 euro","turn_id":5,"quote":"120 euro"}]}],
+        "memory":{"task_results":{"old/1-0":{"manual":true,"outcome":"completed"}}}}),
+    )
+    .unwrap();
+    live.header();
+    let ids = live.topics.topics[0].related.iter();
+    let ids = ids.map(|h| h.entry_id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids, ["e1-0", "e5-1"]);
+    let [salmon, _] = split(
+        &mut live,
+        "old",
+        [("Salmon", json!([ids[0]])), ("Costs", json!([ids[1]]))],
+    );
+    assert_eq!(tasks::context(&live.topics)[0]["outcome"], "completed");
+    assert_eq!(rows(&live, &salmon), json!([[1, "40 trays"]]));
+}
+
+#[test]
+fn a_former_title_does_not_lead_to_a_part_of_its_topic() {
+    let (mut live, id, [food, cost, ask]) = plan();
+    let made = live.board(json!([{"op":"create_topic","title":"Budget"},
+        {"op":"create_topic","title":"Other"}]));
+    let [budget, other] = [0, 1].map(|i| made["results"][i]["topic_id"].as_str().unwrap());
+    live.board(json!([{"op":"merge_topics","source_topic_ids":[budget],"target_topic_id":id}]));
+    assert_eq!(
+        merge::alias(&live.topics.memory, "budget").as_deref(),
+        Some(id.as_str())
+    );
+    let [meal, costs] = split(
+        &mut live,
+        &id,
+        [
+            ("Food", json!([food, ask, "q-1", "q-2"])),
+            ("Budget", json!([cost])),
+        ],
+    );
+    assert!(merge::alias(&live.topics.memory, "budget").is_none());
+    // Threads of both old topics continue in the first new one.
+    assert_eq!(merge::successor(&live.topics, budget), meal);
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"budget"},
+        {"op":"merge_topics","source_topic_ids":[meal],"target_topic_id":other}]));
+    assert_eq!(reply["results"][0]["topic_id"], costs.as_str());
+    assert_eq!(merge::successor(&live.topics, &id), other);
+}
+
+#[test]
+fn a_question_merged_from_two_wordings_moves_as_one() {
+    let mut live = Live::new(PLAN);
+    let id = party(&mut live);
+    let other = live.board(json!([{"op":"create_topic","title":"Other"}]));
+    let other = other["results"][0]["topic_id"].as_str().unwrap();
+    let salmon = live.fact(&id, 1, "40 trays", "Salmon ordered");
+    for (topic, text) in [
+        (id.as_str(), "Who brings the rice?"),
+        (other, "who brings  the rice"),
+    ] {
+        let reply = live.board(json!([{"op":"open_question","topic_id":topic,"text":text,
+            "intent":"rice","turn_ids":[2]}]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    }
+    merge::combine(&mut live.topics, other, &id).unwrap();
+    assert_eq!(live.topic(&id).questions.len(), 1);
+    let [_, rice] = split(
+        &mut live,
+        &id,
+        [("Fish", json!([salmon])), ("Rice", json!(["q-1"]))],
+    );
+    assert_eq!(live.topic(&rice).questions[0].question_id, "q-1");
+    assert!(!rows(&live, &rice).as_array().unwrap().is_empty());
+    // The ID of the folded question still reaches it.
+    let (at, _) = question(&live.topics, "q-2").unwrap();
+    assert_eq!(topic_key(&live.topics.topics[at]), rice);
+}
+
+#[test]
+fn the_agent_sees_settled_questions_and_no_useless_recommendation() {
+    let (mut live, id, _) = plan();
+    let state = live.call(spec::GET_STATE, json!({"topic_id":id}));
+    let settled = state["topics"][0]["settled_questions"].as_array().unwrap();
+    let settled = settled.iter().map(|q| &q["question_id"]);
+    assert_eq!(settled.collect::<Vec<_>>(), ["q-1", "q-2"]);
+    let fact = live.topics.topics[0].related[0].clone();
+    for n in 0..board::SPLIT_FACTS {
+        let mut fact = fact.clone();
+        fact.entry_id = format!("e1-{}", 100 + n);
+        live.topics.topics[0].related.push(fact);
+    }
+    for user in [false, true] {
+        let topic = &mut live.topics.topics[0];
+        topic.fields.insert("automatic_title".into(), json!(!user));
+        let reply = live.board(json!([{"op":"create_topic","title":format!("T{user}")}]));
+        assert_eq!(reply["split_recommended"].is_null(), user);
+    }
+}
+
+#[test]
+fn a_board_with_an_undo_journal_opens_without_it() {
+    let mut saved: Value = serde_json::from_str(LEGACY_MERGE).unwrap();
+    // A chained merge, a rename and the links of later versions.
+    let mut first = saved["memory"]["merges"][0].clone();
+    first["from"] = json!("z");
+    first["to"] = json!("a");
+    first["source"] = json!({"title":"Zero","status":"open"});
+    let journal = saved["memory"]["merges"].as_array_mut().unwrap();
+    journal[0]["previous_title"] = json!("Before");
+    journal[0]["new_title"] = json!("B");
+    journal[0]["traced"] = json!(true);
+    journal[0]["shared"] = json!([[1, {"entry_id":"e3-0"}]]);
+    journal.insert(0, first);
+    journal.push(json!("damaged"));
+    let rows = saved["topics"][0]["timeline"].as_array_mut().unwrap();
+    rows[1]["merged_from"] = json!([["a", 0, false]]);
+    rows[1]["revisions"] = json!(["X"]);
+    let mut twin = rows[1].clone();
+    twin["merged_from"] = json!([["a", 1, true]]);
+    twin["revisions"] = json!(["Y"]);
+    rows.insert(2, twin);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("topics.json"), saved.to_string()).unwrap();
+    let mut live = Live::new(LECTURE);
+    live.topics = crate::store::topics(dir.path()).unwrap();
+    merge::retire_journal(&mut live.topics);
+    let text = json!(live.topics).to_string();
+    for old in ["\"merges\"", "merged_from", "traced", "shared", "Opening"] {
+        assert!(!text.contains(old), "{old}");
+    }
+    assert_eq!(
+        texts(&live, "b"),
+        ["Opened in 1921", "Ben read 1923", "No date yet"]
+    );
+    let rows = live.topic("b").fields["timeline"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["revisions"], json!(["X", "Y"]));
+    // Old IDs and titles still lead to the topic.
+    for id in ["a", "z"] {
+        assert_eq!(merge::canonical(&live.topics, id), "b");
+    }
+    for title in ["a", "zero", "before"] {
+        let id = merge::alias(&live.topics.memory, title);
+        assert_eq!(id.as_deref(), Some("b"), "{title}");
+    }
+    // Opening it again changes nothing.
+    let before = json!(live.topics);
+    reopen(&mut live);
+    merge::retire_journal(&mut live.topics);
+    assert_eq!(json!(live.topics), before);
+    let [opened, _] = split(
+        &mut live,
+        "b",
+        [
+            ("Opening", json!(["e3-0", "e1-2"])),
+            ("Ben", json!(["e4-1"])),
+        ],
+    );
+    assert_eq!(live.topic(&opened).related.len(), 2);
+    // Damaged or unexpected values never stop a meeting from opening.
+    for memory in [
+        json!(null),
+        json!([]),
+        json!("x"),
+        json!({"merges":7}),
+        json!({"merges":[{}]}),
+    ] {
+        let mut board: MeetingTopics =
+            serde_json::from_value(json!({"topics":[],"memory":memory})).unwrap();
+        merge::retire_journal(&mut board);
+    }
+}

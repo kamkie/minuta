@@ -78,11 +78,13 @@ Topics keep their insertion order across status changes and private follow-ups. 
 
 ### Combine topics
 
-Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. **Undo merge** reverses the latest merge and keeps subsequent updates.
+Expand a topic and choose **Merge into…**, then choose the topic whose title you want to keep. You can also ask to combine two topics in Questions. **Review merge** shows the direction and the history counts. **Merge** groups their evidence, tasks, open questions and private threads. A merge is permanent.
 
-With **Hold for command** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. If Koszt is new, Minuta renames the first topic as part of the merge. **Undo merge** restores one source at a time. You can also ask Minuta to mark a topic covered, defer it, reopen it or undo the last merge. The command model receives the current topic IDs, titles and status.
+With **Hold for command** or a selected turn’s **Actions → Run as command**, say “Merge Audio cost and Thinking cost into Koszt” to move both into the existing Koszt topic immediately. If Koszt is new, Minuta renames the first topic as part of the merge. You can also ask Minuta to mark a topic covered, defer it or reopen it. The command model receives the current topic IDs, titles and status.
 
-A completed topic merge retires suggestions targeting the merged topics. Without a title, Minuta combines the titles of the source and destination. Undo restores the previous title. Expired hints are labeled separately from outstanding questions.
+A completed topic merge retires suggestions targeting the merged topics. Without a title, Minuta combines the titles of the source and destination. Private threads and hints follow the merged topic. Expired hints are labeled separately from outstanding questions.
+
+When a topic grows to cover separate subjects, the model can split it. The new topics take over its notes, questions, tasks and evidence, and the old topic disappears. Topics you added are only split when you ask for it.
 
 ## Ask a question
 
@@ -116,7 +118,7 @@ Say “Zanotuj, że test trwał 30 sekund” or “Note that the test took 30 se
 
 Before recording, switch on **Voice commands when muted in Teams** in **Models and account**. Use **Test Teams** to check the microphone indicator. Keep one desktop call visible, mute in Teams and wait for **Teams muted** before speaking. Hardware mute can cut off Minuta's microphone too. Teams speaker names and the transcript pane are optional.
 
-Ask Minuta a question, request a hint, dictate a personal note or ask it to add a topic. You can also address Minuta directly to merge, cover, defer or reopen topics, or undo a merge. The model receives the current topic IDs, titles and status. For example, say “Minuta, add a topic about the migration deadline.” Answers appear in Questions. The live analysis model classifies muted speech when analysis is enabled, which may incur API charges. This separate check also runs with Astra Agent, in every audio mode. Muted audio and muted speech that is not a command stay out of the Codex thread. A recognized command is carried out like a typed one, so its text can reach the thread and its saved history as a question, hint request, topic or personal note.
+Ask Minuta a question, request a hint, dictate a personal note or ask it to add a topic. You can also address Minuta directly to merge, cover, defer or reopen topics. The model receives the current topic IDs, titles and status. For example, say “Minuta, add a topic about the migration deadline.” Answers appear in Questions. The live analysis model classifies muted speech when analysis is enabled, which may incur API charges. This separate check also runs with Astra Agent, in every audio mode. Muted audio and muted speech that is not a command stay out of the Codex thread. A recognized command is carried out like a typed one, so its text can reach the thread and its saved history as a question, hint request, topic or personal note.
 
 **Me** is ordinary microphone speech. **Me (muted)** marks speech captured entirely during confirmed mute. **Me → Minuta** marks a recognized command. Both remain in the recording, transcript and Markdown export. Other participants did not hear them. Click a microphone label to correct it without running a command.
 

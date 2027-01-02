@@ -1953,7 +1953,7 @@ impl Desktop {
                 let id = q
                     .topic_id
                     .as_deref()
-                    .map(|id| merge::canonical(&self.topics, id))
+                    .map(|id| merge::successor(&self.topics, id))
                     .filter(|id| {
                         self.topics
                             .topics

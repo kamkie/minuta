@@ -579,8 +579,14 @@ impl Engine {
         let results = self.batch(args, self.board.rev, |engine, base, mut op: Value| {
             refs.resolve(&mut op, &current)?;
             engine.anchor_answer(m, &mut op, "answer_turn_id", "answer_quote");
-            let name = op["ref"].as_str().map(str::to_owned);
-            if let Some(name) = &name {
+            // A split names each of its new topics.
+            let single = std::slice::from_ref(&op);
+            let named = op["topics"].as_array().map_or(single, Vec::as_slice);
+            let names = named
+                .iter()
+                .map(|item| item["ref"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            for name in names.iter().flatten() {
                 refs.reserve(name, &current)?;
             }
             let adds = op["op"] == "add_fact";
@@ -589,9 +595,9 @@ impl Engine {
             let summarizes = op.summarizes();
             // A later check can fail after an earlier field was staged.
             let mut next = current.clone();
-            let mut undo = None;
+            let mut effects = board::Effects::default();
             let mut result =
-                board::apply(m, &mut next, &turns, &engine.board, base, op, &mut undo)?;
+                board::apply(m, &mut next, &turns, &engine.board, base, op, &mut effects)?;
             tasks::sync_follow_ups(&mut next);
             // Equal wording or a shared intent can change or displace an
             // existing item that the operation did not name.
@@ -609,7 +615,8 @@ impl Engine {
                     engine.board.fresh(key, base)?;
                 }
             }
-            out.undo_status.extend(undo);
+            out.undo_status.extend(effects.undo);
+            refs.follow(&effects.moved);
             if adds {
                 replaced.extend(conversation::replaced_facts(&current.topics, &next.topics));
             }
@@ -620,14 +627,25 @@ impl Engine {
             {
                 rewritten.insert(id.to_owned());
             }
-            if let Some(name) = name {
-                let id = |key: &str| result[key].as_str();
+            let single = result["topics"].is_null();
+            for (n, name) in names.into_iter().enumerate() {
+                let item = if single {
+                    &mut result
+                } else {
+                    &mut result["topics"][n]
+                };
+                let id = |key: &str| item[key].as_str();
+                // A summary written with a split already knows this batch.
+                if !single && let Some(id) = id("topic_id") {
+                    rewritten.insert(id.to_owned());
+                }
+                let Some(name) = name else { continue };
                 if let (Some(topic), Some(entry)) = (id("topic_id"), id("entry_id")) {
                     refs.name_fact(&name, topic, entry);
                 } else if let Some(id) = id("question_id").or(id("topic_id")) {
                     refs.name(&name, id);
                 }
-                result["ref"] = json!(name);
+                item["ref"] = json!(name);
             }
             Ok(result)
         });
@@ -673,25 +691,7 @@ impl Engine {
         }
         if accepted(&results) > 0 {
             *m.topics = current;
-            // Cards follow their topic across a merge.
-            for h in m.hints.iter_mut() {
-                let row = h
-                    .record
-                    .and_then(|i| opportunities::history(m.topics).get(i));
-                let id = match row {
-                    Some(row) => {
-                        if row["completed_merge"] == true {
-                            h.hidden = true;
-                            h.pinned = false;
-                        }
-                        row["id"].as_str().map(str::to_owned)
-                    }
-                    None => Some(merge::canonical(m.topics, &h.topic).to_owned()),
-                };
-                if let Some(id) = id {
-                    h.topic = id;
-                }
-            }
+            m.hints.iter_mut().for_each(|h| h.follow(m.topics));
             out.board = true;
             self.observe(m);
         }
@@ -703,7 +703,7 @@ impl Engine {
             .iter()
             .map(|t| {
                 let count = board::fact_count(t);
-                if count > board::SPLIT_FACTS {
+                if count > board::SPLIT_FACTS && board::splittable(t) {
                     large.push(topic_key(t));
                 }
                 json!({"topic_id":topic_key(t),"fact_count":count})
@@ -712,7 +712,7 @@ impl Engine {
         if !large.is_empty() {
             reply["split_recommended"] = json!(large);
             reply["notice"] = json!(format!(
-                "These topics hold more than {} facts. Consider split_topic.",
+                "These topics hold more than {} facts. If one covers separate subjects, replace it with split_topic.",
                 board::SPLIT_FACTS
             ));
         }
@@ -909,6 +909,12 @@ impl Engine {
                                 json!({"entry_id":h.entry_id,"kind":h.kind,"text":h.text,
                                     "turn_id":h.turn_id,"owner":h.owner,"deadline":h.deadline})
                             })
+                            .collect();
+                        row["settled_questions"] = t
+                            .questions
+                            .iter()
+                            .filter(|q| !q.pending())
+                            .map(|q| json!({"question_id":q.question_id,"text":q.text,"state":q.state}))
                             .collect();
                     }
                     row

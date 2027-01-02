@@ -73,7 +73,6 @@ pub(super) enum UiAction {
     UseTurn(talk::UseTurn),
     Merge(String, String),
     ApplyMerge,
-    UndoMerge,
     DeclineMerge,
     RetryAudio,
     RetryAstra,
@@ -275,7 +274,6 @@ pub(super) enum VoiceAction {
     AddAction,
     DismissHints,
     MergeTopics,
-    UndoMerge,
     CoverTopic,
     DeferTopic,
     ReopenTopic,
@@ -451,7 +449,6 @@ impl Desktop {
                 self.spoken_question(intent.text, self.fresh_voice_question(cx), w, cx)
             }
             VoiceAction::MergeTopics
-            | VoiceAction::UndoMerge
             | VoiceAction::CoverTopic
             | VoiceAction::DeferTopic
             | VoiceAction::ReopenTopic => self.topic_command(intent, w, cx),
@@ -969,7 +966,7 @@ impl Desktop {
                     v.summary = saved.document.summary;
                     v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     board::import_notes(&mut v.topics, &v.turns, &v.transcript, &m.manual);
-                    merge::link_shared(&mut v.topics);
+                    merge::retire_journal(&mut v.topics);
                     v.select_saved_notes(cx);
                     v.saved_transcript();
                     if !v.lines.is_empty() {
