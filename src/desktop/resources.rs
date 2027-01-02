@@ -127,7 +127,7 @@ pub(super) fn lag_label(seconds: u64, pending: Option<usize>) -> String {
     }
 }
 
-/// The short form for a pill: "Topics: 22s · 3t".
+/// The short form for a pill: "Topics: 22s · 3 pending".
 pub(super) fn lane_label(name: &str, seconds: u64, turns: Option<usize>) -> String {
     let lang = crate::i18n::current();
     if seconds == 0 && turns.unwrap_or_default() == 0 {
@@ -136,7 +136,11 @@ pub(super) fn lane_label(name: &str, seconds: u64, turns: Option<usize>) -> Stri
     let time = minutes(seconds);
     match turns {
         None => format!("{name}: {time}"),
-        Some(n) => localized_format!(lang, "{name}: {time} · {n}t", "{name}: {time} · {n} wyp."),
+        Some(n) => localized_format!(
+            lang,
+            "{name}: {time} · {n} pending",
+            "{name}: {time} · {n} oczek."
+        ),
     }
 }
 

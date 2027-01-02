@@ -136,6 +136,8 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Button {
         let label = title.into();
+        // Live notes stay readable while Stop saves them.
+        let enabled = enabled && !(self.session.stopping && id.edits_notes());
         Button::new(format!("{scope}{id:?}"))
             .ghost()
             .small()
@@ -189,6 +191,7 @@ impl Desktop {
             .on_change(cx.listener(move |v, _, w, cx| v.click(id.clone(), w, cx)))
     }
     pub(super) fn field(&self, id: &'static str, label: &'static str) -> Div {
+        let saving = self.session.stopping && matches!(id, "goal" | "goal_suggestion" | "topic");
         column()
             .gap_1p5()
             .flex_shrink_0()
@@ -197,13 +200,13 @@ impl Desktop {
             })
             .child(if let Some(e) = self.areas.get(id) {
                 Textarea::new(e)
-                    .readonly(self.recording && id == "context")
+                    .readonly(self.recording && id == "context" || saving)
                     .into_any_element()
             } else {
                 Input::new(&self.fields[id])
                     .id(id)
                     .aria_label(label)
-                    .readonly(self.recording && id == "pair")
+                    .readonly(self.recording && id == "pair" || saving)
                     .into_any_element()
             })
     }

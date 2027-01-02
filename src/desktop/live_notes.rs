@@ -406,9 +406,8 @@ impl Desktop {
                 c.popover
             })
             .child(header.id("live-notes").test_support());
-        if self.session.stopping {
-            return panel;
-        }
+        // The meeting no longer takes changes while Stop saves it.
+        let editable = !self.session.stopping;
         let mut body = column().id("notes-body").test_support().gap_1p5();
         body = body.child(self.note_section(
             NotesSection::Goal,
@@ -440,11 +439,12 @@ impl Desktop {
                 cx,
             )
             .when(
-                self.analysis_enabled() && !self.paused && !state.personal_closed,
+                editable && self.analysis_enabled() && !self.paused && !state.personal_closed,
                 |h| h.child(self.talk_button(talk::Destination::Note, cx)),
             )
             .when(
-                !state.personal_closed
+                editable
+                    && !state.personal_closed
                     && !self.ui.add_topic
                     && !self.areas["manual"].read(cx).selected_range().is_empty(),
                 |h| {
@@ -472,6 +472,7 @@ impl Desktop {
                     .child(
                         Textarea::new(&self.areas["manual"])
                             .aria_label(t("My notes"))
+                            .readonly(!editable)
                             .h(px(84.)),
                     )
                     .child(self.chosen()),
@@ -485,10 +486,10 @@ impl Desktop {
                 state.topics_closed,
                 cx,
             )
-            .when(!self.ui.add_topic, |d| {
+            .when(editable && !self.ui.add_topic, |d| {
                 d.child(self.button(A::AddToggle, t("＋ Add topic"), cx).secondary())
             });
-        if ai {
+        if ai && editable {
             topics = topics.child(self.button(A::Summary, t("Refresh"), cx).secondary());
         }
         body = body.child(topics);

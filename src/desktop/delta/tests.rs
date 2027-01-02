@@ -33,6 +33,8 @@ const NOTE: &str = "## TL;DR\n\nThe salmon is ordered.\n\n<!-- minuta:note -->\n
 pub(in crate::desktop) struct Peer {
     pub(in crate::desktop) stream: BufReader<DuplexStream>,
     pub(in crate::desktop) calls: u64,
+    /// The thread this script answers on.
+    pub(in crate::desktop) thread: &'static str,
 }
 
 impl Peer {
@@ -138,14 +140,14 @@ impl Peer {
                 "cachedInputTokens":cached,"outputTokens":output,"reasoningOutputTokens":0})
         };
         self.send(json!({"method":"thread/tokenUsage/updated","params":{
-            "threadId":"a","turnId":turn,"tokenUsage":{"total":count(total),"last":count(last)}
+            "threadId":self.thread,"turnId":turn,"tokenUsage":{"total":count(total),"last":count(last)}
         }}))
         .await;
     }
 
     pub(in crate::desktop) async fn finish(&mut self, turn: &str, status: &str) {
         self.send(json!({"method":"turn/completed","params":{
-            "threadId":"a","turn":{"id":turn,"status":status,"error":null}
+            "threadId":self.thread,"turn":{"id":turn,"status":status,"error":null}
         }}))
         .await;
     }
@@ -158,6 +160,7 @@ pub(super) fn attach(listener: &Listener) -> (impl Future<Output = ()> + Send + 
     let peer = Peer {
         stream: BufReader::new(server),
         calls: 0,
+        thread: "a",
     };
     let connect = async move {
         listener

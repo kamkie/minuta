@@ -4,12 +4,11 @@ use super::*;
 const CLIP: usize = 96_044;
 
 #[gpui_kit::test]
-fn voice_renewal_timeout_keeps_the_scheduled_process_restart(cx: &mut gpui_kit::TestAppContext) {
+fn voice_command_starts_the_replacement_of_a_stalled_thread(cx: &mut gpui_kit::TestAppContext) {
     use crate::desktop::talk::{Destination, Spoken};
     let (Recording { f, dir, context }, agent) =
         record_with_persistence(cx, AgentAudio::Single, false);
     capture(&dir);
-    agent.set_audio_budget(2 * CLIP);
     let mut server = attach(&f, &agent, context.path());
     let (client, stream) = duplex(1 << 20);
     let mut next = peer(stream);
@@ -19,22 +18,15 @@ fn voice_renewal_timeout_keeps_the_scheduled_process_restart(cx: &mut gpui_kit::
         server.miss_deadline("first", 100).await;
         server.speech("second", &[2]).await;
         server.miss_deadline("second", 200).await;
-        server.renew(false).await;
-        let p = server
-            .respond("turn/start", json!({"turn":{"id":"voice"}}))
-            .await;
-        assert_eq!(p["threadId"], "b");
-        assert_eq!(p["input"][1]["type"], "audio");
-        assert!(message(&p).contains("Recheck the folder instructions"));
-        tokio::time::pause();
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(46)).await;
-        tokio::time::resume();
-        let p = server.respond("turn/interrupt", json!({})).await;
-        assert_eq!(p["turnId"], "voice");
-        server.complete_on_b("voice", None).await;
+        // The command doesn't wait for another deadline on the same thread.
         assert!(server.receive().await.is_none());
         next.temporary_or_resume(false).await;
+        let p = next
+            .respond("turn/start", json!({"turn":{"id":"voice"}}))
+            .await;
+        assert_eq!(p["input"][1]["type"], "audio");
+        assert!(message(&p).contains("Recheck the folder instructions"));
+        next.miss_deadline("voice", 50).await;
         let retry = next.speech("retry", &[1, 2]).await;
         assert!(!message(&retry).contains("Private command"));
         next.answer("retry", &update(json!({"note_ops":complete_note()})), 100)
@@ -67,15 +59,6 @@ fn voice_renewal_timeout_keeps_the_scheduled_process_restart(cx: &mut gpui_kit::
     assert_eq!(f.rt.block_on(agent.reconnections()), 1);
     assert_eq!(agent.listened(), [1, 2].into());
     assert!(!agent.delayed());
-    assert!(
-        agent
-            .replay_events()
-            .iter()
-            .any(|(_, e)| e["event"] == "rotated"
-                && e["task"] == "voice"
-                && e["audio_bytes"] == 2 * CLIP
-                && e["next_bytes"] == 48_044)
-    );
     end(&f, cx, agent);
     f.rt.block_on(script).unwrap();
 }
@@ -260,6 +243,14 @@ impl Peer {
             .await;
     }
 
+    /// Renew a thread that stays in Codex.
+    async fn renew_saved(&mut self) {
+        let p = self.respond("thread/unsubscribe", json!({})).await;
+        assert_eq!(p["threadId"], self.thread);
+        self.thread = "b";
+        self.persist().await;
+    }
+
     async fn renew(&mut self, editor: bool) {
         let p = self.respond("thread/unsubscribe", json!({})).await;
         assert_eq!(p["threadId"], "a");
@@ -286,6 +277,7 @@ impl Peer {
             response["instructionSources"] = json!([]);
             assert!(req["params"]["dynamicTools"].is_array());
         }
+        self.thread = "b";
         self.send(json!({"id":req["id"],"result":response})).await;
         if !editor {
             self.respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
@@ -376,30 +368,25 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
                 released.send(()).unwrap();
                 wait.await.unwrap();
                 server.successor(false).await;
-            } else if !saved {
+            } else if saved {
+                server.renew_saved().await;
+            } else {
                 server.renew(false).await;
             }
             let ids: &[u64] = if action == "timeout" { &[2, 3] } else { &[3] };
             let p = server.speech("last", ids).await;
-            assert_eq!(p["threadId"], if saved { "a" } else { "b" });
             assert!(state(&p)["review_clips"].is_null());
-            assert_eq!(message(&p).contains("Meeting background"), !saved);
+            assert!(message(&p).contains("Meeting background"));
             assert_eq!(
                 message(&p).contains("Recheck the folder instructions"),
-                !saved && action != "no_folder"
+                action != "no_folder"
             );
-            assert_eq!(message(&p).contains("40 trays of salmn"), !saved);
-            if !saved {
-                assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
-            }
+            assert!(message(&p).contains("40 trays of salmn"));
+            assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
             let reply = update(json!({"note_ops":complete_note(),"transcript_ops":[{
                 "op":"correct","turn_id":3,"heard":"Friday","likely":"Monday",
                 "reason":"audio","confidence":0.99,"vocabulary":null}]}));
-            if saved {
-                server.answer("last", &reply, 300).await;
-            } else {
-                server.complete_on_b("last", Some(reply)).await;
-            }
+            server.answer("last", &reply, 300).await;
             if stopping && let Some(req) = server.receive().await {
                 assert_eq!(req["method"], "turn/start");
                 assert!(clips(&req["params"]).is_empty());
@@ -458,29 +445,32 @@ fn renews_only_for_new_audio_and_reseeds_at_stop(cx: &mut gpui_kit::TestAppConte
         assert_eq!(f.rt.block_on(agent.reconnections()), 0);
         assert_eq!(
             agent.thread().map(|(t, _)| t.id),
-            saved.then(|| "a".to_string())
+            saved.then(|| "b".to_string())
+        );
+        // Open in Codex follows the meeting to the new thread.
+        assert_eq!(
+            store::read(&dir).unwrap().codex_thread_id.as_deref(),
+            saved.then_some("b")
         );
         let events = agent.replay_events();
         let rotations = events
             .iter()
             .filter(|(_, e)| e["event"] == "rotated")
             .collect::<Vec<_>>();
-        assert_eq!(rotations.len(), usize::from(!saved));
-        if !saved {
-            let event = &rotations[0].1;
-            assert_eq!(
-                event["reason"],
-                if action == "normal" {
-                    "audio_budget"
-                } else {
-                    "audio_hard_limit"
-                }
-            );
-            assert_eq!(event["audio_bytes"], 2 * CLIP);
-            assert_eq!(event["next_bytes"], CLIP);
-            assert_eq!(event["previous_thread"], "a");
-            assert_eq!(event["thread"], "b");
-        }
+        assert_eq!(rotations.len(), 1);
+        let event = &rotations[0].1;
+        assert_eq!(
+            event["reason"],
+            if action == "normal" {
+                "audio_budget"
+            } else {
+                "audio_hard_limit"
+            }
+        );
+        assert_eq!(event["audio_bytes"], 2 * CLIP);
+        assert_eq!(event["next_bytes"], CLIP);
+        assert_eq!(event["previous_thread"], "a");
+        assert_eq!(event["thread"], "b");
         if stopping {
             let doc = store::document(&dir).unwrap();
             assert!(doc.transcript.contains("Monday"), "{}", doc.transcript);

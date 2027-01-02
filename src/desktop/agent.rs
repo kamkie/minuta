@@ -849,6 +849,21 @@ impl Desktop {
         );
     }
 
+    /// Why live updates fall behind after repeated timeouts.
+    pub(super) fn live_delay(&self) -> Option<&'static str> {
+        let agent = self.agent()?;
+        if agent.exhausted() {
+            Some(tr(
+                "Live updates paused · Refresh to retry",
+                "Aktualizacje na żywo wstrzymane · Odśwież, aby ponowić",
+            ))
+        } else {
+            agent
+                .delayed()
+                .then(|| tr("Live updates delayed", "Opóźnione aktualizacje na żywo"))
+        }
+    }
+
     /// What the agent does now, or None between turns.
     pub(super) fn agent_activity(&self) -> Option<String> {
         let agent = self.agent()?;

@@ -80,11 +80,73 @@ pub fn speech(text: &str, turns: &[crate::store::TranscriptTurn]) -> String {
 
 /// Time the public lines after matching the draft. The archive can recover
 /// spans at Stop without changing which lines the draft already covered.
-pub fn timed_speech(text: &str, turns: &[crate::store::TranscriptTurn], mut skip: usize) -> String {
+pub fn timed_speech(text: &str, turns: &[crate::store::TranscriptTurn], skip: usize) -> String {
+    timed_lines(text, turns, skip, |_| true)
+}
+
+/// Time the public lines the note hasn't taken into account. Captions count by
+/// ID, because corrections and speaker names can still change their wording.
+pub fn unnoted_speech(
+    text: &str,
+    turns: &[crate::store::TranscriptTurn],
+    noted: &std::collections::BTreeSet<u64>,
+) -> String {
+    timed_lines(text, turns, 0, |id| !noted.contains(&id))
+}
+
+/// Keep the accepted note when its final update failed. The warning stays at
+/// the top, and only captions missing from the note follow the details.
+pub fn interrupted(note: &str, assistant: &str, error: &str, remaining: &str) -> String {
+    use crate::store::{DETAIL_MARKER, NOTE_MARKER};
+    let mut note = note.to_owned();
+    let title = take_title(&mut note);
+    let (overview, details) = note
+        .split_once(DETAIL_MARKER)
+        .map_or((note.trim(), ""), |(a, b)| (a.trim(), b.trim()));
+    let layered = overview.contains(NOTE_MARKER) || overview.starts_with("## TL;DR");
+    let (short, body) = if layered {
+        crate::store::note_layers(overview)
+    } else {
+        ("", overview)
+    };
+    let short = if short.is_empty() { "## TL;DR" } else { short };
+    let warning = localized_format!(
+        crate::i18n::current(),
+        "**{assistant} interrupted.** This note may miss the latest part of the meeting.",
+        "**Przerwano {assistant}.** W notatce może brakować ostatniej części spotkania."
+    );
+    let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parts = vec![
+        short.to_owned(),
+        format!("> {warning} {error}").trim_end().to_owned(),
+        NOTE_MARKER.to_owned(),
+        body.to_owned(),
+    ];
+    if !details.is_empty() || !remaining.trim().is_empty() {
+        parts.extend([DETAIL_MARKER.to_owned(), details.to_owned()]);
+    }
+    if !remaining.trim().is_empty() {
+        let heading = crate::i18n::tr("Remaining transcript", "Pozostały zapis");
+        parts.push(format!("### {heading}\n\n{}", remaining.trim()));
+    }
+    parts.retain(|part| !part.is_empty());
+    let text = parts.join("\n\n");
+    match title {
+        Some(title) => format!("TITLE: {title}\n{text}"),
+        None => text,
+    }
+}
+
+fn timed_lines(
+    text: &str,
+    turns: &[crate::store::TranscriptTurn],
+    mut skip: usize,
+    wanted: impl Fn(u64) -> bool,
+) -> String {
     let mut lines = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let row = turns.get(i);
-        if crate::live::muted_line(line) || row.is_some_and(|r| r.hidden()) {
+        if crate::live::muted_line(line) || row.is_some_and(|r| r.hidden() || !wanted(r.turn_id)) {
             continue;
         }
         let dialogue = row.map(|r| r.parts(line)).unwrap_or_default();
@@ -1557,6 +1619,55 @@ pub async fn ask(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interrupted_note_keeps_three_layers_and_only_missing_captions() {
+        use super::{interrupted, take_title, unnoted_speech};
+        use crate::store::{DETAIL_MARKER, NOTE_MARKER, TranscriptTurn, note_layers, note_parts};
+        let text = "[00:01] Ada · Rice\n[00:05] Ben · Salmon\n[00:09] Ada · Plates";
+        let turns = TranscriptTurn::legacy(text);
+        let noted = [turns[0].turn_id, turns[2].turn_id].into();
+        let rest = unnoted_speech(text, &turns, &noted);
+        assert!(
+            rest.contains("Salmon") && rest.lines().count() == 1,
+            "{rest}"
+        );
+
+        let full = format!(
+            "TITLE: Party\n## TL;DR\n\nRice ordered.\n\n{NOTE_MARKER}\n\n### Food\n\nRice.\n\n{DETAIL_MARKER}\n\n### Evidence\n\n00:01 · Ada"
+        );
+        let mut saved = interrupted(&full, "Astra Agent", "Codex timed\nout.", &rest);
+        assert_eq!(take_title(&mut saved).as_deref(), Some("Party"));
+        let (overview, details) = note_parts(&saved);
+        let (tldr, note) = note_layers(overview);
+        assert_eq!(
+            tldr,
+            "## TL;DR\n\nRice ordered.\n\n> **Astra Agent interrupted.** This note may miss the latest part of the meeting. Codex timed out."
+        );
+        assert_eq!(note, "### Food\n\nRice.");
+        assert!(details.starts_with("### Evidence\n\n00:01 · Ada\n\n### Remaining transcript"));
+        assert!(details.ends_with(rest.trim()));
+
+        // A note with missing layers, or none at all, still gets a valid shape.
+        for (draft, body) in [
+            ("", ""),
+            ("Rice is ordered.", "Rice is ordered."),
+            ("## TL;DR\n\nRice.", ""),
+            (
+                "## TL;DR\n\nRice.\n\n### Food\n\nSalmon.",
+                "### Food\n\nSalmon.",
+            ),
+        ] {
+            let saved = interrupted(draft, "Astra Live", "Offline.", &rest);
+            let (overview, details) = note_parts(&saved);
+            let (tldr, note) = note_layers(overview);
+            assert!(tldr.starts_with("## TL;DR") && tldr.contains("> **Astra Live interrupted.**"));
+            assert_eq!(note, body, "{saved}");
+            assert!(details.starts_with("### Remaining transcript"), "{saved}");
+        }
+        let covered = interrupted(&full, "Astra Agent", "Offline.", "");
+        assert!(!covered.contains("Remaining transcript"));
+    }
+
     #[test]
     fn draft_reuses_only_unchanged_complete_public_turns() {
         use super::{Draft, speech};

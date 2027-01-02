@@ -1001,7 +1001,7 @@ fn every_background_session_reports_its_own_lag(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert_eq!(w.find("analysis-lag").label(), Some("Topics: Caught up"));
-        assert_eq!(w.find("notes-lag").label(), Some("Notes: 40s · 2t"));
+        assert_eq!(w.find("notes-lag").label(), Some("Notes: 40s · 2 pending"));
         assert!(w.find_all("audio-lag").is_empty());
         assert!(w.find_all("repair-lag").is_empty());
 
@@ -1045,7 +1045,10 @@ fn every_background_session_reports_its_own_lag(cx: &mut TestAppContext) {
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find("notes-lag").label(), Some("Notatki: 40 s · 2 wyp."));
+        assert_eq!(
+            w.find("notes-lag").label(),
+            Some("Notatki: 40 s · 2 oczek.")
+        );
         assert!(w.find_all("analysis-lag").is_empty());
         assert!(w.find_all("audio-lag").is_empty());
         crate::i18n::set_ui_language("en");
@@ -1094,7 +1097,7 @@ fn text_drafts_have_a_lane_with_a_slow_schedule(cx: &mut TestAppContext) {
             v.meter["ms"] = json!(200_000);
             let lanes = v.lanes(cx);
             let draft = *lanes.iter().find(|l| l.id == "draft-lag").unwrap();
-            assert_eq!(draft.label(), "Draft: 3m 10s · 1t");
+            assert_eq!(draft.label(), "Draft: 3m 10s · 1 pending");
             // Waiting for the next scheduled draft is not a problem yet.
             assert_eq!(draft.late(), 0);
             v.meter["ms"] = json!(370_000);

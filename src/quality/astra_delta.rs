@@ -69,6 +69,54 @@ fn hard_limit(budget: usize) -> usize {
     budget + budget / 12
 }
 
+// A request above LONG_CONTEXT_INPUT costs more for all of its tokens, and
+// Codex then compacts on every turn. Leave room below it for a full batch of
+// clips and the files a turn can read. Priority work can go up to the hard
+// limit.
+const CONTEXT_BUDGET: u64 = 200_000;
+const CONTEXT_HARD_LIMIT: u64 = 235_000;
+const _: () = assert!(CONTEXT_HARD_LIMIT < crate::pricing::LONG_CONTEXT_INPUT);
+// The background of a very long meeting can fill a new thread on its own.
+// Renew only after real growth, or every turn would start another thread.
+const CONTEXT_GROWTH: u64 = 50_000;
+
+fn context_reason(context: u64, seed: u64, priority: bool) -> Option<&'static str> {
+    let least = seed.saturating_add(CONTEXT_GROWTH);
+    if context > CONTEXT_HARD_LIMIT.max(least) {
+        Some("context_hard_limit")
+    } else if context > CONTEXT_BUDGET.max(least) && !priority {
+        Some("context_budget")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn context_budget_stays_below_long_context_and_never_renews_on_every_turn() {
+    for (context, seed, priority, reason) in [
+        (200_000, 0, false, None),
+        (200_001, 0, false, Some("context_budget")),
+        (200_001, 0, true, None),
+        (235_000, 0, true, None),
+        (235_001, 0, true, Some("context_hard_limit")),
+        // The transcript so far already exceeds the budget.
+        (240_000, 210_000, false, None),
+        (260_001, 210_000, false, Some("context_hard_limit")),
+    ] {
+        assert_eq!(context_reason(context, seed, priority), reason, "{context}");
+    }
+}
+
+/// What a thread reads again with every request. It survives a transport that
+/// resumes the same thread.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Load {
+    audio_bytes: usize,
+    context: u64,
+    /// Tokens after the first response of a new thread.
+    seed: Option<u64>,
+}
+
 pub(super) struct Rotation {
     started: std::time::Instant,
     event: Value,
@@ -464,6 +512,12 @@ impl Shared {
         *self.note.lock().unwrap() = (title.to_owned(), text);
     }
 
+    /// The latest note the meeting accepted, if there is one. It doesn't depend
+    /// on whether the transcript changed since.
+    pub fn working_note(&self) -> Option<String> {
+        self.finished().ok()
+    }
+
     /// The finished note, with its title on the first line.
     pub(super) fn finished(&self) -> Result<String, notes::Failure> {
         let (title, text) = self.note.lock().unwrap().clone();
@@ -625,6 +679,8 @@ pub(super) struct Connection {
     compacted: bool,
     /// Tokens the thread held after its latest response.
     context: u64,
+    /// The same after the first response of a new thread.
+    seed: Option<u64>,
     unbilled: Option<Charge>,
     _cwd: Option<tempfile::TempDir>,
 }
@@ -698,6 +754,7 @@ impl Connection {
             metered: false,
             compacted: false,
             context: 0,
+            seed: None,
             unbilled: None,
             _cwd: cwd,
         }
@@ -708,18 +765,51 @@ impl Connection {
     }
 
     pub fn rotation(&self, next: usize, priority: bool, task: &str) -> Option<Rotation> {
+        let reason = rotation_reason(self.audio_bytes, next, self.shared.budget(), priority)?;
+        Some(self.renewal(reason, next, task))
+    }
+
+    /// Renew a thread whose own history has become too long.
+    pub fn context_rotation(&self, next: usize, priority: bool, task: &str) -> Option<Rotation> {
+        let reason = context_reason(self.context, self.seed.unwrap_or_default(), priority)?;
+        Some(self.renewal(reason, next, task))
+    }
+
+    /// Too much history for one more request, even without new audio.
+    pub fn oversized(&self) -> bool {
+        self.audio_bytes > self.shared.budget()
+            || context_reason(self.context, self.seed.unwrap_or_default(), false).is_some()
+    }
+
+    pub fn load(&self) -> Load {
+        Load {
+            audio_bytes: self.audio_bytes,
+            context: self.context,
+            seed: self.seed,
+        }
+    }
+
+    /// The transport resumed a thread that already has a history.
+    pub fn carry(&mut self, load: Load) {
+        self.audio_bytes = load.audio_bytes;
+        self.context = load.context;
+        // The first report of an older thread is no measure of its seed.
+        self.seed = Some(load.seed.unwrap_or_default());
+    }
+
+    fn renewal(&self, reason: &'static str, next: usize, task: &str) -> Rotation {
         let budget = self.shared.budget();
-        let reason = rotation_reason(self.audio_bytes, next, budget, priority)?;
         let mut event = json!({"kind":"astra_agent_rotation","event":"rotated","task":task,
             "reason":reason,"audio_bytes":self.audio_bytes,"next_bytes":next,
-            "budget_bytes":budget,"hard_bytes":hard_limit(budget)});
+            "budget_bytes":budget,"hard_bytes":hard_limit(budget),
+            "context_tokens":self.context,"context_budget":CONTEXT_BUDGET});
         if cfg!(test) {
             event["previous_thread"] = json!(self.thread);
         }
-        Some(Rotation {
+        Rotation {
             started: std::time::Instant::now(),
             event,
-        })
+        }
     }
 
     // Codex acknowledges the request with {} and reports the actual tier
@@ -790,6 +880,7 @@ impl Connection {
             return;
         }
         self.context = next.input + next.output;
+        self.seed.get_or_insert(self.context);
         #[cfg(test)]
         self.shared
             .record(json!({"event":"usage","task":self.mode,"thread":self.thread,"turn":event.params["turnId"],"context":self.context,"charge":next}));

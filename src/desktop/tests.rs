@@ -3932,6 +3932,59 @@ fn live_note_layers_start_collapsed_and_open_separately(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn live_notes_stay_readable_while_stop_saves(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 1280.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            start_live_note(v, w, cx);
+            v.click(A::ToggleNotes(super::NotesSection::Personal), w, cx);
+            v.set("manual", "Call Ada", w, cx);
+            v.topics = serde_json::from_value(serde_json::json!({
+                "goal":"Plan lunch",
+                "topics":[{"title":"Food","id":"food","status":"open","manual":true}]
+            }))
+            .unwrap();
+            v.click(A::ToggleNotes(super::NotesSection::Working), w, cx);
+            v.click(A::ToggleNotes(super::NotesSection::Details), w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("AddToggle").len(), 1);
+        entity.update(cx, |v, cx| {
+            v.session.stopping = true;
+            v.busy = Some("Saving…");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        for id in [
+            "notes-body",
+            "manual-editor",
+            "working-note",
+            "working-details",
+        ] {
+            assert_eq!(w.find_all(id).len(), 1, "{id}");
+        }
+        assert_eq!(w.find_all(("topic-title", 0usize)).len(), 1);
+        for id in ["AddToggle", "Summary"] {
+            assert!(w.find_all(id).is_empty(), "{id}");
+        }
+        // Nothing on the panel changes what Stop is saving.
+        w.click("DeleteTopic(0)", cx);
+        entity.update(cx, |v, cx| {
+            v.click(A::Cover(0), w, cx);
+            assert_eq!(v.topics.topics.len(), 1);
+            let status = &v.topics.topics[0].status;
+            assert!(matches!(status, crate::store::TopicStatus::Open));
+            assert_eq!(v.get("manual", cx), "Call Ada");
+        });
+        // Folding a section is still possible.
+        w.click("ToggleNotes(Working)", cx);
+        w.render_frame(cx);
+        assert!(w.find_all("working-note").is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn live_note_uses_discussion_history_as_evidence_arrives(cx: &mut TestAppContext) {
     use serde_json::json;
     let f = Fixture::new(cx, true);

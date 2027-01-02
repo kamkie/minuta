@@ -1195,6 +1195,7 @@ async fn assist(
             serde_json::json!({"kind":"final_material","draft_used":!seed.is_empty(),"tail_bytes":doc.transcript.len()}),
         );
         if let Some(listener) = &request.extra.listener {
+            let mut interrupted = false;
             let incomplete = listener.as_agent().is_some_and(|agent| {
                 agent.recovery_pending()
                     || request
@@ -1229,19 +1230,39 @@ async fn assist(
                 {
                     Ok(note) => seed = note,
                     Err(error) => {
-                        let remaining = if seed.is_empty() {
+                        // Corrections at Stop can invalidate the draft. The
+                        // accepted note is still the best one there is.
+                        let kept = listener.session().and_then(|s| s.working_note());
+                        let agent = listener.as_agent();
+                        let remaining = if let (Some(_), Some(agent)) = (&kept, agent) {
+                            notes::unnoted_speech(
+                                &current.transcript,
+                                &current.turns,
+                                &agent.noted(),
+                            )
+                        } else if seed.is_empty() {
                             notes::timed_speech(&current.transcript, &current.turns, 0)
                         } else {
                             doc.transcript
                         };
-                        let warning = crate::i18n::tr(
-                            "Astra Live interrupted. Remaining transcript",
-                            "Przerwano Astra Live. Pozostały zapis",
+                        diagnostics::log_event(
+                            app,
+                            &id,
+                            serde_json::json!({"kind":"final_interrupted","note_kept":kept.is_some(),
+                                "remaining_bytes":remaining.len()}),
                         );
-                        seed.push_str(&format!(
-                            "\n\n## {warning}\n{}\n\n{remaining}",
-                            error.message()
-                        ));
+                        let name = if agent.is_some() {
+                            "Astra Agent"
+                        } else {
+                            "Astra Live"
+                        };
+                        seed = notes::interrupted(
+                            &kept.unwrap_or(seed),
+                            name,
+                            &error.message(),
+                            &remaining,
+                        );
+                        interrupted = true;
                     }
                 }
             }
@@ -1260,7 +1281,9 @@ async fn assist(
                     "Analiza Astry jest niepełna. Może brakować części weryfikacji nagrania lub zmian notatki. Sprawdź zapisany transkrypt.",
                 );
                 session.notify(warning.into());
-                seed.push_str(&format!("\n\n> {warning}\n"));
+                if !interrupted {
+                    seed.push_str(&format!("\n\n> {warning}\n"));
+                }
             }
             let suggested_title = notes::take_title(&mut seed);
             let _guard = app.billing.lock().unwrap();

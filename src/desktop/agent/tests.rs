@@ -22,6 +22,7 @@ use tokio::io::{BufReader, duplex, split};
 
 mod audio_budget;
 mod stale_hints;
+mod stalled;
 
 pub(super) const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmn\n\
 [00:05] Ben · Who brings the rice?\n\
@@ -32,6 +33,7 @@ fn peer(stream: tokio::io::DuplexStream) -> Peer {
     Peer {
         stream: BufReader::new(stream),
         calls: 0,
+        thread: "a",
     }
 }
 
@@ -73,12 +75,14 @@ impl Peer {
         assert_eq!(p["config"]["notify"], json!([]));
         // The thread must keep working in Codex Desktop without Minuta.
         assert!(p.get("dynamicTools").is_none(), "{p}");
-        self.send(json!({"id":request["id"],"result":started(&p["cwd"])}))
+        let mut response = started(&p["cwd"]);
+        response["thread"]["id"] = json!(self.thread);
+        self.send(json!({"id":request["id"],"result":response}))
             .await;
         self.respond("mcpServerStatus/list", json!({"data":[],"nextCursor":null}))
             .await;
         let name = self.respond("thread/name/set", json!({})).await;
-        assert_eq!(name["threadId"], "a");
+        assert_eq!(name["threadId"], self.thread);
         assert!(name["name"].as_str().unwrap().starts_with("Minuta · "));
         p
     }
@@ -86,7 +90,7 @@ impl Peer {
     /// Accept the closing message, which must not start a turn.
     async fn handover(&mut self) -> String {
         let p = self.respond("thread/inject_items", json!({})).await;
-        assert_eq!(p["threadId"], "a");
+        assert_eq!(p["threadId"], self.thread);
         assert_eq!(p["items"].as_array().unwrap().len(), 1, "{p}");
         let item = &p["items"][0];
         assert_eq!(
@@ -102,17 +106,19 @@ impl Peer {
 
     pub(super) async fn begin(&mut self, id: &str) -> Value {
         let p = self.respond("turn/start", json!({"turn":{"id":id}})).await;
-        assert_eq!(p["threadId"], "a");
+        assert_eq!(p["threadId"], self.thread);
         for item in p["input"].as_array().unwrap() {
             assert_eq!(item["type"], "text", "the saved thread received media");
         }
-        self.send(json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":id}}}))
-            .await;
+        self.send(
+            json!({"method":"turn/started","params":{"threadId":self.thread,"turn":{"id":id}}}),
+        )
+        .await;
         p
     }
 
     async fn item(&mut self, stage: &str, turn: &str, item: Value) {
-        self.send(json!({"method":format!("item/{stage}"),"params":{"threadId":"a","turnId":turn,"item":item}}))
+        self.send(json!({"method":format!("item/{stage}"),"params":{"threadId":self.thread,"turnId":turn,"item":item}}))
             .await;
     }
 
@@ -963,7 +969,10 @@ fn agent_lag_tracks_accepted_turns_and_separate_audio(cx: &mut gpui_kit::TestApp
         ]
         .map(|id| w.find(id).bounds().top());
         assert!(order.windows(2).all(|p| p[0] < p[1]), "{order:?}");
-        assert_eq!(w.find("analysis-lag").label(), Some("Agent: 35s · 3t"));
+        assert_eq!(
+            w.find("analysis-lag").label(),
+            Some("Agent: 35s · 3 pending")
+        );
         assert_eq!(w.find("audio-lag").label(), Some("Audio: 35s"));
         entity.update(cx, |v, cx| {
             v.finish_delta(&v.transcript.clone(), &v.turns.clone());
@@ -3387,6 +3396,7 @@ impl Peer {
         let p = self
             .respond("turn/start", json!({"turn":{"id":turn}}))
             .await;
+        assert_eq!(p["threadId"], self.thread);
         assert_eq!(clips(&p), ids, "{turn}");
         p
     }
@@ -3394,9 +3404,13 @@ impl Peer {
     /// Expire the actual live deadline, then race a late reply with the
     /// interrupt. Its usage still belongs to the interrupted turn.
     async fn miss_deadline(&mut self, turn: &str, total: u64) {
+        self.outlast(turn, total, 46).await;
+    }
+
+    async fn outlast(&mut self, turn: &str, total: u64, seconds: u64) {
         tokio::time::pause();
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(46)).await;
+        tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::time::resume();
         let p = self.respond("turn/interrupt", json!({})).await;
         assert_eq!(p["turnId"], turn);
@@ -3406,12 +3420,8 @@ impl Peer {
 }
 
 #[gpui_kit::test]
-fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit::TestAppContext) {
-    for (saved, adaptive, outage) in [
-        (false, true, false),
-        (true, false, false),
-        (true, true, true),
-    ] {
+fn stalled_audio_recovers_once_on_a_new_thread(cx: &mut gpui_kit::TestAppContext) {
+    for (saved, adaptive) in [(false, true), (true, false), (true, true)] {
         let (Recording { f, dir, context }, agent) =
             record_with_options(cx, AgentAudio::Single, saved, adaptive);
         capture(&dir);
@@ -3447,27 +3457,26 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             }
             old.miss_deadline("stall2", 300).await;
             assert!(old.receive().await.is_none());
-            next.temporary_or_resume(saved).await;
+            if saved {
+                // The stalled history stays behind, even in a saved thread.
+                next.thread = "b";
+                next.persist().await;
+            } else {
+                next.temporary_or_resume(false).await;
+            }
             let p = next.speech("recovery", &[2, 3]).await;
             assert!(state(&p)["review_clips"].is_null());
             assert_eq!(state(&p)["note"]["tldr"], "40 trays.");
-            assert_eq!(message(&p).contains("Meeting background"), !saved);
-            assert_eq!(message(&p).contains("40 trays of salmn"), !saved);
+            assert!(message(&p).contains("Meeting background"));
+            assert!(message(&p).contains("40 trays of salmn"));
             assert!(message(&p).contains("Who brings the rice?"));
-            if outage {
-                next.miss_deadline("recovery", 400).await;
-            } else {
-                next.answer("recovery", &reply(json!([])), 400).await;
-            }
+            next.answer("recovery", &reply(json!([])), 400).await;
             let p = next.begin("question").await;
             assert!(message(&p).contains("How many?"));
             next.answer("question", &update(json!({"answer":"40."})), 500)
                 .await;
             let p = next.speech("new", &[]).await;
             assert!(message(&p).contains("The van arrives at noon"));
-            if outage {
-                assert_eq!(state(&p)["review_clips"], json!([2, 3]));
-            }
             next.answer("new", &reply(complete_note()), 600).await;
             if saved {
                 next.respond("thread/name/set", json!({})).await;
@@ -3505,33 +3514,14 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             assert!(v.streams.contains_key("memory"));
         });
         f.until(cx, idle);
-        assert_eq!(agent.delayed(), outage);
-        if outage {
-            let now = std::time::Instant::now();
-            assert_eq!(agent.automatic_update(now), (true, true));
-            assert_eq!(
-                agent.automatic_update(now + Duration::from_secs(31)),
-                (false, true)
-            );
-        }
+        assert!(!agent.delayed());
         f.run(cx, |_, w, _| {
-            assert_eq!(
-                w.find("astra-live-progress")
-                    .label()
-                    .unwrap()
-                    .contains("Live updates delayed"),
-                outage
-            );
+            let label = w.find("astra-live-progress").label().unwrap().to_owned();
+            assert!(!label.contains("Live updates delayed"), "{label}");
         });
-        assert_eq!(agent.listened().len(), if outage { 1 } else { 3 });
+        assert_eq!(agent.listened().len(), 3);
         assert_eq!(f.rt.block_on(agent.reconnections()), 1);
         act(&f, cx, |v, w, cx| {
-            if outage {
-                for _ in 0..4 {
-                    v.automate(Duration::ZERO, w, cx);
-                    assert!(v.streams.is_empty());
-                }
-            }
             v.set("question", "How many?", w, cx);
             v.click(A::Ask, w, cx);
         });
@@ -3540,9 +3530,6 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             assert_eq!(v.questions.last().unwrap().answer.as_deref(), Some("40."));
             say(v, LATER, 60_000, cx);
             v.automate(Duration::ZERO, w, cx);
-            if outage {
-                assert!(v.streams.is_empty());
-            }
         });
         stop(&f, cx);
         f.rt.block_on(script).unwrap();
@@ -3552,7 +3539,7 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
             .filter(|(_, e)| e["event"] == "live_outcome")
             .map(|(_, e)| e["details"]["timeout_streak"].as_u64().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(outcomes, [0, 1, 2, if outage { 3 } else { 0 }, 0]);
+        assert_eq!(outcomes, [0, 1, 2, 0, 0]);
         assert!(
             events
                 .iter()
@@ -3562,7 +3549,7 @@ fn stalled_audio_reconnects_once_and_preserves_saved_followup(cx: &mut gpui_kit:
         assert_eq!(agent.listened(), [1, 2, 3].into());
         assert!(agent.covered().contains(&4));
         let meeting = store::read(&dir).unwrap();
-        assert_eq!(meeting.codex_thread_id.as_deref(), saved.then_some("a"));
+        assert_eq!(meeting.codex_thread_id.as_deref(), saved.then_some("b"));
         let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
         let (overview, details) = store::note_parts(&summary);
         let (tldr, note) = store::note_layers(overview);
@@ -3801,6 +3788,8 @@ fn stalled_audio_final_text_alone_warns_and_preserves_partial_work(
     let mut old = attach(&f, &agent, context.path());
     let (client, stream) = duplex(1 << 20);
     let mut next = peer(stream);
+    let (last_client, stream) = duplex(1 << 20);
+    let mut last = peer(stream);
     let script = f.rt.spawn(async move {
         old.temporary_or_resume(false).await;
         old.speech("first", &[1]).await;
@@ -3820,15 +3809,20 @@ fn stalled_audio_final_text_alone_warns_and_preserves_partial_work(
         )
         .await;
         next.miss_deadline("drain", 100).await;
-        let p = next.begin("final").await;
+        assert!(next.receive().await.is_none());
+        // One timeout at Stop is enough to finish from text on a new thread.
+        last.temporary_or_resume(false).await;
+        let p = last.begin("final").await;
         assert_eq!(p["effort"], "medium");
         assert!(message(&p).contains("Live updates stalled"));
+        assert!(message(&p).contains("Meeting background"));
         assert!(state(&p)["review_clips"].is_null());
-        next.answer("final", &update(json!({})), 200).await;
-        assert!(next.receive().await.is_none());
+        last.answer("final", &update(json!({})), 200).await;
+        assert!(last.receive().await.is_none());
     });
     spin(&f);
     f.rt.block_on(agent.replace_on_reconnect(client));
+    f.rt.block_on(agent.replace_on_reconnect(last_client));
     for count in 1..=3 {
         act(&f, cx, |v, _, cx| reveal(v, count, cx));
         update_now(&f, cx);
@@ -4346,10 +4340,7 @@ fn stalled_audio_skip_defers_large_review_to_stop_without_reconnecting(
     assert!(agent.skip(false));
     f.until(cx, idle);
     assert!(!agent.delayed());
-    assert_eq!(
-        agent.automatic_update(std::time::Instant::now()),
-        (false, false)
-    );
+    assert_eq!(agent.automatic_update(), (false, false));
     stop(&f, cx);
     f.rt.block_on(script).unwrap();
     assert_eq!(agent.listened().len(), 23);
