@@ -218,12 +218,18 @@ impl Highlight {
             && (&self.owner, &self.deadline) == (&other.owner, &other.deadline)
     }
 
+    /// Whether this reading can apply again, going by its own turn.
+    pub fn stands(&self, rows: &[TranscriptTurn]) -> bool {
+        rows.iter()
+            .any(|r| r.turn_id == self.turn_id && r.restores(&self.quote))
+    }
+
     /// Remove readings that another topic contributed. Returns false if
-    /// nothing else is left.
-    pub fn disown(&mut self, foreign: &[Highlight]) -> bool {
+    /// nothing else is left that stands.
+    pub fn disown(&mut self, foreign: &[Highlight], rows: &[TranscriptTurn]) -> bool {
         let theirs = |h: &Highlight| foreign.iter().any(|f| f.same_reading(h));
         self.superseded.retain(|h| !theirs(h));
-        !theirs(self) || self.withdraw(|_| true)
+        !theirs(self) || self.withdraw(|h| h.stands(rows))
     }
 
     /// Without its evidence the latest earlier reading that still stands

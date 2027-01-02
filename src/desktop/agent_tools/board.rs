@@ -876,10 +876,7 @@ pub(super) fn apply(
                             .retain(|h| h.turn_id != turn_id || row.visible().contains(&h.quote));
                         // The user can have edited another caption since.
                         let stands = |h: &crate::store::Highlight| {
-                            evidence(m, turns, h.turn_id, None).is_ok()
-                                && m.rows
-                                    .iter()
-                                    .any(|r| r.turn_id == h.turn_id && r.restores(&h.quote))
+                            evidence(m, turns, h.turn_id, None).is_ok() && h.stands(m.rows)
                         };
                         if !fact.withdraw(stands) {
                             item.related.remove(n);

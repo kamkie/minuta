@@ -847,7 +847,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     Ok(())
 }
 
-pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
+pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) -> Result<()> {
     trace_older(board);
     let entry = board
         .memory
@@ -947,7 +947,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         let fact = &mut dest.related[at];
         if !fact.same_reading(&before) {
             let mut copy = fact.clone();
-            if copy.disown(&ours) {
+            if copy.disown(&ours, rows) {
                 // The topics can cite, assign or date the shared fact differently.
                 if let Some(old) = copy.superseded.iter_mut().find(|h| h.same_reading(&before)) {
                     let follow_up = follows(old);
@@ -965,7 +965,7 @@ pub(super) fn undo(board: &mut MeetingTopics) -> Result<()> {
         } else {
             original.follow_up = follows(fact);
         }
-        if !fact.disown(&theirs) {
+        if !fact.disown(&theirs, rows) {
             dest.related.remove(at);
         }
     }
@@ -1409,7 +1409,7 @@ impl Desktop {
             let last = journal(&next).last().ok_or_else(unavailable)?;
             let from = last["from"].as_str().ok_or_else(unavailable)?.to_owned();
             let moved = last["unrecorded"].as_array().cloned().unwrap_or_default();
-            undo(&mut next)?;
+            undo(&mut next, &self.turns)?;
             conversation::reconcile_turns(&mut next, &self.transcript, &self.turns);
             for h in &mut hints {
                 if h.record.is_none()
@@ -1541,7 +1541,7 @@ mod tests {
             [json!({"index":0,"turn_id":8,"text":"Add salt","speaker":"Ada","time":"00:12"})];
         conversation::merge(&mut board,&before,&turns,0..1,&json!({"phase":"discussion","changes":[{"id":"src","turn_id":8,"quote":"Add salt","text":"Season","kind":"observation"}]}),Some("")).unwrap();
         assert!(board.topics[0].related.iter().any(|h| h.text == "Season"));
-        undo(&mut board).unwrap();
+        undo(&mut board, &[]).unwrap();
         assert_eq!(board.topics[0].questions[0].known, "Two cups");
         assert!(board.topics[1].questions.is_empty());
         assert_eq!(
@@ -1593,7 +1593,7 @@ mod tests {
             // The unanswered question keeps the topic parked.
             assert_eq!(json!(board.topics[0].status), "deferred");
             board = serde_json::from_value(json!(board)).unwrap();
-            undo(&mut board).unwrap();
+            undo(&mut board, &[]).unwrap();
             assert_eq!(done(&board), [false, true]);
             for (id, status) in [("a", "deferred"), ("b", "covered")] {
                 let at = super::index(&board, id).unwrap();
@@ -1623,7 +1623,7 @@ mod tests {
                     // Only an answer that the merge brought can stay behind.
                     board.topics[0].questions[0].known = "Maria and Ben".into();
                 }
-                undo(&mut board).unwrap();
+                undo(&mut board, &[]).unwrap();
                 let at = super::index(&board, to).unwrap();
                 if revised {
                     // A later account belongs to the target.
@@ -1672,7 +1672,7 @@ mod tests {
             assert_eq!(json!(topic.status), "deferred");
             assert_eq!(done(&board), [false, false]);
             board = serde_json::from_value(json!(board)).unwrap();
-            undo(&mut board).unwrap();
+            undo(&mut board, &[]).unwrap();
             assert_eq!(done(&board), [false, true]);
             for old in before.as_array().unwrap() {
                 let at = super::index(&board, old["id"].as_str().unwrap()).unwrap();
@@ -1723,7 +1723,7 @@ mod tests {
                 assert_eq!(json!(topic.status), status);
                 assert_eq!(done(&board), [answered, answered]);
                 board = serde_json::from_value(json!(board)).unwrap();
-                undo(&mut board).unwrap();
+                undo(&mut board, &[]).unwrap();
                 assert_eq!(done(&board), [answered, false]);
                 for old in before.as_array().unwrap() {
                     let at = super::index(&board, old["id"].as_str().unwrap()).unwrap();

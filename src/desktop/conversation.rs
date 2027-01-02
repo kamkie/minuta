@@ -1341,15 +1341,11 @@ pub(super) fn reconcile_turns(
                     && (r.supports(&h.quote) || r.visible().contains(&h.quote))
             })
         };
-        let stands = |h: &Highlight| {
-            rows.iter()
-                .any(|r| r.turn_id == h.turn_id && r.restores(&h.quote))
-        };
         let mut withdrawn = false;
         topic.related.retain_mut(|h| {
             h.superseded.retain(cited);
             cited(h) || {
-                let kept = h.withdraw(stands);
+                let kept = h.withdraw(|h| h.stands(rows));
                 withdrawn |= kept;
                 kept
             }

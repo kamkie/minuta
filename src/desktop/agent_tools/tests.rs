@@ -1236,7 +1236,7 @@ fn delta_undo_after_merge_and_split_keeps_every_entry_once() {
     let friday = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
     // The journal survives storage.
     live.topics = serde_json::from_value(json!(live.topics)).unwrap();
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
 
     let facts = |live: &Live, id: &str| {
         let topic = live.topic(id);
@@ -1292,8 +1292,8 @@ fn delta_undo_of_nested_merges_respects_a_split() {
         .clone();
     let reply = live.board(json!([{"op":"split_topic","source_topic_id":a,"new_title":"D","move_entry_ids":[id,"q-1"]}]));
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    merge::undo(&mut live.topics).unwrap();
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     let all = live.topics.topics.iter();
     let count = |text: &str| {
         let facts = live.topics.topics.iter().flat_map(|t| &t.related);
@@ -4258,7 +4258,7 @@ fn a_follow_up_keeps_its_identity_through_merge_split_and_undo() {
         assert_eq!(p.answer("answered")["status"], "ok");
         assert!(p.done());
         p.reload();
-        merge::undo(&mut p.live.topics).unwrap();
+        merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
         p.reload();
         assert!(p.done(), "{split}");
         assert!(p.outcome(&other).is_null());
@@ -4302,7 +4302,7 @@ fn undoing_a_merge_of_identical_deferred_questions_restores_each_follow_up() {
         assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
         assert_eq!(done(&live), [true, true]);
         live.topics = serde_json::from_value(json!(live.topics)).unwrap();
-        merge::undo(&mut live.topics).unwrap();
+        merge::undo(&mut live.topics, &live.rows).unwrap();
         // The source question is deferred again, and so is its follow-up.
         assert_eq!(
             live.topic(&ids[source]).questions[0].state,
@@ -4359,7 +4359,7 @@ fn superseded_equal_follow_ups_keep_the_question_of_their_topic() {
         };
         assert_eq!(links(&live, &venue), expected);
         let merged = live.topics.clone();
-        merge::undo(&mut live.topics).unwrap();
+        merge::undo(&mut live.topics, &live.rows).unwrap();
         for (now, old) in live.topics.topics.iter().zip(before.as_array().unwrap()) {
             assert_eq!(json!(now.related), old["related"]);
         }
@@ -4370,7 +4370,7 @@ fn superseded_equal_follow_ups_keep_the_question_of_their_topic() {
             "text":"Ask HR about first aid today","turn_id":3,"quote":"I will ask HR",
             "replaces_entry_id":entry,"follow_up_question_id":"q-2"}]));
         assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        merge::undo(&mut live.topics).unwrap();
+        merge::undo(&mut live.topics, &live.rows).unwrap();
         assert_eq!(links(&live, &safety), json!(["q-1"]));
         assert_eq!(links(&live, &venue), json!(["q-2"]));
         assert_eq!(
@@ -4435,7 +4435,7 @@ fn superseded_undo_keeps_a_changed_follow_up_link() {
                 assert_eq!(statuses(&reply), ["ok"], "{reply}");
             }
             live.topics = serde_json::from_value(json!(live.topics)).unwrap();
-            merge::undo(&mut live.topics).unwrap();
+            merge::undo(&mut live.topics, &live.rows).unwrap();
             for id in &ids {
                 let now = action(&live, id);
                 assert_eq!(now.follow_up, link, "{id}");
@@ -4467,7 +4467,7 @@ fn undoing_a_merge_that_parked_the_target_restores_its_status() {
     assert_eq!(statuses(&reply), ["ok"; 4], "{reply}");
     let venue = reply["results"][0]["topic_id"].as_str().unwrap();
     assert_eq!(json!(p.live.topic(venue).status), "deferred");
-    merge::undo(&mut p.live.topics).unwrap();
+    merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
     assert_eq!(json!(p.live.topic(venue).status), "covered");
 }
 
@@ -4590,7 +4590,7 @@ fn a_follow_up_revised_after_chained_merges_stays_settled_through_undo() {
     assert!(p.done());
     for _ in 0..2 {
         p.reload();
-        merge::undo(&mut p.live.topics).unwrap();
+        merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
         assert!(p.done());
     }
     conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
@@ -4796,7 +4796,7 @@ fn undo_settles_a_restored_topic_whose_question_was_answered() {
             assert_eq!(p.answer("answered")["status"], "ok");
             for _ in 0..merges {
                 p.reload();
-                merge::undo(&mut p.live.topics).unwrap();
+                merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
             }
             conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
             assert!(p.done(), "{merges} {case}");
@@ -5451,7 +5451,7 @@ fn superseded_readings_follow_split_merge_and_undo() {
     let reply = live.board(json!(answers(&target, &moved)));
     assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
     assert_eq!(readings(live.topic(&target)), answered());
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     assert!(live.topic(&target).related.is_empty());
     assert_eq!(readings(live.topic(&topic)), answered());
     assert_eq!(live.topic(&topic).related[0].entry_id, entries[0]);
@@ -5461,7 +5461,7 @@ fn superseded_readings_follow_split_merge_and_undo() {
     let before = json!(live.topics.topics);
     merge::combine(&mut live.topics, &topic, &target).unwrap();
     assert_eq!(readings(live.topic(&target)), answered());
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     assert_eq!(readings(live.topic(&topic)), answered());
     assert_eq!(live.topic(&topic).fields["summary"], "Drukarnia");
     assert_eq!(
@@ -5552,7 +5552,7 @@ fn superseded_reading_withdrawn_after_a_merge_moves_back_on_undo() {
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
     assert_eq!(live.topic(&target).related[1].text, "Data nieznana");
     assert_eq!(live.topic(&target).related[1].entry_id, moved);
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     assert_eq!(
         readings(live.topic(&target)),
         json!([[["Ben podaje rok 1923", 4, "1923"], []]])
@@ -5621,7 +5621,7 @@ fn superseded_histories_of_a_shared_fact_join_and_part_again() {
     );
     // Undo alone restores both topics.
     let merged = live.topics.clone();
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     for (now, old) in live.topics.topics.iter().zip(before.as_array().unwrap()) {
         assert_eq!(json!(now.related), old["related"]);
         assert_eq!(json!(now.fields.get("summary")), old["summary"]);
@@ -5630,7 +5630,7 @@ fn superseded_histories_of_a_shared_fact_join_and_part_again() {
     live.topics = merged.clone();
     live.board(fact(&target, &other, "Założono w 1923 roku", 4, "1923"));
     assert_eq!(live.topic(&target).related.len(), 2);
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     let fixed = json!(["Założono w 1923 roku", 4, "1923"]);
     assert_eq!(
         readings(live.topic(&topic))[0],
@@ -5649,9 +5649,61 @@ fn superseded_histories_of_a_shared_fact_join_and_part_again() {
         "turn_id":3,"quote":"drukarnię","retract":true}]),
     );
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     assert_eq!(readings(live.topic(&topic))[0], json!([unknown, []]));
     assert_eq!(readings(live.topic(&target)), json!([[later, []]]));
+}
+
+#[test]
+fn superseded_undo_does_not_revive_a_reading_edited_away_by_the_user() {
+    // The edited reading can be the older or the newer one, and can belong to
+    // the topic that moves or to the one that stays.
+    for edited in [0, 1] {
+        for moved in [0, 1] {
+            for by_user in [true, false] {
+                let (mut live, first, [entry, _]) = lecture();
+                let second = party(&mut live);
+                let other = live.fact(&second, 2, "Zaraz powiem", "Rok padnie później");
+                let topics = [first, second];
+                for (topic, entry) in topics.iter().zip([&entry, &other]) {
+                    live.board(json!([{"op":"add_fact","topic_id":topic,"replaces_entry_id":entry,
+                        "kind":"observation","text":"Założono w 1921 roku","turn_id":3,"quote":"1921"}]));
+                }
+                let (from, to) = (&topics[moved], &topics[1 - moved]);
+                merge::combine(&mut live.topics, from, to).unwrap();
+                if by_user {
+                    live.rows[edited].edit_wording("Inne słowa".into());
+                } else {
+                    // Astra reviews its own correction, so the reading stays.
+                    live.rows[edited].display_text = "Inne słowa".into();
+                }
+                let quote = ["Nie podano daty", "Zaraz powiem"][edited];
+                live.transcript = live.transcript.replace(quote, "Inne słowa");
+                live.rows[2].edit_wording("Założyli drukarnię".into());
+                let entry = live.topic(to).related.iter().find(|h| h.turn_id == 3);
+                let entry = entry.unwrap().entry_id.clone();
+                let reply = live
+                    .board(json!([{"op":"revise_source","topic_id":to,"entry_id":entry,
+                    "turn_id":3,"quote":"drukarnię","retract":true}]));
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+                merge::undo(&mut live.topics, &live.rows).unwrap();
+                let check = |live: &Live| {
+                    for (i, text) in ["Data nieznana", "Rok padnie później"].iter().enumerate() {
+                        let rows = &live.topic(&topics[i]).related;
+                        assert_eq!(
+                            rows.iter().any(|h| h.text == *text),
+                            i != edited || !by_user,
+                            "{edited} {moved} {by_user} {i}"
+                        );
+                        assert!(rows.iter().all(|h| h.turn_id != 3));
+                    }
+                };
+                check(&live);
+                conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+                check(&live);
+            }
+        }
+    }
 }
 
 #[test]
@@ -5835,7 +5887,7 @@ fn superseded_undo_leaves_split_facts_in_the_new_topic() {
     let split = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
     for _ in 0..2 {
         reopen(&mut live);
-        merge::undo(&mut live.topics).unwrap();
+        merge::undo(&mut live.topics, &live.rows).unwrap();
     }
     reopen(&mut live);
     assert!(texts(&live, &ids[0]).is_empty());
@@ -5862,7 +5914,7 @@ fn superseded_undo_does_not_bring_back_withdrawn_facts() {
     assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
     for _ in 0..2 {
         reopen(&mut live);
-        merge::undo(&mut live.topics).unwrap();
+        merge::undo(&mut live.topics, &live.rows).unwrap();
     }
     assert!(texts(&live, &ids[0]).is_empty());
     assert!(!live.topic(&ids[0]).fields.contains_key("summary"));
@@ -5873,7 +5925,7 @@ fn superseded_undo_does_not_bring_back_withdrawn_facts() {
     let (mut live, ids, _) = chain();
     for _ in 0..2 {
         reopen(&mut live);
-        merge::undo(&mut live.topics).unwrap();
+        merge::undo(&mut live.topics, &live.rows).unwrap();
     }
     let date = "Założono w 1921 roku";
     assert_eq!(texts(&live, &ids[0]), ["Data nieznana", date]);
@@ -5969,7 +6021,7 @@ fn superseded_histories_of_converging_entries_survive_a_round_trip() {
     merge::combine(&mut live.topics, &topic, &target).unwrap();
     assert_eq!(live.topic(&target).related.len(), 2);
     reopen(&mut live);
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
     assert_eq!(json!(live.topic(&topic).related), before);
     assert_eq!(live.topic(&topic).related[1].entry_id, entries[1]);
     assert_eq!(before[0]["superseded"][0]["text"], "Data nieznana");
@@ -6035,7 +6087,7 @@ fn legacy() -> Live {
 fn undo_reopened(live: &mut Live) {
     reopen(live);
     merge::link_shared(&mut live.topics);
-    merge::undo(&mut live.topics).unwrap();
+    merge::undo(&mut live.topics, &live.rows).unwrap();
 }
 
 fn split_off(live: &mut Live, entry: &str) -> String {
