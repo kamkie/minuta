@@ -196,29 +196,27 @@ impl<'a> Citations<'a> {
         {
             return source.span.filter(|s| s.start < s.end);
         }
-        // Undo can spread a joined quote over several restored rows.
+        // A later cut can move the start outside the old join. Match the
+        // archived reading to physical captions, independent of today's cuts.
+        let mut historical: Option<TurnSpan> = None;
         for (&k, ids) in &source.prior_groups {
-            if quote.is_empty() || !source.prior_evidence.get(k)?.contains(quote) {
+            let reading = source.prior_evidence.get(k)?;
+            if quote.is_empty() || !reading.contains(quote) {
                 continue;
             }
-            let mut text = String::new();
-            let mut span = None;
-            for row in ids
+            let rows = ids
                 .iter()
-                .filter_map(|id| self.positions.get(id))
-                .skip_while(|&&j| j != i)
-            {
-                let row = &self.rows[*row];
-                text.push_str(row.visible());
-                let next = row.span?;
-                span = Some(span.map_or(next, |s: TurnSpan| s.cover(next)));
-                if text.contains(quote) {
-                    return span;
-                }
-                text.push(' ');
+                .map(|id| self.positions.get(id).map(|&j| &self.rows[j]))
+                .collect::<Option<Vec<_>>>()?;
+            let physical: Vec<_> = rows.iter().map(|r| r.display_text.as_str()).collect();
+            let (first, last) = agent_tools::quoted_from(&physical, &[reading], 0, quote);
+            // A partial range would misrepresent a known match.
+            for row in rows.get(first..=last)? {
+                let span = row.span.filter(|s| s.start < s.end && !row.private_audio)?;
+                historical = Some(historical.map_or(span, |s| s.cover(span)));
             }
         }
-        parts.iter().map(|(_, s)| *s).reduce(TurnSpan::cover)
+        historical.or_else(|| parts.iter().map(|(_, s)| *s).reduce(TurnSpan::cover))
     }
 
     // Keep the hint's excerpt and jump tied to the same visible caption.
