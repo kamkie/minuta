@@ -781,6 +781,24 @@ pub(crate) mod mock {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
+    pub fn ready(words: Vec<Word>) -> Engine {
+        let text = words
+            .iter()
+            .map(|w| w.0.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reply = serde_json::json!({"text":text,"ended":true,"words":words});
+        let engine = Engine::new(Arc::new(|| Box::pin(async { Err(failed()) })));
+        engine.slot.try_lock().unwrap().worker = Some(Worker {
+            _child: None,
+            input: Box::new(tokio::io::sink()),
+            output: BufReader::new(Box::new(std::io::Cursor::new(
+                format!("{reply}\n").into_bytes(),
+            ))),
+        });
+        engine
+    }
+
     /// Answers each request with its loudest sample in thousands.
     fn worker() -> Worker {
         let (input, mut requests) = tokio::io::duplex(1 << 16);

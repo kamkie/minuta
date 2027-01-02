@@ -360,6 +360,7 @@ fn show_files(app: &App, id: Option<String>) -> Result<()> {
 
 struct Session {
     engine: Option<cohere::Engine>,
+    cohere_second_pass: bool,
     rolling: Option<quality::Rolling>,
     audio_file: String,
     settings: tokio::sync::watch::Sender<live::Settings>,
@@ -795,6 +796,7 @@ fn start(app: &App, recording: Recording) -> Result<String> {
         ));
         *app.recording.lock().unwrap() = Some(Session {
             engine,
+            cohere_second_pass: std::env::var("MINUTA_COHERE_SECOND_PASS").as_deref() == Ok("1"),
             rolling: None,
             audio_file,
             settings,
@@ -938,6 +940,7 @@ fn pause(app: &App, paused: bool) {
 async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
     let Session {
         engine,
+        cohere_second_pass,
         rolling,
         audio_file,
         recorder,
@@ -976,8 +979,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));
         let streamed = worker.await;
         let settings = _settings.borrow().clone();
-        let opt_in = std::env::var("MINUTA_COHERE_SECOND_PASS");
-        let pilot = quality::second_pass::enabled(&settings, opt_in.as_deref().ok());
+        let pilot = quality::second_pass::enabled(&settings, cohere_second_pass);
         let mut engine = engine;
         if !pilot && let Some(engine) = engine.take() {
             app.cohere.park(engine);

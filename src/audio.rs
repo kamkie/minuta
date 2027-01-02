@@ -225,6 +225,18 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    #[cfg(test)]
+    pub(crate) fn recorded(duration: Duration) -> Self {
+        let mix = Shared::default();
+        mix.lock().unwrap().previous = duration;
+        Self {
+            streams: HashMap::new(),
+            next_key: 0,
+            mix,
+            writer: None,
+        }
+    }
+
     pub fn hold(&self) -> Result<PrivateAudio, String> {
         self.mix.lock().unwrap().hold(Instant::now())
     }

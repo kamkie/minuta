@@ -75,18 +75,16 @@ fn words() -> Vec<cohere::Word> {
 #[test]
 fn opt_in_requires_local_cohere_and_nemotron() {
     let mut s = settings();
-    for flag in [None, Some("0"), Some("true")] {
-        assert!(!enabled(&s, flag));
-    }
-    assert!(enabled(&s, Some("1")));
+    assert!(!enabled(&s, false));
+    assert!(enabled(&s, true));
     s.private_meeting = true;
-    assert!(!enabled(&s, Some("1")));
+    assert!(!enabled(&s, true));
     s.private_meeting = false;
     s.voices = false;
-    assert!(!enabled(&s, Some("1")));
+    assert!(!enabled(&s, true));
     s.voices = true;
     s.model = "whisper".into();
-    assert!(!enabled(&s, Some("1")));
+    assert!(!enabled(&s, true));
 }
 
 #[test]

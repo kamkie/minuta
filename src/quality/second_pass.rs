@@ -8,11 +8,8 @@ const MIN_MS: u64 = 20_000;
 const MAX_MS: u64 = 30_000;
 const LIMIT: usize = 4;
 
-pub(crate) fn enabled(settings: &Settings, opt_in: Option<&str>) -> bool {
-    settings.model == cohere::ID
-        && settings.voices
-        && !settings.private_meeting
-        && opt_in == Some("1")
+pub(crate) fn enabled(settings: &Settings, opt_in: bool) -> bool {
+    opt_in && settings.model == cohere::ID && settings.voices && !settings.private_meeting
 }
 
 fn eligible(t: &Turn, c: &Captions, file: &str) -> bool {

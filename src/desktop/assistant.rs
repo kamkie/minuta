@@ -3226,6 +3226,109 @@ mod hint_replay;
 mod tests {
     use super::{TranscriptTurn, conversation, json, lifetime, merge_memory, store};
 
+    #[gpui_kit::test]
+    fn second_pass_stop_reloads_flac_and_rechecks_before_final(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{audio, cohere, live};
+        use std::time::Duration;
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                let dir = v.backend.root.join(v.id.as_ref().unwrap());
+                let file = "audio.wav";
+                let mut wav = hound::WavWriter::create(dir.join(file), audio::SPEC).unwrap();
+                for _ in 0..480000 {
+                    wav.write_sample(0i16).unwrap();
+                    wav.write_sample(250i16).unwrap();
+                }
+                wav.finalize().unwrap();
+                let feed = live::Feed::default();
+                {
+                    let mut c = feed.lock().unwrap();
+                    c.audio_file = file.into();
+                    c.voices.separate = true;
+                    c.voices.status = Some("ready");
+                    c.voices.extend(20000, vec![(0, 20000, 1)]).unwrap();
+                }
+                let mut words = vec![];
+                for (i, s) in ["One", "two.", "Three.", "Four."].into_iter().enumerate() {
+                    let ms = i as u64 * 5000;
+                    live::local_final(&feed, &dir, 1, ms..ms + 5000, s, true, vec![]);
+                    words.push((if i == 1 { "too." } else { s }.to_owned(), ms, ms + 5000));
+                }
+                let settings =
+                    serde_json::from_value(json!({"account":"personal","model":cohere::ID,
+                "languages":["en"],"delay":"medium","keywords":[],"context":"","voices":true}))
+                    .unwrap();
+                v.prefs.analysis = true;
+                v.prefs.automatic = true;
+                v.prefs.final_notes = true;
+                v.recording = true;
+                v.begin_session();
+                v.session.mode = Some(super::Mode::Device);
+                {
+                    let c = feed.lock().unwrap();
+                    v.update_captions(c.transcript(), c.turns(), cx);
+                }
+                v.last_analysis = v.transcript.clone();
+                v.meter["revision"] = json!(4);
+                *v.backend.recording.lock().unwrap() = Some(crate::Session {
+                    engine: Some(cohere::mock::ready(words)),
+                    cohere_second_pass: true,
+                    rolling: None,
+                    audio_file: file.into(),
+                    settings: tokio::sync::watch::channel(settings).0,
+                    additions: tokio::sync::mpsc::unbounded_channel().0,
+                    recorder: audio::Recorder::recorded(Duration::from_secs(20)),
+                    meeting: store::read(&dir).unwrap(),
+                    feed,
+                    worker: f.rt.spawn(async {}),
+                });
+                v.click(super::A::Stop, w, cx);
+            })
+        });
+        f.until(cx, |v| v.pending == 0);
+        f.run(cx, |entity, w, cx| {
+            entity.update(cx, |v, cx| {
+                let dir = v.backend.root.join(v.id.as_ref().unwrap());
+                assert!(dir.join("audio.flac").is_file() && !dir.join("audio.wav").exists());
+                assert_eq!(v.turns[0].visible(), "One too.", "{}", v.message);
+                assert_eq!(v.turns[0].raw_text, "One");
+                assert!(v.turns[1].hidden());
+                let mut guidance = json!({});
+                super::corrected_guidance(&mut guidance, 0, &v.transcript, &v.turns, &[]);
+                assert_eq!(guidance["corrected_text"], "One too.");
+                assert_eq!(guidance["original_asr"], "One two.");
+                assert_eq!(v.session.repair_rechecks, [v.turns[0].turn_id]);
+                v.automate(Duration::ZERO, w, cx);
+                assert_eq!(v.session.recheck, Some(v.turns[0].turn_id));
+                assert!(v.streams.contains_key("memory") && !v.streams.contains_key("final"));
+                let sent = super::Sent {
+                    mode: "memory",
+                    tag: v.session.active["memory"],
+                    rows: v.turns.clone(),
+                    snapshot: v.transcript.clone(),
+                    goal: v.get("goal", cx),
+                    before: vec![],
+                    active: vec![],
+                    first: 0,
+                    cursor: super::batch(&v.transcript, &v.turns, &json!({})).2,
+                    more: false,
+                };
+                v.complete(
+                    sent,
+                    Ok(crate::AssistReply {
+                        text: json!({"phase":"discussion","changes":[]}).to_string(),
+                        suggested_title: None,
+                    }),
+                    w,
+                    cx,
+                );
+                v.automate(Duration::ZERO, w, cx);
+                assert!(v.streams.contains_key("final") && !v.streams.contains_key("memory"));
+            })
+        });
+    }
+
     #[test]
     fn repair_batch_skips_missing_and_protected_turns_and_bounds_context() {
         let mut rows = (1..=22)
