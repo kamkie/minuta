@@ -44,6 +44,7 @@ pub(super) enum BoardOp {
         quote: String,
         owner: Option<String>,
         deadline: Option<String>,
+        follow_up_question_id: Option<String>,
     },
     OpenQuestion {
         topic_id: String,
@@ -156,28 +157,34 @@ pub(super) fn fact_count(topic: &Topic) -> usize {
 
 /// Give every question a permanent address, including those saved earlier.
 pub(in crate::desktop) fn ensure_ids(board: &mut MeetingTopics) {
+    number(
+        &mut board.memory,
+        board.topics.iter_mut().flat_map(|t| &mut t.questions),
+    );
+}
+
+pub(in crate::desktop) fn number<'a>(
+    memory: &mut Value,
+    questions: impl Iterator<Item = &'a mut SpokenQuestion>,
+) {
     let missing = |q: &SpokenQuestion| q.question_id.is_empty();
-    if !board.topics.iter().flat_map(|t| &t.questions).any(missing) {
+    let mut questions = questions.filter(|q| missing(q)).peekable();
+    if questions.peek().is_none() {
         return;
     }
-    if !board.memory.is_object() {
-        board.memory = json!({});
+    if !memory.is_object() {
+        *memory = json!({});
     }
-    let mut next = board.memory["next_question"].as_u64().unwrap_or(1);
-    for q in board
-        .topics
-        .iter_mut()
-        .flat_map(|t| &mut t.questions)
-        .filter(|q| missing(q))
-    {
+    let mut next = memory["next_question"].as_u64().unwrap_or(1);
+    for q in questions {
         q.question_id = format!("q-{next}");
         next += 1;
     }
-    board.memory["next_question"] = json!(next);
+    memory["next_question"] = json!(next);
 }
 
 /// Follow a question that a merge folded into an identical one.
-fn question(board: &MeetingTopics, id: &str) -> Option<(usize, usize)> {
+pub(in crate::desktop) fn question(board: &MeetingTopics, id: &str) -> Option<(usize, usize)> {
     let mut id = id.trim().to_owned();
     for _ in 0..32 {
         for (i, topic) in board.topics.iter().enumerate() {
@@ -225,7 +232,15 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
             .map(|h| {
                 (
                     fact_item(&id, &h.entry_id),
-                    fingerprint(&(&h.text, h.kind, &h.owner, &h.deadline, h.turn_id, &h.quote)),
+                    fingerprint(&(
+                        &h.text,
+                        h.kind,
+                        &h.owner,
+                        &h.deadline,
+                        h.turn_id,
+                        &h.quote,
+                        &h.follow_up,
+                    )),
                 )
             });
         // Positions move when a late caption arrives. The cited words do not.
@@ -245,7 +260,7 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
     })
 }
 
-fn closed_by_user(topic: &Topic) -> bool {
+pub(super) fn closed_by_user(topic: &Topic) -> bool {
     !conversation::open(topic) && topic.fields.get("manual") == Some(&json!(true))
 }
 
@@ -475,6 +490,17 @@ pub(super) fn apply(
                         "Settle or defer the topic's open questions first.",
                     ));
                 }
+                if matches!(status, TopicStatus::Covered)
+                    && item
+                        .questions
+                        .iter()
+                        .any(|q| q.state == AnswerState::Deferred)
+                {
+                    return Err(Reject::invalid(
+                        "questions_deferred",
+                        "Answer the topic's deferred questions first, or leave the topic deferred.",
+                    ));
+                }
                 if matches!(status, TopicStatus::Open) {
                     item.fields.remove("manual");
                 } else {
@@ -524,6 +550,7 @@ pub(super) fn apply(
             quote,
             owner,
             deadline,
+            follow_up_question_id,
         } => {
             let at = topic(board, &topic_id)?;
             let id = topic_key(&board.topics[at]);
@@ -554,6 +581,11 @@ pub(super) fn apply(
             }
             let mut change = json!({"id":id,"kind":kind,"text":text,"turn_id":turn_id,"quote":quote,
                 "owner":owner,"deadline":deadline});
+            if let Some((i, n)) = follow_up_question_id.and_then(|q| question(board, &q))
+                && i == at
+            {
+                change["follow_up"] = json!(board.topics[i].questions[n].intent);
+            }
             if let Some(entry) = replaces_entry_id
                 .as_deref()
                 .map(str::trim)
@@ -571,10 +603,15 @@ pub(super) fn apply(
                 .related
                 .iter()
                 .find(|h| h.turn_id == turn_id && h.text == text && h.quote == quote)
-                .map(|h| h.entry_id.clone())
+                .map(|h| (h.entry_id.clone(), h.follow_up.clone()))
                 .ok_or_else(rejected)?;
             anchor(item, kind, turn, quote);
-            Ok(json!({"topic_id":id,"entry_id":entry}))
+            let (entry, follow_up) = entry;
+            let mut reply = json!({"topic_id":id,"entry_id":entry});
+            if !follow_up.is_empty() {
+                reply["follow_up_question_id"] = json!(follow_up);
+            }
+            Ok(reply)
         }
         BoardOp::OpenQuestion {
             topic_id,
@@ -773,6 +810,10 @@ pub(super) fn apply(
                         if let Some(text) = &text {
                             changed = fact.text != *text;
                             fact.text.clone_from(text);
+                            // Another meaning can be another commitment.
+                            if changed {
+                                fact.follow_up.clear();
+                            }
                         }
                         fact.quote = quote.to_owned();
                     }
@@ -886,13 +927,16 @@ pub(super) fn apply(
             if !accepted {
                 return Err(rejected());
             }
-            // Settling one question leaves the subject under update_topic.
-            item.status = old.status;
-            for key in [MANUAL, PROGRESS] {
-                match old.fields.get(key) {
-                    Some(value) => item.fields.insert(key.into(), value.clone()),
-                    None => item.fields.remove(key),
-                };
+            // Settling one question leaves the subject under update_topic. A topic
+            // parked for its questions is covered once the last one has an answer.
+            if !matches!(old.status, TopicStatus::Deferred) {
+                item.status = old.status;
+                for key in [MANUAL, PROGRESS] {
+                    match old.fields.get(key) {
+                        Some(value) => item.fields.insert(key.into(), value.clone()),
+                        None => item.fields.remove(key),
+                    };
+                }
             }
             if !item.questions.iter().any(SpokenQuestion::pending) {
                 item.fields.insert(PROGRESS.into(), json!(item.status));
@@ -1067,22 +1111,8 @@ fn join(
         return Err(Reject::invalid("nothing_to_merge", ""));
     }
     for id in &from {
-        separate_intents(board, id, &to)?;
-        let source = board.topics[topic(board, id)?].questions.clone();
         merge::combine(board, id, &to)
             .map_err(|_| Reject::new(Status::Stale, "topics_changed", ""))?;
-        // An identical question keeps the better-settled of both accounts.
-        for q in source.iter().filter(|q| !q.pending()) {
-            if let Some((i, j)) = question(board, &q.question_id)
-                && board.topics[i].questions[j].pending()
-            {
-                let kept = &mut board.topics[i].questions[j];
-                kept.state = q.state;
-                kept.known.clone_from(&q.known);
-                kept.gaps.clone_from(&q.gaps);
-                kept.answer.clone_from(&q.answer);
-            }
-        }
     }
     let at = topic(board, &to)?;
     if let Some(title) = title.filter(|s| !s.trim().is_empty()) {
@@ -1111,37 +1141,4 @@ fn join(
         .map(|q| q.question_id.clone())
         .collect::<Vec<_>>();
     Ok(json!({"topic_id":to,"merged_topic_ids":from,"question_ids":questions}))
-}
-
-// combine() matches questions by intent. Distinct wording under one intent is
-// two questions, and each keeps its own address.
-fn separate_intents(board: &mut MeetingTopics, from: &str, to: &str) -> Result<(), Reject> {
-    let target = board.topics[topic(board, to)?].questions.clone();
-    let at = topic(board, from)?;
-    let mut renamed = Vec::new();
-    for q in &mut board.topics[at].questions {
-        if target
-            .iter()
-            .any(|other| other.intent == q.intent && hint_key(&other.text) != hint_key(&q.text))
-        {
-            let intent = format!("{} · {}", q.intent, q.question_id);
-            renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
-        }
-    }
-    for row in board
-        .memory
-        .get_mut("history")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter(|row| row["id"] == from)
-    {
-        if let Some((_, intent)) = renamed
-            .iter()
-            .find(|(old, _)| row["question_intent"] == *old)
-        {
-            row["question_intent"] = json!(intent);
-        }
-    }
-    Ok(())
 }

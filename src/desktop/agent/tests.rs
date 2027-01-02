@@ -311,7 +311,7 @@ fn agent_follows_the_meeting_and_hands_the_thread_over(cx: &mut gpui_kit::TestAp
             "board_ops":[
                 {"op":"create_topic","title":"Party food","summary":null,"ref":"new-1"},
                 {"op":"add_fact","topic_id":"new-1","kind":"decision","text":"40 trays of salmon ordered","turn_id":1,
-                    "quote":"40 trays of salmn","replaces_entry_id":null,"owner":null,"deadline":null},
+                    "quote":"40 trays of salmn","replaces_entry_id":null,"owner":null,"deadline":null,"follow_up_question_id":null},
                 {"op":"open_question","topic_id":"new-1","text":"Who brings the rice?","intent":"rice-owner",
                     "turn_ids":[2],"known":null,"gaps":null,"ref":"new-2"},
                 {"op":"update_question","question_id":"new-2","state":"answered","known":null,"gaps":null,
@@ -1847,7 +1847,7 @@ fn agent_skipped_captions_return_with_the_next_speech(cx: &mut gpui_kit::TestApp
         let fact = json!([
             {"op":"create_topic","title":"Party food","summary":null,"ref":"new-1"},
             {"op":"add_fact","topic_id":"new-1","kind":"decision","text":"40 trays ordered","turn_id":1,
-                "quote":"40 trays of salmn","replaces_entry_id":null,"owner":null,"deadline":null}
+                "quote":"40 trays of salmn","replaces_entry_id":null,"owner":null,"deadline":null,"follow_up_question_id":null}
         ]);
         server.answer("t2", &update(json!({"board_ops":fact,"note_ops":complete_note(),"transcript_ops":[]})), 200).await;
         // Everything is covered, so Stop asks for no further update.
@@ -4227,7 +4227,7 @@ fn replacement_context_reaches_the_first_question_command_or_update(
             old.answer("first",&update(json!({"note_ops":complete_note(),"board_ops":[
                 {"op":"create_topic","title":"Food","summary":null,"ref":"new-1"},
                 {"op":"add_fact","topic_id":"new-1","kind":"decision","text":"Confirmed lunch","turn_id":5,
-                    "quote":"Order 5","replaces_entry_id":null,"owner":null,"deadline":null}
+                    "quote":"Order 5","replaces_entry_id":null,"owner":null,"deadline":null,"follow_up_question_id":null}
             ]})),100).await;
             if action == "stall" {
                 for (id, clip) in [("late",23),("again",24)] {

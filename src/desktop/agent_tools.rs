@@ -28,11 +28,11 @@ mod spec;
 pub(super) mod tests;
 mod transcript;
 
-pub(super) use board::ensure_ids;
+pub(super) use board::{ensure_ids, number, question};
 pub(super) use note::Note;
 use spec::NAMESPACE;
 pub(super) use spec::{editor, functions, update};
-pub(super) use transcript::{moved_quote, revisable};
+pub(super) use transcript::{moved_quote, quoted_from, revisable};
 
 const MAX_OPS: usize = 40;
 // A retry repeats a call of the same turn. This covers dozens of the largest
@@ -347,6 +347,21 @@ impl Engine {
                 .map(|q| json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text}))
         });
         state["open_questions"] = questions.collect();
+        // A parked question can still be answered.
+        let parked = m
+            .topics
+            .topics
+            .iter()
+            .filter(|t| !board::closed_by_user(t))
+            .flat_map(|t| t.questions.iter().map(move |q| (t, q)))
+            .filter(|(_, q)| q.state == crate::store::AnswerState::Deferred)
+            .map(
+                |(t, q)| json!({"question_id":q.question_id,"topic_id":topic_key(t),"text":q.text}),
+            )
+            .collect::<Vec<_>>();
+        if !parked.is_empty() {
+            state["deferred_questions"] = json!(parked);
+        }
         let revised = m
             .rows
             .iter()
@@ -549,7 +564,8 @@ impl Engine {
     }
 
     fn board_apply(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
-        let turns = turns(m.transcript, m.rows, 0);
+        let mut turns = turns(m.transcript, m.rows, 0);
+        conversation::trace_joins(&mut turns, m.rows);
         let mut current = m.topics.clone();
         // A structured update cannot wait for new IDs. It names a new item with
         // ref and uses that name in later operations.
@@ -568,6 +584,7 @@ impl Engine {
             let mut undo = None;
             let mut result =
                 board::apply(m, &mut next, &turns, &engine.board, base, op, &mut undo)?;
+            tasks::sync_follow_ups(&mut next);
             // Equal wording or a shared intent can change or displace an
             // existing item that the operation did not name.
             let before = board::items(&current).collect::<BTreeMap<_, _>>();

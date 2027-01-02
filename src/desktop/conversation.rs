@@ -16,7 +16,55 @@ fn field(v: &Value, key: &str, limit: usize) -> String {
         .collect()
 }
 pub(super) fn evidence(turn: &Value, quote: &str) -> Value {
-    json!({"turn_id":turn["turn_id"],"quote":quote,"time":turn["time"],"speaker":turn["speaker"],"index":turn["index"]})
+    let mut proof = json!({"turn_id":turn["turn_id"],"quote":quote,"time":turn["time"],"speaker":turn["speaker"],"index":turn["index"]});
+    place(&mut proof, &turn["joined"], quote);
+    proof
+}
+
+/// Let evidence tell which captions the words of a join came from. Only for
+/// applying changes. Models see the joined captions alone.
+pub(super) fn trace_joins(turns: &mut [Value], rows: &[crate::store::TranscriptTurn]) {
+    for (turn, row) in turns.iter_mut().zip(rows) {
+        if let Some(join) = &row.resegment {
+            turn["joined"] = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| join.group.contains(&r.turn_id))
+                .map(|(i, r)| json!([i, r.turn_id, r.display_text, r.visible()]))
+                .collect();
+        }
+    }
+}
+
+/// Record where the words quoted from a joined caption were said. Evidence
+/// from a caption of its own needs no record, also if that is joined later.
+fn place(proof: &mut Value, joined: &Value, quote: &str) {
+    let Some(rows) = joined.as_array() else {
+        return;
+    };
+    let texts = |column: usize| {
+        let texts = rows.iter().map(|r| r[column].as_str().unwrap_or_default());
+        texts.collect::<Vec<_>>()
+    };
+    let Some(at) = rows.iter().position(|r| r[1] == proof["turn_id"]) else {
+        return;
+    };
+    let (first, last) = super::agent_tools::quoted_from(&texts(2), &texts(3), at, quote);
+    proof["said"] =
+        json!({"ids":[rows[first][1], rows[last][1]],"at":[rows[first][0], rows[last][0]]});
+}
+
+/// The first and last positions at which cited words can have been said. One
+/// piece of evidence follows another only if it is later either way.
+pub(super) fn said(proof: &Value) -> Option<(u64, u64)> {
+    let own = proof["index"].as_u64();
+    let at = &proof["said"]["at"];
+    at[0].as_u64().or(own).zip(at[1].as_u64().or(own))
+}
+pub(super) fn follows(later: &Value, earlier: &Value) -> bool {
+    said(later)
+        .zip(said(earlier))
+        .is_some_and(|((first, _), (_, last))| first > last)
 }
 pub(super) fn new_id(topics: &[Topic], memory: &Value) -> String {
     let mut n = topics.len() + 1;
@@ -122,6 +170,21 @@ fn answers_earlier_question(item: &Topic, change: &Value, turn: &Value) -> bool 
                     .iter()
                     .any(|s| s["index"].as_u64().is_some_and(|i| i < end))
         })
+}
+
+/// Compare transcript positions. Turn IDs survive edits and need not be
+/// chronological after inserting a missed turn. A verified reading can also
+/// revise what the same turn was taken to say.
+fn supersedes(turn: &Value, quote: &str, previous: &Value) -> bool {
+    let proof = evidence(turn, quote);
+    follows(&proof, previous)
+        || ((turn["audio_verified"] == true || turn["user_verified"] == true)
+            && turn["turn_id"].is_u64()
+            && previous["turn_id"] == turn["turn_id"]
+            // Another caption's words are not a new reading of this one.
+            && [&proof, previous].iter().all(|v| {
+                said(v).is_some_and(|(first, last)| first == last && v["index"] == first)
+            }))
 }
 
 fn answers_later_in_turn(item: &Topic, change: &Value, turn: &Value, answer: &str) -> bool {
@@ -317,7 +380,18 @@ fn update_question(
             s["index"]
                 .as_u64()
                 .is_some_and(|i| i as usize > end || (i as usize == end && !later_in_turn))
+                && !follows(proof, s)
         }) {
+            return false;
+        }
+        // Words from before the deferral cannot settle what was put off.
+        if q.state == Deferred
+            && status != Deferred
+            && let Some(deferral) = &q.answer
+            && !turns.get(end).is_some_and(|t| {
+                supersedes(t, proof["quote"].as_str().unwrap_or_default(), deferral)
+            })
+        {
             return false;
         }
         q.answer = Some(proof.clone());
@@ -417,6 +491,65 @@ pub(super) fn sync_questions(item: &mut Topic) {
             "progress".into(),
             json!(if partial { "partial" } else { "open" }),
         );
+    } else if matches!(item.status, TopicStatus::Covered)
+        && item
+            .questions
+            .iter()
+            .any(|q| q.state == AnswerState::Deferred)
+    {
+        // Answering one parked question leaves its siblings parked.
+        item.status = TopicStatus::Deferred;
+    }
+}
+
+/// The question an action follows up, by permanent ID. The question has to be
+/// deferred and asked by then. A revision keeps the link it already has.
+fn link(
+    memory: &mut Value,
+    item: &mut Topic,
+    change: &Value,
+    turn: &Value,
+    entry: &str,
+    text: &str,
+) -> String {
+    let Some(at) = item
+        .questions
+        .iter()
+        .position(|q| !q.intent.is_empty() && change["follow_up"] == q.intent)
+    else {
+        return String::new();
+    };
+    super::agent_tools::number(memory, item.questions[at..=at].iter_mut());
+    let q = &item.questions[at];
+    let kept = item
+        .related
+        .iter()
+        .find(|h| {
+            if entry.is_empty() {
+                hint_key(&h.text) == hint_key(text)
+            } else {
+                h.entry_id == entry
+            }
+        })
+        .map(|h| h.follow_up.as_str())
+        .filter(|id| {
+            // A merge may have folded the linked question into this one.
+            std::iter::successors(Some(*id), |id| memory["question_aliases"][id].as_str())
+                .take(32)
+                .any(|id| id == q.question_id)
+        });
+    let quote = change["quote"].as_str().unwrap_or_default();
+    let asked = q.sources.first().and_then(said);
+    if let Some(id) = kept {
+        id.to_owned()
+    } else if q.state == AnswerState::Deferred
+        && asked
+            .zip(said(&evidence(turn, quote)))
+            .is_some_and(|((asked, _), (_, now))| asked <= now)
+    {
+        q.question_id.clone()
+    } else {
+        String::new()
     }
 }
 
@@ -571,25 +704,37 @@ pub(super) fn merge(
                 && !matches!(kind, Some(Kind::Question | Kind::Deferred))
                 && change["state"] != "deferred"
         });
-        let revised_answer = covered_fact
+        // A later answer settles a question parked with its topic, unless the
+        // user parked it.
+        let parked = current.is_some_and(|i| {
+            let item = &state.topics[i];
+            matches!(item.status, TopicStatus::Deferred)
+                && item.fields.get("manual") == Some(&Value::Bool(false))
+                && valid_fact_kind
+                && !matches!(kind, Some(Kind::Question | Kind::Deferred))
+        });
+        let revised_answer = (covered_fact || parked)
             && matches!(change["state"].as_str(), Some("answered" | "negative"))
             && current.is_some_and(|i| {
                 state.topics[i].questions.iter().any(|q| {
                     change["intent"] == q.intent
-                        && q.answer.as_ref().is_some_and(|a| {
-                            // Compare transcript positions. Turn IDs survive edits and
-                            // need not be chronological after inserting a missed turn.
-                            a["index"]
-                                .as_u64()
-                                .zip(turn["index"].as_u64())
-                                .is_some_and(|(previous, next)| next > previous)
-                                || ((turn["audio_verified"] == true
-                                    || turn["user_verified"] == true)
-                                    && turn["turn_id"].is_u64()
-                                    && a["turn_id"] == turn["turn_id"])
-                        })
+                        && q.answer
+                            .as_ref()
+                            .is_some_and(|a| supersedes(turn, &quote, a))
                 })
             });
+        // People still commit to things after parking a topic, including to
+        // follow up its question. Recording that leaves the question as it is.
+        let commitment = kind == Some(Kind::Action)
+            && !text.is_empty()
+            && (parked && !revised_answer && change["state"] != "deferred"
+                || current.is_some_and(|i| {
+                    let item = &state.topics[i];
+                    open(item)
+                        && item.questions.iter().any(|q| {
+                            q.state == AnswerState::Deferred && change["follow_up"] == q.intent
+                        })
+                }));
         let supplement = covered_fact && !revised_answer && !text.is_empty();
         // A user edit, deletion or a newly added manual topic wins over an in-flight reply.
         // Several facts in one delta can still use the same newly created title.
@@ -624,6 +769,7 @@ pub(super) fn merge(
             let item = &state.topics[i];
             let returning = supplement
                 || revised_answer
+                || commitment
                 || change["kind"] == "question"
                     && item.fields.get("manual") != Some(&json!(true))
                     && (matches!(item.status, TopicStatus::Covered)
@@ -646,7 +792,11 @@ pub(super) fn merge(
         }
         // A later fact may update the evidence and summary of an
         // automatically covered topic without changing its settled question.
-        let resolution = if supplement { &Value::Null } else { change };
+        let resolution = if supplement || commitment {
+            &Value::Null
+        } else {
+            change
+        };
         let status = field(resolution, "state", 16);
         let resolved = match status.as_str() {
             "answered" | "negative" | "deferred" => true,
@@ -746,7 +896,28 @@ pub(super) fn merge(
         if !intent.is_empty() {
             item.fields.insert("intent".into(), json!(intent));
         }
-        let proof = evidence(turn, &quote);
+        let mut proof = evidence(turn, &quote);
+        // Repeating an answer after a join does not blur where it was said,
+        // whichever caption shows it now.
+        if let Some((first, last)) = said(&proof).filter(|_| proof["said"].is_object())
+            && let Some(known) = item
+                .questions
+                .iter()
+                .filter(|q| change["intent"] == q.intent)
+                .filter_map(|q| q.answer.as_ref())
+                .find(|a| {
+                    a["quote"]
+                        .as_str()
+                        .is_some_and(|s| hint_key(s) == hint_key(&quote))
+                        && said(a).is_some_and(|(a, b)| first <= a && b <= last)
+                })
+        {
+            proof["said"] = if known["said"].is_object() {
+                known["said"].clone()
+            } else {
+                json!({"ids":[known["turn_id"], known["turn_id"]],"at":[known["index"], known["index"]]})
+            };
+        }
         if !update_question(
             &mut item,
             resolution,
@@ -784,6 +955,7 @@ pub(super) fn merge(
         // topic intact before attaching evidence or queuing an opportunity.
         if matches!(item.status, TopicStatus::Deferred)
             && !resolved
+            && !commitment
             && !item.questions.iter().any(SpokenQuestion::pending)
         {
             continue;
@@ -859,9 +1031,15 @@ pub(super) fn merge(
                 })
                 .map(|h| h.entry_id.clone())
                 .unwrap_or_default();
+            let follow_up = if kind == Kind::Action {
+                link(memory, &mut item, change, turn, &entry_id, &text)
+            } else {
+                String::new()
+            };
             super::board::attach(
                 &mut item,
                 Highlight {
+                    follow_up,
                     intent: if kind == Kind::Action {
                         change["intent"]
                             .as_str()
@@ -939,6 +1117,7 @@ pub(super) fn merge(
         super::opportunities::propose(state, &topic, data, &proof, question);
     }
     super::tasks::apply(state, before, available, data);
+    super::tasks::sync_follow_ups(state);
     super::merge::suggest(state, before, data);
     Some(())
 }
@@ -975,6 +1154,13 @@ fn refresh(v: &mut Value, lines: &[&str], rows: &[crate::store::TranscriptTurn])
     v["turn_id"] = json!(rows[i].turn_id);
     v["index"] = json!(i);
     v["speaker"] = json!(speaker);
+    // Positions move with the transcript. Where the words came from does not,
+    // whatever is joined or separated later.
+    let at = |id: &Value| rows.iter().position(|r| *id == r.turn_id);
+    let ids = &v["said"]["ids"];
+    if let Some((first, last)) = at(&ids[0]).zip(at(&ids[1])) {
+        v["said"]["at"] = json!([first, last]);
+    }
     true
 }
 
@@ -1088,6 +1274,19 @@ pub(super) fn reconcile_turns(
                 q.state = AnswerState::Open;
                 changed = true;
             }
+            // The user can edit away the words of an answer that stays in
+            // history. Like any other outcome, it no longer completes a task.
+            if let Some(proof) = q.answer.as_mut().and_then(Value::as_object_mut) {
+                let stands = proof["quote"].as_str().is_some_and(|quote| {
+                    rows.iter()
+                        .any(|r| proof["turn_id"] == r.turn_id && r.supports_result(quote))
+                });
+                if stands {
+                    proof.remove("superseded");
+                } else {
+                    proof.insert("superseded".into(), json!(true));
+                }
+            }
             true
         });
         if changed {
@@ -1133,6 +1332,7 @@ pub(super) fn reconcile_turns(
         }
         sync_questions(topic);
     }
+    super::tasks::sync_follow_ups(state);
 }
 
 // A replacement may include words already outside its quoted span. Trim the
@@ -2578,6 +2778,143 @@ mod tests {
             assert_eq!(open(&board.topics[0]), resumed);
             assert_eq!(board.topics[0].questions.len(), if resumed { 2 } else { 1 });
             assert!(!board.topics[0].questions[0].pending());
+        }
+    }
+
+    #[test]
+    fn a_later_answer_settles_an_automatically_deferred_topic_and_its_follow_up() {
+        let turns = [
+            ("Ada", "Who covers first aid? Who chairs?"),
+            ("Ada", "Later. I will ask HR and print the maps."),
+            ("Ada", "Maria covers first aid. Nobody chairs."),
+            ("Speaker 1 (?)", "I can cover first aid."),
+        ]
+        .iter()
+        .enumerate()
+        .map(
+            |(i, (speaker, text))| json!({"turn_id":i + 1,"index":i,"speaker":speaker,"text":text}),
+        )
+        .collect::<Vec<_>>();
+        let question = |intent: &str, text: &str| {
+            json!({"id":"item-1","title":"Safety","kind":"question","turn_id":1,
+            "quote":text,"question_text":text,"intent":intent,"question_turn_ids":[1],"state":"open"})
+        };
+        let defer = |intent: &str| {
+            json!({"id":"item-1","kind":"observation","turn_id":2,"quote":"Later.",
+            "intent":intent,"state":"deferred","known":"Later"})
+        };
+        let outcomes = |board: &MeetingTopics| {
+            let rows = super::super::tasks::context(board);
+            assert_eq!(rows.len(), 2);
+            [0, 1].map(|i| rows[i]["outcome"].clone())
+        };
+        let open_tasks = [Value::Null, Value::Null];
+        for (sibling, state, quote) in [
+            (false, "answered", "Maria covers first aid."),
+            (false, "negative", "Nobody"),
+            (true, "answered", "Maria covers first aid."),
+        ] {
+            let mut board = MeetingTopics::default();
+            let mut asked = vec![question("first-aid", "Who covers first aid?")];
+            asked[0]["id"] = Value::Null;
+            let mut parked = vec![defer("first-aid")];
+            if sibling {
+                asked.push(question("chair", "Who chairs?"));
+                parked.push(defer("chair"));
+            }
+            // The deferral parks the topic. Its follow-up is still recorded.
+            parked.push(
+                json!({"id":"item-1","kind":"action","turn_id":2,"quote":"ask HR",
+                "text":"Ask HR","intent":"ask-hr","state":"open","follow_up":"first-aid"}),
+            );
+            // A separate commitment from the same turn is kept without a link,
+            // whatever it claims about the question.
+            parked.push(
+                json!({"id":"item-1","kind":"action","turn_id":2,"quote":"print the maps",
+                "text":"Print maps","intent":"first-aid","state":"open"}),
+            );
+            merge(
+                &mut board,
+                &[],
+                &turns,
+                0..1,
+                &json!({"changes":asked}),
+                Some(""),
+            )
+            .unwrap();
+            let before = board.topics.clone();
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                1..2,
+                &json!({"changes":parked}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(matches!(board.topics[0].status, TopicStatus::Deferred));
+            assert!(
+                board.topics[0]
+                    .questions
+                    .iter()
+                    .all(|q| q.state == AnswerState::Deferred)
+            );
+            board = serde_json::from_value(json!(board)).unwrap();
+            let before = board.topics.clone();
+            let id = super::super::tasks::context(&board)[0]["id"].clone();
+            // A redundant action result cannot stand in for the answer.
+            let data = json!({"changes":[{"id":"item-1","kind":"observation","turn_id":3,"quote":quote,
+                    "intent":"first-aid","state":state,"known":quote,"gaps":[]}],
+                "action_results":[{"id":id,"outcome":"completed","turn_id":3,"quote":quote}]});
+
+            // A deferral by the user stays in force.
+            let mut manual = board.clone();
+            manual.topics[0].fields.insert("manual".into(), json!(true));
+            let held = manual.topics.clone();
+            merge(&mut manual, &held, &turns, 2..3, &data, Some("")).unwrap();
+            assert_eq!(json!(manual.topics), json!(held));
+            assert_eq!(outcomes(&manual), open_tasks);
+
+            // So does one that only an unconfirmed speaker or another question settles.
+            let mut provisional = data.clone();
+            for row in ["changes", "action_results"] {
+                provisional[row][0]["turn_id"] = json!(4);
+                provisional[row][0]["quote"] = json!("I can cover first aid.");
+            }
+            let mut unknown = data.clone();
+            unknown["changes"][0]["intent"] = json!("parking");
+            for (range, refused) in [(3..4, provisional), (2..3, unknown)] {
+                let mut other = board.clone();
+                merge(&mut other, &before, &turns, range, &refused, Some("")).unwrap();
+                assert_eq!(json!(other.topics), json!(before));
+                assert_eq!(outcomes(&other), open_tasks);
+            }
+
+            merge(&mut board, &before, &turns, 2..3, &data, Some("")).unwrap();
+            let topic = &board.topics[0];
+            assert_eq!(json!(topic.questions[0].state), state);
+            assert_eq!(topic.questions[0].answer.as_ref().unwrap()["turn_id"], 3);
+            // A question still parked keeps the topic parked.
+            let expected = if sibling { "deferred" } else { "covered" };
+            assert_eq!(json!(topic.status), expected);
+            assert_eq!(outcomes(&board), [json!("completed"), Value::Null]);
+
+            // Asking again withdraws the answer.
+            let before = board.topics.clone();
+            let mut again = question("first-aid", "cover first aid");
+            again["turn_id"] = json!(4);
+            again["question_turn_ids"] = json!([4]);
+            merge(
+                &mut board,
+                &before,
+                &turns,
+                3..4,
+                &json!({"changes":[again]}),
+                Some(""),
+            )
+            .unwrap();
+            assert!(board.topics[0].questions[0].pending());
+            assert_eq!(outcomes(&board), open_tasks);
         }
     }
 

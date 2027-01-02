@@ -338,6 +338,191 @@ pub(in crate::desktop) fn moved_quote(
     before.conserved(after).then_some(target)
 }
 
+/// A word, symbol or character of a script without spaces, with its place in
+/// the text it was read from.
+struct Token {
+    row: usize,
+    range: std::ops::Range<usize>,
+    key: String,
+}
+
+fn tokens(row: usize, text: &str) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    let mut previous = ' ';
+    while let Some((at, c)) = chars.next() {
+        let word = |c: char| c.is_alphanumeric() && !Wording::spaceless(c);
+        let next = chars.peek().map(|(_, c)| *c);
+        let decimal =
+            decimal_mark(c) && previous.is_numeric() && next.is_some_and(char::is_numeric);
+        let separator = c.is_whitespace() || Wording::sentence_punctuation(c);
+        let end = at + c.len_utf8();
+        let joins = decimal || is_combining_mark(c) || word(c);
+        let open = out.last_mut().filter(|t| t.range.end == at && joins);
+        if let Some(token) = open.filter(|_| !word(c) || word(previous) || decimal_mark(previous)) {
+            token.range.end = end;
+        } else if !separator {
+            out.push(Token {
+                row,
+                range: at..end,
+                key: String::new(),
+            });
+        }
+        // A mark belongs to the letter under it.
+        if !is_combining_mark(c) {
+            previous = c;
+        }
+    }
+    for token in &mut out {
+        let text = text[token.range.clone()].nfd();
+        token.key = text.flat_map(char::to_lowercase).nfd().collect();
+    }
+    out
+}
+
+fn decimal_mark(c: char) -> bool {
+    matches!(c, '.' | ',' | ':')
+}
+
+/// The first and last caption that each token of a corrected join can come from.
+/// Several ways to keep the most words in place can explain the same edit. Each
+/// is judged by itself, and a token can come from anywhere that one allows.
+fn origins(spoken: &[Token], display: &[Token]) -> Option<Vec<(usize, usize)>> {
+    // A caption edited into a long text is not worth comparing in full.
+    const LIMIT: usize = 4_000_000;
+    let (n, m) = (display.len(), spoken.len());
+    let width = m + 1;
+    let size = (n + 1).checked_mul(width).filter(|n| *n <= LIMIT)?;
+    let last = m.checked_sub(1)?;
+    let same = |i: usize, j: usize| display[i].key == spoken[j].key;
+    let (mut before, mut after) = (vec![0; size], vec![0; size]);
+    for i in 0..n {
+        for j in 0..m {
+            before[(i + 1) * width + j + 1] = if same(i, j) {
+                before[i * width + j] + 1
+            } else {
+                before[i * width + j + 1].max(before[(i + 1) * width + j])
+            };
+        }
+    }
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            after[i * width + j] = if same(i, j) {
+                after[(i + 1) * width + j + 1] + 1
+            } else {
+                after[(i + 1) * width + j].max(after[i * width + j + 1])
+            };
+        }
+    }
+    let mut out = vec![(last, 0); n];
+    let mut widen = |i: usize, first: usize, last: usize| {
+        out[i] = (out[i].0.min(first), out[i].1.max(last));
+    };
+    // Kept words by how many are kept before them, counted from one between
+    // the two ends of the text. Any two in order from neighboring groups
+    // follow each other in some best alignment.
+    let most = after[0];
+    let mut kept = vec![Vec::new(); most + 2];
+    kept[0].push((0, 0));
+    kept[most + 1].push((n + 1, m + 1));
+    for i in 0..n {
+        for j in 0..m {
+            let rank = before[i * width + j];
+            if same(i, j) && rank + 1 + after[(i + 1) * width + j + 1] == most {
+                kept[rank + 1].push((i + 1, j + 1));
+                widen(i, j, j);
+            }
+        }
+    }
+    let mut work = 0;
+    for pair in kept.windows(2) {
+        for &(from, start) in &pair[0] {
+            for &(to, end) in &pair[1] {
+                work += 1;
+                if to > from && end > start {
+                    let (added, removed) = (to - 1 - from, end - 1 - start);
+                    // Words that replace at least as many others take their
+                    // place. Added ones can belong to either side.
+                    let (first, until) = if removed >= added {
+                        (start, end.saturating_sub(2))
+                    } else {
+                        (start.saturating_sub(1), last.min(end - 1))
+                    };
+                    (from..to - 1).for_each(|i| widen(i, first, until));
+                    work += added;
+                }
+                if work > LIMIT {
+                    return None;
+                }
+            }
+        }
+    }
+    let row = |j: usize| spoken[j].row;
+    Some(out.iter().map(|&(a, b)| (row(a), row(b))).collect())
+}
+
+/// The physical captions, first to last, that the words quoted from one caption
+/// of a join can come from. Joined captions show the same words in the same
+/// order, apart from later corrections.
+pub(in crate::desktop) fn quoted_from(
+    physical: &[&str],
+    shown: &[&str],
+    at: usize,
+    quote: &str,
+) -> (usize, usize) {
+    let read = |texts: &[&str]| {
+        let rows = texts.iter().enumerate();
+        rows.flat_map(|(row, text)| tokens(row, text))
+            .collect::<Vec<_>>()
+    };
+    let (spoken, display) = (read(physical), read(shown));
+    let whole_join = (0, physical.len().saturating_sub(1));
+    let Some(text) = shown.get(at).filter(|_| !quote.is_empty()) else {
+        return whole_join;
+    };
+    // Each place that shows the quote, and whether it ends at word edges. A
+    // short answer can also be the beginning of a longer word.
+    let found = text
+        .char_indices()
+        .filter(|(start, _)| text[*start..].starts_with(quote))
+        .map(|(start, _)| {
+            let end = start + quote.len();
+            let hit = (0..display.len())
+                .filter(|&i| {
+                    let t = &display[i];
+                    t.row == at && t.range.start < end && t.range.end > start
+                })
+                .collect::<Vec<_>>();
+            let whole = hit.iter().all(|&i| {
+                let range = &display[i].range;
+                range.start >= start && range.end <= end
+            });
+            (hit, whole)
+        })
+        .filter(|(hit, _)| !hit.is_empty())
+        .collect::<Vec<_>>();
+    let partial = !found.iter().any(|(_, whole)| *whole);
+    let hits = found
+        .iter()
+        .filter(|(_, whole)| partial || *whole)
+        .flat_map(|(hit, _)| hit.iter().copied());
+    let places = if spoken
+        .iter()
+        .map(|t| &t.key)
+        .eq(display.iter().map(|t| &t.key))
+    {
+        Some(spoken.iter().map(|t| (t.row, t.row)).collect())
+    } else {
+        origins(&spoken, &display)
+    };
+    places
+        .and_then(|places| {
+            hits.map(|i| places[i])
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        })
+        .unwrap_or(whole_join)
+}
+
 fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a str) -> &'a str {
     if row.attributes(old)
         && let Some(edit) = &row.attribution

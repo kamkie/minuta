@@ -182,6 +182,9 @@ pub struct Highlight {
     pub topic: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub replaces: String,
+    // ID of the deferred question whose answer completes this action.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub follow_up: String,
     pub kind: Kind,
     pub text: String,
     pub turn_id: u64,

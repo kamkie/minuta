@@ -3347,3 +3347,1217 @@ fn cosmetic_source_reanchors_preserve_progress_until_the_question_changes() {
     assert_eq!(q.state, AnswerState::Open);
     assert!(q.answer.is_none() && q.gaps.is_empty() && q.known.is_empty());
 }
+
+const FIRST_AID: &str = "[00:01] Ada · I will order the badges\n\
+[00:05] Ada · Who covers first aid? Who chairs?\n\
+[00:09] Ben · Let's come back to that. I will ask HR, and I will print the maps\n\
+[00:20] Ada · Maria covers first aid\n\
+[00:30] Ada · Actually nobody covers first aid\n\
+[00:40] Speaker 1 (?) · I can cover first aid";
+
+fn first_aid(topic: &str) -> Value {
+    json!([
+        {"op":"open_question","topic_id":topic,"text":"Who covers first aid?","intent":"first-aid","turn_ids":[2],"ref":"first-aid"},
+        {"op":"update_question","question_id":"first-aid","state":"deferred","known":"Ask HR",
+            "answer_turn_id":3,"answer_quote":"come back to that"},
+        {"op":"add_fact","topic_id":topic,"kind":"action","text":"Ask HR about first aid","turn_id":3,
+            "quote":"I will ask HR","follow_up_question_id":"first-aid"}
+    ])
+}
+
+/// A parked question with three open tasks. Only the HR one follows it up.
+struct Parked {
+    live: Live,
+    topic: String,
+    badges: String,
+    hr: String,
+    maps: String,
+}
+
+impl Parked {
+    fn new() -> Self {
+        let mut live = Live::new(FIRST_AID);
+        let mut ops = vec![json!({"op":"create_topic","title":"Safety","ref":"new-1"})];
+        ops.extend(first_aid("new-1").as_array().unwrap().clone());
+        ops.extend([
+            // Nobody can follow up a question before it is asked.
+            json!({"op":"add_fact","topic_id":"new-1","kind":"action","text":"Order badges","turn_id":1,
+                "quote":"order the badges","follow_up_question_id":"first-aid"}),
+            json!({"op":"add_fact","topic_id":"new-1","kind":"action","text":"Print maps","turn_id":3,"quote":"print the maps"}),
+        ]);
+        let reply = live.board(json!(ops));
+        assert_eq!(statuses(&reply), ["ok"; 6], "{reply}");
+        assert_eq!(reply["results"][3]["follow_up_question_id"], "q-1");
+        assert!(reply["results"][4]["follow_up_question_id"].is_null());
+        let topic = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+        let task = |i: usize| {
+            let entry = reply["results"][i]["entry_id"].as_str().unwrap();
+            format!("{topic}/{entry}")
+        };
+        let (hr, badges, maps) = (task(3), task(4), task(5));
+        Self {
+            live,
+            topic,
+            badges,
+            hr,
+            maps,
+        }
+    }
+
+    fn answer(&mut self, state: &str) -> Value {
+        let (turn, quote) = if state == "answered" {
+            (4, "Maria covers first aid")
+        } else {
+            (5, "nobody covers first aid")
+        };
+        let reply = self
+            .live
+            .board(json!([{"op":"update_question","question_id":"q-1",
+            "state":state,"answer":quote,"answer_turn_id":turn,"answer_quote":quote}]));
+        reply["results"][0].clone()
+    }
+
+    fn outcome(&self, id: &str) -> Value {
+        let rows = tasks::context(&self.live.topics);
+        let found = rows.iter().filter(|r| r["id"] == id).collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{id}");
+        found[0]["outcome"].clone()
+    }
+
+    /// Whether the follow-up is completed. The other commitments never are.
+    fn done(&self) -> bool {
+        assert!(self.outcome(&self.badges).is_null());
+        assert!(self.outcome(&self.maps).is_null());
+        self.outcome(&self.hr) == "completed"
+    }
+
+    fn status(&self) -> Value {
+        json!(self.live.topic(&self.topic).status)
+    }
+
+    fn reload(&mut self) {
+        self.live.topics = serde_json::from_value(json!(self.live.topics)).unwrap();
+    }
+
+    fn briefing(&mut self) -> Value {
+        self.live.lend(|engine, m| engine.briefing(m))
+    }
+}
+
+#[test]
+fn a_later_answer_settles_a_deferred_question_and_only_its_follow_up() {
+    for status in ["open", "deferred"] {
+        for state in ["answered", "negative"] {
+            let mut p = Parked::new();
+            if status != "open" {
+                let reply = p
+                    .live
+                    .board(json!([{"op":"update_topic","topic_id":p.topic,"status":status}]));
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            }
+            p.reload();
+            assert_eq!(
+                p.briefing()["deferred_questions"],
+                json!([{"question_id":"q-1","topic_id":p.topic,"text":"Who covers first aid?"}])
+            );
+            assert!(!p.done());
+            let reply = p.answer(state);
+            assert_eq!(reply["status"], "ok", "{status} {state} {reply}");
+            p.reload();
+            let q = &p.live.topic(&p.topic).questions[0];
+            assert_eq!(json!(q.state), state);
+            assert!(p.done());
+            assert!(p.briefing()["deferred_questions"].is_null());
+            // A topic parked for this question is settled with it.
+            let expected = if status == "open" { "open" } else { "covered" };
+            assert_eq!(p.status(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_topic_stays_parked_until_its_last_deferred_question_is_answered() {
+    let mut p = Parked::new();
+    let reply = p.live.board(json!([
+        {"op":"open_question","topic_id":p.topic,"text":"Who chairs?","intent":"chair","turn_ids":[2]},
+        {"op":"update_question","question_id":"q-2","state":"deferred","known":"Later",
+            "answer_turn_id":3,"answer_quote":"come back to that"},
+        {"op":"update_topic","topic_id":p.topic,"status":"covered"},
+        {"op":"update_topic","topic_id":p.topic,"status":"deferred"}
+    ]));
+    assert_eq!(reply["results"][2]["code"], "questions_deferred", "{reply}");
+    assert_eq!(p.status(), "deferred");
+    assert_eq!(p.answer("answered")["status"], "ok");
+    assert!(p.done());
+    assert_eq!(p.status(), "deferred");
+    let reply = p.live.board(
+        json!([{"op":"update_question","question_id":"q-2","state":"negative","answer":"Nobody",
+        "answer_turn_id":5,"answer_quote":"nobody"}]),
+    );
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(p.status(), "covered");
+}
+
+#[test]
+fn only_a_deferred_question_on_the_same_topic_can_have_a_follow_up() {
+    let mut live = Live::new(FIRST_AID);
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Safety","ref":"new-1"},
+        {"op":"create_topic","title":"Venue","ref":"new-2"},
+        {"op":"open_question","topic_id":"new-1","text":"Who covers first aid?","intent":"first-aid","turn_ids":[2]},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Print maps","turn_id":3,
+            "quote":"print the maps","follow_up_question_id":"q-1"},
+        {"op":"update_question","question_id":"q-1","state":"deferred","known":"Later",
+            "answer_turn_id":3,"answer_quote":"come back to that"},
+        {"op":"add_fact","topic_id":"new-2","kind":"action","text":"Ask HR","turn_id":3,
+            "quote":"ask HR","follow_up_question_id":"q-1"},
+        {"op":"update_question","question_id":"q-1","state":"answered","answer":"Maria",
+            "answer_turn_id":4,"answer_quote":"Maria covers first aid"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 7], "{reply}");
+    let rows = tasks::context(&live.topics);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["outcome"].is_null()), "{rows:?}");
+}
+
+#[test]
+fn a_follow_up_can_be_recorded_on_a_parked_topic_and_revised() {
+    let mut p = Parked::new();
+    let entry = p.hr.rsplit_once('/').unwrap().1.to_owned();
+    let revise = |text: &str, link: Value| {
+        json!({"op":"add_fact","kind":"action","text":text,"turn_id":3,"quote":"I will ask HR",
+            "replaces_entry_id":entry,"follow_up_question_id":link})
+    };
+    let mut keep = revise("Ask HR by Friday", json!("q-1"));
+    keep["topic_id"] = json!(p.topic);
+    let reply = p.live.board(json!([
+        {"op":"update_topic","topic_id":p.topic,"status":"deferred"}, keep
+    ]));
+    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+    assert_eq!(p.status(), "deferred");
+    p.answer("answered");
+    assert!(p.done());
+    // A detail added after the answer keeps the link. A new commitment drops it.
+    for (text, link, done) in [
+        ("Ask HR by Monday", json!("q-1"), true),
+        ("Thank HR", Value::Null, false),
+    ] {
+        let mut op = revise(text, link);
+        op["topic_id"] = json!(p.topic);
+        let reply = p.live.board(json!([op]));
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(p.done(), done, "{text}");
+    }
+}
+
+#[test]
+fn a_refused_answer_leaves_the_follow_up_open() {
+    // The user's own deferral wins.
+    let mut p = Parked::new();
+    let _ = crate::desktop::A::Later(0).set_topic_status(&mut p.live.topics);
+    assert!(p.briefing()["deferred_questions"].is_null());
+    let reply = p.answer("answered");
+    assert_eq!(reply["code"], "closed_by_user", "{reply}");
+    assert!(!p.done());
+
+    let mut p = Parked::new();
+    let reply = p.live.board(
+        json!([{"op":"update_question","question_id":"q-1","state":"answered",
+        "answer":"Someone","answer_turn_id":6,"answer_quote":"I can cover first aid"}]),
+    );
+    assert_eq!(
+        reply["results"][0]["code"], "speaker_unconfirmed",
+        "{reply}"
+    );
+    assert!(!p.done());
+}
+
+#[test]
+fn a_later_answer_keeps_task_results_the_user_set() {
+    for clicks in [1, 2] {
+        let mut p = Parked::new();
+        for _ in 0..clicks {
+            assert!(tasks::toggle(&mut p.live.topics, &p.hr));
+        }
+        let before = p.live.topics.memory["task_results"].clone();
+        assert_eq!(p.answer("answered")["status"], "ok");
+        assert_eq!(p.live.topics.memory["task_results"], before);
+        p.live
+            .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
+        assert_eq!(p.live.topics.memory["task_results"], before);
+    }
+}
+
+#[test]
+fn a_follow_up_reopens_when_its_answer_is_withdrawn_or_loses_its_evidence() {
+    let mut p = Parked::new();
+    p.answer("answered");
+    // A revised answer carries the follow-up along.
+    assert_eq!(p.answer("negative")["status"], "ok");
+    assert_eq!(p.live.topics.memory["task_results"][&p.hr]["turn_id"], 5);
+    assert!(p.done());
+
+    let mut edited = p.live.topics.clone();
+    let mut rows = p.live.rows.clone();
+    rows[4].manual_edit = Some("Maria does".into());
+    conversation::reconcile_turns(&mut edited, &p.live.transcript, &rows);
+    assert!(edited.memory["task_results"][&p.hr].is_null());
+    tasks::sync_follow_ups(&mut edited);
+    assert!(edited.memory["task_results"][&p.hr].is_null());
+    // Undoing the edit brings the result back.
+    conversation::reconcile_turns(&mut edited, &p.live.transcript, &p.live.rows);
+    assert_eq!(edited.memory["task_results"][&p.hr]["turn_id"], 5);
+
+    let reply = p
+        .live
+        .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert!(!p.done());
+}
+
+#[test]
+fn asking_the_question_again_reopens_its_follow_up() {
+    let mut p = Parked::new();
+    p.answer("answered");
+    assert!(p.done());
+    let reply = p.live.board(
+        json!([{"op":"open_question","topic_id":p.topic,"text":"Who covers first aid?",
+        "intent":"first-aid","turn_ids":[6]}]),
+    );
+    assert_eq!(reply["results"][0]["state"], "open", "{reply}");
+    assert_eq!(reply["results"][0]["question_id"], "q-1");
+    assert!(!p.done());
+}
+
+#[test]
+fn a_follow_up_keeps_its_identity_through_merge_split_and_undo() {
+    // Split nothing, the question with its follow-up, or the question alone.
+    for split in 0..3 {
+        let mut p = Parked::new();
+        // The target has an unrelated task with the same text.
+        let reply = p.live.board(json!([
+            {"op":"create_topic","title":"Venue","ref":"new-1"},
+            {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR about first aid","turn_id":1,"quote":"I will order"},
+            {"op":"merge_topics","source_topic_ids":[p.topic],"target_topic_id":"new-1"}
+        ]));
+        assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+        let venue = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+        let other = format!(
+            "{venue}/{}",
+            reply["results"][1]["entry_id"].as_str().unwrap()
+        );
+        if split > 0 {
+            let related = &p.live.topic(&venue).related;
+            let hr = related.iter().find(|h| !h.follow_up.is_empty()).unwrap();
+            let mut moved = vec![json!("q-1")];
+            if split == 1 {
+                moved.push(json!(hr.entry_id));
+            }
+            let reply = p
+                .live
+                .board(json!([{"op":"split_topic","source_topic_id":venue,
+                "new_title":"First aid","move_entry_ids":moved}]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        }
+        p.reload();
+        assert_eq!(p.answer("answered")["status"], "ok");
+        assert!(p.done());
+        p.reload();
+        merge::undo(&mut p.live.topics).unwrap();
+        p.reload();
+        assert!(p.done(), "{split}");
+        assert!(p.outcome(&other).is_null());
+    }
+}
+
+#[test]
+fn undoing_a_merge_of_identical_deferred_questions_restores_each_follow_up() {
+    for (source, target) in [(0, 1), (1, 0)] {
+        let mut live = Live::new(FIRST_AID);
+        let mut ids = Vec::new();
+        let mut tasks = Vec::new();
+        for (title, text) in [
+            ("Safety", "Ask HR about first aid"),
+            ("Venue", "Ask the venue"),
+        ] {
+            let made = live.board(json!([{"op":"create_topic","title":title}]));
+            let id = made["results"][0]["topic_id"].as_str().unwrap().to_owned();
+            let mut ops = first_aid(&id);
+            ops[2]["text"] = json!(text);
+            let reply = live.board(ops);
+            assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
+            tasks.push(format!(
+                "{id}/{}",
+                reply["results"][2]["entry_id"].as_str().unwrap()
+            ));
+            ids.push(id);
+        }
+        let done = |live: &Live| {
+            let rows = tasks::context(&live.topics);
+            [0, 1].map(|i| {
+                let row = rows.iter().find(|r| r["id"] == tasks[i].as_str()).unwrap();
+                row["outcome"] == "completed"
+            })
+        };
+        let reply = live.board(
+            json!([{"op":"merge_topics","source_topic_ids":[ids[source]],"target_topic_id":ids[target]},
+            {"op":"update_question","question_id":format!("q-{}", source + 1),"state":"answered",
+                "answer":"Maria","answer_turn_id":4,"answer_quote":"Maria covers first aid"}]),
+        );
+        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        assert_eq!(done(&live), [true, true]);
+        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
+        merge::undo(&mut live.topics).unwrap();
+        // The source question is deferred again, and so is its follow-up.
+        assert_eq!(
+            live.topic(&ids[source]).questions[0].state,
+            AnswerState::Deferred
+        );
+        assert_eq!(done(&live), [target == 0, target == 1]);
+        // Each question answers for its own follow-up again.
+        let reply = live.board(
+            json!([{"op":"update_question","question_id":format!("q-{}", source + 1),
+            "state":"negative","answer":"Nobody","answer_turn_id":5,"answer_quote":"nobody"}]),
+        );
+        assert_eq!(statuses(&reply), ["ok"], "{reply}");
+        assert_eq!(done(&live), [true, true]);
+    }
+}
+
+#[test]
+fn undoing_a_merge_that_parked_the_target_restores_its_status() {
+    let mut p = Parked::new();
+    let reply = p.live.board(json!([
+        {"op":"create_topic","title":"Venue","ref":"new-1"},
+        {"op":"add_fact","topic_id":"new-1","kind":"observation","text":"Badges","turn_id":1,"quote":"badges"},
+        {"op":"update_topic","topic_id":"new-1","status":"covered"},
+        {"op":"merge_topics","source_topic_ids":[p.topic],"target_topic_id":"new-1"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 4], "{reply}");
+    let venue = reply["results"][0]["topic_id"].as_str().unwrap();
+    assert_eq!(json!(p.live.topic(venue).status), "deferred");
+    merge::undo(&mut p.live.topics).unwrap();
+    assert_eq!(json!(p.live.topic(venue).status), "covered");
+}
+
+#[test]
+fn correcting_a_follow_up_into_another_commitment_unlinks_it() {
+    for answered in [false, true] {
+        for (caption, op, linked) in [
+            ("I will ask human resources", json!({"reanchor":true}), true),
+            (
+                "I will print posters",
+                json!({"text":"Print the posters"}),
+                false,
+            ),
+        ] {
+            let mut p = Parked::new();
+            if answered {
+                p.answer("answered");
+                assert!(p.done());
+            }
+            let text = p.live.rows[2].raw_text.replace("I will ask HR", caption);
+            p.live.transcript = p.live.transcript.replace("I will ask HR", caption);
+            p.live.rows[2].display_text = text;
+            let mut op = op;
+            op["op"] = json!("revise_source");
+            op["topic_id"] = json!(p.topic);
+            op["entry_id"] = json!(p.hr.rsplit_once('/').unwrap().1);
+            op["turn_id"] = json!(3);
+            op["quote"] = json!(caption);
+            let reply = p.live.board(json!([op]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            if !answered {
+                assert_eq!(p.answer("answered")["status"], "ok");
+            }
+            assert_eq!(p.done(), linked, "{answered} {caption}");
+        }
+    }
+}
+
+#[test]
+fn a_changed_link_is_a_revision_of_the_task() {
+    let mut p = Parked::new();
+    let revise = |link: Value| {
+        json!([{"op":"add_fact","topic_id":p.topic,"kind":"action","text":"Ask HR about first aid",
+            "turn_id":3,"quote":"I will ask HR","replaces_entry_id":p.hr.rsplit_once('/').unwrap().1,
+            "follow_up_question_id":link}])
+    };
+    let (drop, keep) = (revise(Value::Null), revise(json!("q-1")));
+    let old = p.live.rev("board_rev");
+    assert_eq!(statuses(&p.live.board(drop)), ["ok"]);
+    // An update prepared before that cannot bring the link back.
+    let reply = p
+        .live
+        .call(spec::BOARD, json!({"base_rev":old,"ops":keep.clone()}));
+    assert_eq!(statuses(&reply), ["stale"], "{reply}");
+    assert_eq!(statuses(&p.live.board(keep)), ["ok"]);
+    p.answer("answered");
+    assert!(p.done());
+}
+
+#[test]
+fn only_words_after_the_deferral_settle_it() {
+    let mut live = Live::new(
+        "[00:01] Ada · Who covers first aid?\n\
+[00:05] Ben · Maria might cover it\n\
+[00:09] Ada · Let's park that. I will ask HR\n\
+[00:20] Ben · Maria will cover it\n\
+[00:30] Ada · I will still ask HR",
+    );
+    let reply = live.board(json!([
+        {"op":"create_topic","title":"Safety","ref":"new-1"},
+        {"op":"open_question","topic_id":"new-1","text":"Who covers first aid?","intent":"first-aid","turn_ids":[1]},
+        {"op":"update_question","question_id":"q-1","state":"deferred","known":"Later",
+            "answer_turn_id":3,"answer_quote":"park that"},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR","turn_id":3,
+            "quote":"I will ask HR","follow_up_question_id":"q-1"},
+        {"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR anyway","turn_id":5,
+            "quote":"I will still ask HR","follow_up_question_id":"q-1"}
+    ]));
+    assert_eq!(statuses(&reply), ["ok"; 5], "{reply}");
+    let outcomes = |live: &Live| {
+        let rows = tasks::context(&live.topics);
+        [0, 1].map(|i| rows[i]["outcome"].clone())
+    };
+    let answer = |turn: u64, quote: &str| {
+        json!([{"op":"update_question","question_id":"q-1","state":"answered","answer":"Maria",
+            "answer_turn_id":turn,"answer_quote":quote}])
+    };
+    let reply = live.board(answer(2, "Maria might cover it"));
+    assert_eq!(reply["results"][0]["code"], "not_accepted", "{reply}");
+    assert_eq!(
+        live.topics.topics[0].questions[0].state,
+        AnswerState::Deferred
+    );
+    assert_eq!(outcomes(&live), [Value::Null, Value::Null]);
+    // A task taken on after the answer was not waiting for it.
+    let reply = live.board(answer(4, "Maria will cover it"));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(outcomes(&live), [json!("completed"), Value::Null]);
+}
+
+#[test]
+fn a_follow_up_revised_after_chained_merges_stays_settled_through_undo() {
+    let mut p = Parked::new();
+    let mut from = p.topic.clone();
+    for title in ["Venue", "Event"] {
+        let reply = p.live.board(json!([
+            {"op":"create_topic","title":title,"ref":"new-1"},
+            {"op":"merge_topics","source_topic_ids":[from],"target_topic_id":"new-1"}
+        ]));
+        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        from = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+    }
+    let related = &p.live.topic(&from).related;
+    let entry = related.iter().find(|h| !h.follow_up.is_empty()).unwrap();
+    let revise = json!([{"op":"add_fact","topic_id":from,"kind":"action","text":"Ask HR about Maria",
+        "turn_id":4,"quote":"Maria covers","replaces_entry_id":entry.entry_id,
+        "follow_up_question_id":"q-1"}]);
+    assert_eq!(statuses(&p.live.board(revise)), ["ok"]);
+    assert_eq!(p.answer("negative")["status"], "ok");
+    assert!(p.done());
+    for _ in 0..2 {
+        p.reload();
+        merge::undo(&mut p.live.topics).unwrap();
+        assert!(p.done());
+    }
+    conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
+    assert!(p.done());
+    let hr = p.live.topic(&p.topic).related.iter();
+    assert_eq!(hr.filter(|h| h.text == "Ask HR about Maria").count(), 1);
+}
+
+/// Answer q-1 through the Agent's tools or an Astra Live update.
+fn settle(live: &mut Live, agent: bool, turn: u64, quote: &str) {
+    if agent {
+        live.board(json!([{"op":"update_question","question_id":"q-1",
+            "state":"answered","answer":"Maria","answer_turn_id":turn,"answer_quote":quote}]));
+        return;
+    }
+    let before = live.topics.topics.clone();
+    let reply = json!({"changes":[{"id":topic_key(&before[0]),"kind":"observation","turn_id":turn,
+        "quote":quote,"intent":"cover","state":"answered","known":"Maria","gaps":[]}]});
+    crate::desktop::assistant::merge_memory(
+        &mut live.topics,
+        &live.transcript,
+        &live.rows,
+        &reply.to_string(),
+        0..live.rows.len(),
+        crate::desktop::assistant::MemoryContext {
+            live: None,
+            active: &[],
+            before: &before,
+            notes: Some(""),
+        },
+    )
+    .unwrap();
+}
+
+fn join(live: &mut Live, ids: &[u64], shown: u64) {
+    let all = ids.iter().map(|id| live.rows[*id as usize - 1].visible());
+    let all = all.collect::<Vec<_>>().join(" ");
+    let words = ids
+        .iter()
+        .map(|id| if *id == shown { all.as_str() } else { "" })
+        .collect::<Vec<_>>();
+    let rev = live.rev("transcript_rev");
+    let op = boundary(ids, &words);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+}
+
+/// Defer a question at one turn, with its follow-up from the same words.
+fn put_off(live: &mut Live, asked: u64, turn: u64, park: bool) {
+    let mut ops = vec![
+        json!({"op":"create_topic","title":"Safety","ref":"new-1"}),
+        json!({"op":"open_question","topic_id":"new-1","text":"Who covers it?","intent":"cover","turn_ids":[asked]}),
+        json!({"op":"update_question","question_id":"q-1","state":"deferred","known":"Later",
+            "answer_turn_id":turn,"answer_quote":"Park that"}),
+        json!({"op":"add_fact","topic_id":"new-1","kind":"action","text":"Ask HR","turn_id":turn,
+            "quote":"Ask HR","follow_up_question_id":"q-1"}),
+    ];
+    if park {
+        ops.push(json!({"op":"update_topic","topic_id":"new-1","status":"deferred"}));
+    }
+    let reply = live.board(json!(ops));
+    assert_eq!(reply["status"], "ok", "{reply}");
+}
+
+fn settled(live: &Live) -> [bool; 2] {
+    [
+        live.topics.topics[0].questions[0].state == AnswerState::Answered,
+        tasks::context(&live.topics)[0]["outcome"] == "completed",
+    ]
+}
+
+#[test]
+fn joining_captions_keeps_the_order_in_which_words_were_said() {
+    for (quote, accepted) in [
+        ("Maria does it", false),
+        // Words from two captions count from the first.
+        ("HR Maria will", false),
+        ("Maria will", true),
+    ] {
+        // Whichever caption shows the joined words, on both analysis paths.
+        for shown in [2, 3, 4] {
+            for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("{quote} {shown} {agent} {park}");
+                let mut live = aligned(&[
+                    "Who covers it?",
+                    "Maria does it",
+                    "Park that. Ask HR",
+                    "Maria will",
+                ]);
+                let original = live.transcript.clone();
+                put_off(&mut live, 1, 3, park);
+                join(&mut live, &[2, 3, 4], shown);
+                settle(&mut live, agent, shown, quote);
+                assert_eq!(settled(&live), [accepted; 2], "{case}");
+                conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+                assert_eq!(settled(&live), [accepted; 2], "{case}");
+
+                // An answer that got on record is judged by the words it
+                // cites, and still is after the join is undone.
+                let mut turns = turns(&live.transcript, &live.rows, 0);
+                conversation::trace_joins(&mut turns, &live.rows);
+                let q = &mut live.topics.topics[0].questions[0];
+                q.state = AnswerState::Answered;
+                q.answer = Some(conversation::evidence(&turns[shown as usize - 1], quote));
+                conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+                assert_eq!(settled(&live), [true, accepted], "{case}");
+                live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
+                conversation::reconcile_turns(&mut live.topics, &original, &live.rows);
+                assert_eq!(settled(&live), [true, accepted], "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_verified_join_is_not_a_new_reading_of_its_deferral() {
+    for (quote, accepted) in [("Maria does it", false), ("Maria will", true)] {
+        for shown in [2, 3, 4] {
+            for agent in [true, false] {
+                for park in [true, false] {
+                    let mut live = aligned(&[
+                        "Who covers it?",
+                        "Maria does it",
+                        "Park that. Ask HR",
+                        "Maria will",
+                    ]);
+                    join(&mut live, &[2, 3, 4], shown);
+                    let row = &mut live.rows[shown as usize - 1];
+                    row.correction = Some(Correction {
+                        source: "repair".into(),
+                        heard: String::new(),
+                        likely: String::new(),
+                        reason: String::new(),
+                        confidence: 1.,
+                        vocabulary: false,
+                    });
+                    let turns = turns(&live.transcript, &live.rows, 0);
+                    assert_eq!(turns[shown as usize - 1]["audio_verified"], true);
+                    put_off(&mut live, 1, shown, park);
+                    settle(&mut live, agent, shown, quote);
+                    assert_eq!(
+                        settled(&live),
+                        [accepted; 2],
+                        "{quote} {shown} {agent} {park}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_can_show_on_a_caption_before_its_question() {
+    for agent in [true, false] {
+        let mut live = aligned(&["Fine.", "Who covers it?", "Park that. Ask HR", "Maria will"]);
+        put_off(&mut live, 2, 3, false);
+        join(&mut live, &[1, 2, 3, 4], 1);
+        settle(&mut live, agent, 1, "Fine.");
+        assert_eq!(settled(&live), [false; 2], "{agent}");
+        settle(&mut live, agent, 1, "Maria will");
+        assert_eq!(settled(&live), [true; 2], "{agent}");
+    }
+}
+
+#[test]
+fn undo_settles_a_restored_topic_whose_question_was_answered() {
+    for merges in [1, 2] {
+        for case in ["answered", "sibling", "manual", "moved"] {
+            let mut p = Parked::new();
+            let reply = p.live.board(json!([
+                {"op":"open_question","topic_id":p.topic,"text":"Who chairs?","intent":"chair","turn_ids":[2]},
+                {"op":"update_question","question_id":"q-2","state":"deferred","known":"Later",
+                    "answer_turn_id":3,"answer_quote":"come back to that"}
+            ]));
+            assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+            if case != "sibling" {
+                p.live.topics.topics[0].questions.remove(1);
+            }
+            let parked = json!([{"op":"update_topic","topic_id":p.topic,"status":"deferred"}]);
+            assert_eq!(statuses(&p.live.board(parked)), ["ok"]);
+            if case == "manual" {
+                let _ = crate::desktop::A::Later(0).set_topic_status(&mut p.live.topics);
+            }
+            let mut from = p.topic.clone();
+            for title in ["Venue", "Event"].iter().take(merges) {
+                let reply = p.live.board(json!([
+                    {"op":"create_topic","title":title,"ref":"new-1"},
+                    {"op":"open_question","topic_id":"new-1","text":format!("When is the {title}?"),
+                        "intent":title,"turn_ids":[2]}
+                ]));
+                let to = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+                merge::combine(&mut p.live.topics, &from, &to).unwrap();
+                from = to;
+            }
+            if case == "moved" {
+                let reply = p
+                    .live
+                    .board(json!([{"op":"split_topic","source_topic_id":from,
+                    "new_title":"First aid","move_entry_ids":["q-1"]}]));
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            }
+            assert_eq!(p.answer("answered")["status"], "ok");
+            for _ in 0..merges {
+                p.reload();
+                merge::undo(&mut p.live.topics).unwrap();
+            }
+            conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
+            assert!(p.done(), "{merges} {case}");
+            // Its own question came back answered only in the first case.
+            let expected = if case == "answered" {
+                "covered"
+            } else {
+                "deferred"
+            };
+            assert_eq!(p.status(), expected, "{merges} {case}");
+        }
+    }
+}
+
+fn resegment(live: &mut Live, ids: &[u64], words: &[&str]) {
+    let rev = live.rev("transcript_rev");
+    let op = boundary(ids, words);
+    let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+}
+
+/// Recheck, save and reopen, then undo every join. Nothing may change.
+fn stays(mut live: Live, original: &str, expected: [bool; 2], case: &str) {
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(settled(&live), expected, "recheck {case}");
+    let dir = tempfile::tempdir().unwrap();
+    crate::store::save_topics(dir.path(), &live.topics).unwrap();
+    live.topics = crate::store::topics(dir.path()).unwrap();
+    live.rows = serde_json::from_value(json!(live.rows)).unwrap();
+    conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+    assert_eq!(settled(&live), expected, "reopened {case}");
+    live.rows.iter_mut().for_each(TranscriptTurn::unjoin);
+    conversation::reconcile_turns(&mut live.topics, original, &live.rows);
+    assert_eq!(settled(&live), expected, "undone {case}");
+}
+
+#[test]
+fn a_quote_across_joined_captions_is_not_a_later_repetition() {
+    let all = "Maria will Park that. Ask HR Maria will not";
+    let split = ["Maria will", "", "Park that. Ask HR", "Maria will not"];
+    for (ids, words, cited, quote, accepted) in [
+        // The last caption stays out of the join, then is part of it.
+        (&[2, 3][..], &split[..2], 2, "Maria will", false),
+        (&[2, 3], &split[..2], 5, "Maria will", true),
+        (&[2, 3, 4, 5], &split, 2, "Maria will", false),
+        (&[2, 3, 4, 5], &split, 5, "Maria will", true),
+        // One caption shows both. Only distinct words tell them apart.
+        (&[2, 3, 4, 5], &[all, "", "", ""], 2, "Maria will", false),
+        (&[2, 3, 4, 5], &[all, "", "", ""], 2, "Maria will not", true),
+        (&[2, 3, 4, 5], &["", "", "", all], 5, "Maria will", false),
+        (&[2, 3, 4, 5], &["", "", "", all], 5, "will not", true),
+    ] {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{words:?} {cited} {quote} {agent} {park}");
+            let mut live = aligned(&[
+                "Who covers it?",
+                "Maria",
+                "will",
+                "Park that. Ask HR",
+                "Maria will not",
+            ]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 4, park);
+            resegment(&mut live, ids, words);
+            settle(&mut live, agent, cited, quote);
+            assert_eq!(settled(&live), [accepted; 2], "{case}");
+            stays(live, &original, [accepted; 2], &case);
+        }
+    }
+}
+
+#[test]
+fn joining_captions_later_keeps_a_recorded_answer_in_place() {
+    let all = "Maria will Park that. Ask HR Maria will";
+    for shown in 0..3 {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{shown} {agent} {park}");
+            let mut live = aligned(&[
+                "Who covers it?",
+                "Maria will",
+                "Park that. Ask HR",
+                "Maria will",
+            ]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 3, park);
+            settle(&mut live, agent, 2, "Maria will");
+            assert_eq!(settled(&live), [false; 2], "{case}");
+            settle(&mut live, agent, 4, "Maria will");
+            assert_eq!(settled(&live), [true; 2], "{case}");
+            let mut words = [""; 3];
+            words[shown] = all;
+            resegment(&mut live, &[2, 3, 4], &words);
+            assert_eq!(settled(&live), [true; 2], "{case}");
+            // Citing the same words again adds no doubt, whichever caption
+            // shows them now.
+            settle(&mut live, agent, shown as u64 + 2, "Maria will");
+            assert_eq!(settled(&live), [true; 2], "{case}");
+            stays(live, &original, [true; 2], &case);
+        }
+    }
+}
+
+#[test]
+fn a_corrected_join_keeps_each_quote_in_its_place() {
+    let all = "Maira will Park that. Ask HR Maria will not";
+    for (words, corrected, cited, quote, accepted) in [
+        // The corrected words replace earlier ones. They are no repetition.
+        (
+            ["Maira will", "", "Park that. Ask HR", "Maria will not"],
+            2,
+            2,
+            "Maria will",
+            false,
+        ),
+        (
+            ["Maira will", "", "Park that. Ask HR", "Maria will not"],
+            2,
+            5,
+            "Maria will",
+            true,
+        ),
+        ([all, "", "", ""], 2, 2, "Maria will", false),
+        ([all, "", "", ""], 2, 2, "Maria will not", true),
+        (["", "", "", all], 5, 5, "Maria will", false),
+        (["", "", "", all], 5, 5, "will not", true),
+    ] {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{words:?} {cited} {quote} {agent} {park}");
+            let mut live = aligned(&[
+                "Who covers it?",
+                "Maira",
+                "will",
+                "Park that. Ask HR",
+                "Maria will not",
+            ]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 4, park);
+            resegment(&mut live, &[2, 3, 4, 5], &words);
+            let rev = live.rev("transcript_rev");
+            let reply = live.call(
+                spec::TRANSCRIPT,
+                json!({"base_rev":rev,"ops":[{"op":"correct","turn_id":corrected,
+                    "heard":"Maira","likely":"Maria","reason":"Audio","confidence":0.99}]}),
+            );
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+            settle(&mut live, agent, cited, quote);
+            assert_eq!(settled(&live), [accepted; 2], "{case}");
+            stays(live, &original, [accepted; 2], &case);
+        }
+    }
+}
+
+#[test]
+fn a_short_answer_is_not_part_of_an_earlier_word() {
+    for (first, quote, accepted) in [
+        ("Yesterday", "Yes", true),
+        ("Yesterday", "Yes.", true),
+        // A real repetition leaves it open, also without a space after it.
+        ("Yes", "Yes", false),
+        ("Yes,but", "Yes", false),
+    ] {
+        for shown in 0..3 {
+            for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("{first} {quote} {shown} {agent} {park}");
+                let mut live = aligned(&["Who covers it?", first, "Park that. Ask HR", "Yes."]);
+                let original = live.transcript.clone();
+                put_off(&mut live, 1, 3, park);
+                let all = format!("{first} Park that. Ask HR Yes.");
+                let mut words = [""; 3];
+                words[shown] = &all;
+                resegment(&mut live, &[2, 3, 4], &words);
+                settle(&mut live, agent, shown as u64 + 2, quote);
+                assert_eq!(settled(&live), [accepted; 2], "{case}");
+                stays(live, &original, [accepted; 2], &case);
+            }
+        }
+    }
+}
+
+#[test]
+fn quotes_map_to_captions_across_scripts_and_edits() {
+    let from = super::transcript::quoted_from;
+    // Scripts without spaces have no word edges to look for.
+    assert_eq!(
+        from(
+            &["寿司三", "つください"],
+            &["寿司三つください", ""],
+            0,
+            "三つ"
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        from(
+            &["はい", "後で", "はい"],
+            &["はい後ではい", "", ""],
+            0,
+            "はい"
+        ),
+        (0, 2)
+    );
+    // Marks split off by normalization stay with their letter.
+    assert_eq!(
+        from(&["Žluťoučký", "kůň"], &["", "Žluťoučký kůň"], 1, "kůň"),
+        (1, 1)
+    );
+    // The remaining one of two equal parts can be either.
+    assert_eq!(
+        from(&["Yes", "later", "Yes"], &["Yes", "", ""], 0, "Yes"),
+        (0, 2)
+    );
+    // Words that replaced others cover all of them.
+    assert_eq!(
+        from(
+            &["one", "two", "three"],
+            &["one four three", "", ""],
+            0,
+            "four"
+        ),
+        (1, 1)
+    );
+    assert_eq!(from(&["a b", "c d"], &["a x y d", ""], 0, "x y"), (0, 1));
+    // Punctuation next to a number, in and out of ASCII.
+    let price = ["先等等", "好的，50元"];
+    for quote in ["50", "50元", "好的，50", "，50", "的，"] {
+        assert_eq!(
+            from(&price, &["先等等 好的，50元", ""], 0, quote),
+            (1, 1),
+            "{quote}"
+        );
+    }
+    for mark in [
+        "，", "。", "：", "；", "！", "？", "…", "、", "٫", "٬", "·", "’", ".", ",",
+    ] {
+        let last = format!("x{mark}50{mark}7{mark}");
+        let all = format!("wait {last}");
+        assert_eq!(
+            from(&["wait", &last], &["", &all], 1, "50"),
+            (1, 1),
+            "{mark}"
+        );
+    }
+    assert_eq!(
+        from(
+            &["It is 1.5", "later", "5"],
+            &["It is 1.5 later 5", "", ""],
+            0,
+            "5"
+        ),
+        (2, 2)
+    );
+}
+
+#[test]
+fn edits_to_a_join_leave_the_other_words_in_place() {
+    let from = super::transcript::quoted_from;
+    let lines = ["Alix", "Park that. Ask HR", "Maria will", "Jhon"];
+    let all = "Alice Park that. Ask HR Maria will John";
+    for (quote, rows) in [
+        ("Maria will", (2, 2)),
+        ("Ask HR", (1, 1)),
+        ("Alice", (0, 0)),
+        ("John", (3, 3)),
+        ("HR Maria", (1, 2)),
+    ] {
+        assert_eq!(from(&lines, &[all, "", "", ""], 0, quote), rows, "{quote}");
+    }
+    // Added words can belong to either side, also next to a correction.
+    let lines = ["Please", "Park that. Ask HR", "Jhon is next"];
+    for text in [
+        "Please Park that. Ask HR. Maria will Jhon is next",
+        "Please Park that. Ask HR. Maria will John is next",
+        "Please Park that. Ask her. Maria will Jhon is next",
+    ] {
+        assert_eq!(
+            from(&lines, &[text, "", ""], 0, "Maria will"),
+            (1, 2),
+            "{text}"
+        );
+    }
+    assert_eq!(from(&["a", "b"], &["new a b", ""], 0, "new"), (0, 0));
+    assert_eq!(from(&["a", "b"], &["a b new", ""], 0, "new"), (1, 1));
+    assert_eq!(from(&["", ""], &["new", ""], 0, "new"), (0, 1));
+    // A correction at the start of a caption stays there.
+    assert_eq!(
+        from(
+            &["Ask HR", "Mria will"],
+            &["Ask HR Maria will", ""],
+            0,
+            "Maria will"
+        ),
+        (1, 1)
+    );
+    // Either I can be the one that stayed. One reading adds the answer.
+    let lines = [
+        "Please",
+        "Park that. Ask HR",
+        "I suppose that I can help",
+        "Fine",
+    ];
+    let text = "Please Park that. Ask HR. Maria will. I can help Fine";
+    assert_eq!(from(&lines, &[text, "", "", ""], 0, "Maria will"), (1, 2));
+    // An added answer may be the later one moved up, or be new.
+    let lines = ["Ask HR", "Maria will not"];
+    let text = "Ask HR Maria will. Maria will not";
+    assert_eq!(from(&lines, &[text, ""], 0, "Maria will."), (0, 1));
+}
+
+#[test]
+fn any_quote_from_any_join_maps_to_valid_captions() {
+    let from = super::transcript::quoted_from;
+    let pool = "aBß ẞİıé e\u{301}\u{5d0}\u{5b0}0 5٣.,:;?!…。，！？、·'’-+#€ 好寿三つがカ\u{3099}ไท\u{e35}한\u{1112}\u{1161}👩\u{200d}🚀\u{fe0f}\u{a0}\u{200b}"
+        .chars()
+        .collect::<Vec<_>>();
+    let mut seed = 7_u64;
+    let mut next = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let mut exact = 0;
+    for round in 0..200 {
+        let lines = (0..2 + next(3))
+            .map(|_| {
+                (0..1 + next(9))
+                    .map(|_| pool[next(pool.len())])
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        let joined = lines.join(" ");
+        let mut text = joined.chars().collect::<Vec<_>>();
+        let edited = round % 2 == 1;
+        for _ in 0..if edited { 1 + next(4) } else { 0 } {
+            let at = next(text.len());
+            match next(3) {
+                0 if text.len() > 1 => drop(text.remove(at)),
+                1 => text.insert(at, pool[next(pool.len())]),
+                _ => text[at] = pool[next(pool.len())],
+            }
+        }
+        let text = text.into_iter().collect::<String>();
+        let at = next(lines.len());
+        let mut shown = vec![""; lines.len()];
+        shown[at] = &text;
+        let edges = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+        let edges = edges.collect::<Vec<_>>();
+        for (k, &start) in edges.iter().enumerate() {
+            for &end in &edges[k + 1..] {
+                let quote = &text[start..end];
+                let (first, last) = from(&lines, &shown, at, quote);
+                assert!(
+                    first <= last && last < lines.len(),
+                    "{lines:?} {text:?} {quote:?}"
+                );
+                // A single place in an unedited join is known exactly.
+                let once = edges
+                    .iter()
+                    .filter(|&&i| text[i..].starts_with(quote))
+                    .count()
+                    == 1;
+                let mut offset = 0;
+                for (row, line) in lines.iter().enumerate() {
+                    let inside = start >= offset && end <= offset + line.len();
+                    if !edited && once && inside && quote.chars().any(char::is_alphanumeric) {
+                        assert_eq!((first, last), (row, row), "{lines:?} {quote:?}");
+                        exact += 1;
+                    }
+                    offset += line.len() + 1;
+                }
+            }
+        }
+    }
+    assert!(exact > 1000, "{exact}");
+}
+
+/// Every way to match `shown` to `spoken` in order, as the matched pairs.
+fn matchings(shown: &[char], spoken: &[char], at: (usize, usize)) -> Vec<Vec<(usize, usize)>> {
+    let mut out = vec![Vec::new()];
+    for i in at.0..shown.len() {
+        for j in at.1..spoken.len() {
+            if shown[i] == spoken[j] {
+                for mut rest in matchings(shown, spoken, (i + 1, j + 1)) {
+                    rest.insert(0, (i, j));
+                    out.push(rest);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_changed_word_covers_every_best_explanation_of_the_edit() {
+    let from = super::transcript::quoted_from;
+    let mut seed = 11_u64;
+    let mut next = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..1000 {
+        // One word per caption, so each place among them counts.
+        let mut letters = |n: usize| (0..n).map(|_| ['a', 'b'][next(2)]).collect::<Vec<_>>();
+        let (spoken, mut shown) = (letters(5), letters(4));
+        let at = next(shown.len() + 1);
+        shown.insert(at, 'x');
+        let all = matchings(&shown, &spoken, (0, 0));
+        let most = all.iter().map(Vec::len).max().unwrap();
+        let (mut first, mut last) = (spoken.len(), 0);
+        for kept in all.iter().filter(|kept| kept.len() == most) {
+            let left = kept.iter().rev().find(|(i, _)| *i < at);
+            let right = kept.iter().find(|(i, _)| *i > at);
+            let (from, start) = left.map_or((0, 0), |(i, j)| (i + 1, j + 1));
+            let (to, end) = right.copied().unwrap_or((shown.len(), spoken.len()));
+            let replaced = end - start >= to - from;
+            let (a, b) = if replaced {
+                (start, end - 1)
+            } else {
+                (start.saturating_sub(1), end.min(spoken.len() - 1))
+            };
+            (first, last) = (first.min(a), last.max(b));
+        }
+        let lines = spoken.iter().map(char::to_string).collect::<Vec<_>>();
+        let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        let text = shown
+            .iter()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = from(&lines, &[&text, "", "", "", ""], 0, "x");
+        assert_eq!(rows, (first, last), "{lines:?} {text}");
+    }
+}
+
+#[test]
+fn corrections_around_an_answer_keep_its_order() {
+    for (lines, edits, cited, accepted) in [
+        // The user's captions around it changed. The answer did not.
+        (
+            ["Alix", "Park that. Ask HR", "Maria will", "Jhon"],
+            &[("Alix", "Alice"), ("Jhon", "John")][..],
+            "Maria will",
+            true,
+        ),
+        // Words added next to the deferral may belong to it.
+        (
+            ["Please", "Park that. Ask HR", "Next topic", "Fine"],
+            &[("HR", "HR. Maria will")],
+            "Maria will",
+            false,
+        ),
+        // Also when a repeated word lets them pass for a replacement.
+        (
+            [
+                "Please",
+                "Park that. Ask HR",
+                "I suppose that I can help",
+                "Fine",
+            ],
+            &[("HR I suppose that", "HR. Maria will.")],
+            "Maria will",
+            false,
+        ),
+        (
+            ["先等等", "Park that. Ask HR", "好的，50元", "Fine"],
+            &[],
+            "50",
+            true,
+        ),
+    ] {
+        for (agent, park) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("{lines:?} {agent} {park}");
+            let mut live = aligned(&["Who covers it?", lines[0], lines[1], lines[2], lines[3]]);
+            let original = live.transcript.clone();
+            put_off(&mut live, 1, 3, park);
+            join(&mut live, &[2, 3, 4, 5], 2);
+            for (heard, likely) in edits {
+                let rev = live.rev("transcript_rev");
+                let op = json!({"op":"correct","turn_id":2,"heard":heard,"likely":likely,
+                    "reason":"Audio","confidence":0.99});
+                let reply = live.call(spec::TRANSCRIPT, json!({"base_rev":rev,"ops":[op]}));
+                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            }
+            conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
+            settle(&mut live, agent, 2, cited);
+            assert_eq!(settled(&live), [accepted; 2], "{case}");
+            stays(live, &original, [accepted; 2], &case);
+        }
+    }
+}

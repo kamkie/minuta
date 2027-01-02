@@ -176,6 +176,8 @@ pub(super) fn apply(
                     now.kind == store::Kind::Action
                         && now.entry_id == h.entry_id
                         && now.text == h.text
+                        // Only an accepted answer completes a follow-up.
+                        && now.follow_up.is_empty()
                 })
         }) {
             continue;
@@ -183,6 +185,74 @@ pub(super) fn apply(
         board.memory["task_results"][id] =
             json!({"outcome":status,"turn_id":turn["turn_id"],"quote":quote});
         close_cues(board, id, &board::topic_key(topic), &h.intent);
+    }
+}
+
+/// A linked action is completed exactly while its question has an answer. This
+/// follows the board, so a withdrawal, merge, split or undo needs no bookkeeping.
+/// Only an answer given after the action was recorded can be what it waited for.
+/// Results set by the user or proven by other speech stay as they are.
+pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
+    use store::AnswerState::{Answered, Negative};
+    let mut done = std::collections::BTreeMap::new();
+    for topic in &board.topics {
+        // Evidence positions stay current as captions are added or moved.
+        let recorded = |h: &store::Highlight| {
+            let rows = topic.fields.get("timeline").and_then(Value::as_array);
+            let mut rows = rows
+                .into_iter()
+                .flatten()
+                .filter(|r| r["turn_id"] == h.turn_id);
+            let any = rows.clone().next();
+            rows.find(|r| r["quote"] == h.quote).or(any)
+        };
+        for (i, h) in topic.related.iter().enumerate() {
+            if h.kind == store::Kind::Action
+                && !h.follow_up.is_empty()
+                && let Some((at, n)) = agent_tools::question(board, &h.follow_up)
+                && let q = &board.topics[at].questions[n]
+                && matches!(q.state, Answered | Negative)
+                && let Some(proof) = &q.answer
+                && proof["superseded"] != true
+                && recorded(h).is_some_and(|row| conversation::follows(proof, row))
+            {
+                let result = json!({"outcome":Outcome::Completed,"turn_id":proof["turn_id"],
+                    "quote":proof["quote"],"question_id":h.follow_up});
+                let cue = (board::topic_key(topic), h.intent.clone());
+                done.insert(task_id(topic, h, i), (result, cue));
+            }
+        }
+    }
+    let stale = board.memory["task_results"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, row)| row["question_id"].is_string() && !done.contains_key(*id))
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in stale {
+        if let Some(results) = board.memory["task_results"].as_object_mut() {
+            results.remove(&id);
+        }
+        reopen_cues(board, &id);
+    }
+    for (id, (result, (topic, intent))) in done {
+        let old = &board.memory["task_results"][&id];
+        if *old == result || !old.is_null() && !old["question_id"].is_string() {
+            continue;
+        }
+        board.memory["task_results"][&id] = result;
+        close_cues(board, &id, &topic, &intent);
+    }
+}
+
+fn reopen_cues(board: &mut store::MeetingTopics, id: &str) {
+    for row in board.memory["history"].as_array_mut().into_iter().flatten() {
+        if row["closed_by_task"] == id && opportunities::stage(row) == Some(Stage::Addressed) {
+            row["state"] = json!(Stage::Unaddressed);
+            row["resolution"] = Value::Null;
+            row["closed_by_task"] = Value::Null;
+        }
     }
 }
 
@@ -213,13 +283,7 @@ pub(super) fn toggle(board: &mut store::MeetingTopics, id: &str) -> bool {
     board.memory["task_results"][id] =
         json!({"manual":true,"outcome":done.then_some(Outcome::Completed)});
     if !done {
-        for row in board.memory["history"].as_array_mut().into_iter().flatten() {
-            if row["closed_by_task"] == id && opportunities::stage(row) == Some(Stage::Addressed) {
-                row["state"] = json!(Stage::Unaddressed);
-                row["resolution"] = Value::Null;
-                row["closed_by_task"] = Value::Null;
-            }
-        }
+        reopen_cues(board, id);
     } else if let Some((key, intent)) = board.topics.iter().find_map(|topic| {
         topic
             .related
