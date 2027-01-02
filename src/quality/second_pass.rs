@@ -209,6 +209,37 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
     true
 }
 
+async fn window_labels(
+    c: &Captions,
+    turns: &[Turn],
+    frames: &[i8],
+    words: &[cohere::Word],
+    votes: &mut voices::TimedVotes,
+) -> Result<voices::WordLabels> {
+    let start = turns[0].start - c.offset_ms;
+    let end = turns.last().unwrap().end - c.offset_ms;
+    // Dominance over the entire window hides short replies. Even when all
+    // captions agree, ask for word votes if there is overlap or a second voice.
+    if let Some(id) = c.voices.number(start, end)
+        && turns
+            .iter()
+            .filter(|t| t.source == 1)
+            .all(|t| c.voices.number(t.start - c.offset_ms, t.end - c.offset_ms) == Some(id))
+        && frames
+            .iter()
+            .all(|&v| v == 0 || (v > 0 && v as u64 + c.voices.voice_offset() == id))
+    {
+        return Ok(words
+            .iter()
+            .map(|w| (w.1, (id - c.voices.voice_offset()) as u8))
+            .collect());
+    }
+    votes
+        .labels(start, end - start, frames, words)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
     dir: &Path,
     c: &Captions,
@@ -242,16 +273,7 @@ async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
             continue;
         }
         let offset = c.voices.voice_offset();
-        let labels = if let Some(id) = c.voices.number(start, end) {
-            words.iter().map(|w| (w.1, (id - offset) as u8)).collect()
-        } else if c.voices.mixed(start, end).is_some() {
-            votes
-                .labels(start, duration, &frames, &words)
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            continue;
-        };
+        let labels = window_labels(c, turns, &frames, &words, &mut votes).await?;
         if apply(turns, &words, &labels, offset) {
             accepted += 1;
         } else {

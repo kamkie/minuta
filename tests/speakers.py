@@ -12,6 +12,19 @@ worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src" / "nemot
 
 
 class SpeakerRules(unittest.TestCase):
+    def test_timed_only_votes_preserve_overlap_and_short_reply_without_models(self):
+        req = dict(shift=0, duration=20000,
+                   frames=[1] * 100 + [-1] * 3 + [2] * 3 + [1] * 144,
+                   words=[["Tak", 0, 320], ["or", 8000, 8240], ["no", 8240, 8480]])
+        stdin, output = MagicMock(), io.StringIO()
+        stdin.buffer = io.BytesIO(("null\n" + json.dumps(req) + "\n").encode())
+        unavailable = dict.fromkeys(["numpy", "lingua", "torch", "whisperx"])
+        with (patch.dict(sys.modules, unavailable), patch("sys.stdin", stdin),
+              contextlib.redirect_stdout(output)):
+            worker["turns"]()
+        self.assertEqual(json.loads(output.getvalue().splitlines()[1]),
+                         [[0, 1], [8000, 0], [8240, 2]])
+
     def test_timed_turn_skips_whisperx_then_untimed_turn_reads_audio(self):
         timed = dict(shift=60, duration=260, frames=[1, 1, -1, 2],
                      words=[["Tak", 0, 100], ["or", 110, 170], ["no", 180, 260]])

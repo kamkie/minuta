@@ -36,15 +36,17 @@ fn save(dir: &Path, c: &Captions) -> Archive {
 }
 
 fn fixture(dir: &Path, count: u64) -> (Captions, Archive) {
+    with_voices(dir, count, vec![(0, count * 5000, 1)])
+}
+
+fn with_voices(dir: &Path, count: u64, spans: Vec<(u64, u64, usize)>) -> (Captions, Archive) {
     let feed = Captions::resume(String::new(), 60_000);
     {
         let mut c = feed.lock().unwrap();
         c.audio_file = FILE.into();
         c.voices.separate = true;
         c.voices.status = Some("ready");
-        c.voices
-            .extend(count * 5000, vec![(0, count * 5000, 1)])
-            .unwrap();
+        c.voices.extend(count * 5000, spans).unwrap();
     }
     for i in 0..count {
         live::local_final(
@@ -151,6 +153,36 @@ fn sentence_and_speaker_boundaries_keep_absolute_word_times() {
     );
     assert_eq!(speakers::number(&parts[1].speaker), Some(5));
     assert_eq!(speakers::number(&parts[2].speaker), Some(6));
+}
+
+#[tokio::test]
+async fn overlap_and_short_replies_use_word_votes_not_the_dominant_speaker() {
+    let mut votes = voices::TimedVotes::without_models().await;
+    for (id, expected) in [(0, None), (2, Some(2))] {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, mut a) = with_voices(
+            dir.path(),
+            4,
+            vec![(0, 4960, 1), (7360, 7600, id), (10000, 20000, 1)],
+        );
+        assert_eq!(c.voices.number(0, 20000), Some(1));
+        assert_eq!(c.voices.number(5000, 10000), None);
+        let mut w = words();
+        w[1] = ("Yes".into(), 7360, 7600);
+        let frames = c.voices.frames(0, 20000);
+        let turns = &mut a.sheet.turns;
+        let labels = window_labels(&c, turns, &frames, &w, &mut votes)
+            .await
+            .unwrap();
+        assert_eq!(labels[1].1, id as u8);
+        assert!(apply(turns, &w, &labels, 0));
+        assert_eq!(speakers::number(turns[1].speaker()), expected);
+        assert!(
+            turns
+                .iter()
+                .all(|t| t.layer.as_ref().unwrap().resegment.is_none())
+        );
+    }
 }
 
 #[test]

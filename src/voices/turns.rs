@@ -191,6 +191,15 @@ impl Timeline {
 pub(crate) struct TimedVotes(Option<Process>);
 
 impl TimedVotes {
+    #[cfg(test)]
+    pub(crate) async fn without_models() -> Self {
+        Self(Some(
+            launch_turns(&mut Command::new("python"), None)
+                .await
+                .unwrap(),
+        ))
+    }
+
     pub(crate) async fn labels(
         &mut self,
         start: u64,
@@ -387,19 +396,22 @@ fn compare_turns(feed: &Feed, dir: &Path, samples: &mut Vec<Sample>, new: Sample
 
 async fn launch(root: &Path, languages: Option<&[String]>) -> io::Result<Process> {
     let mut cmd = Command::new(root.join("env/Scripts/python.exe"));
-    cmd.current_dir(root)
-        .args([
-            "-I",
-            "-B",
-            "-u",
-            "-c",
-            include_str!("../nemotron.py"),
-            "--turns",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    launch_turns(cmd.current_dir(root), languages).await
+}
+
+async fn launch_turns(cmd: &mut Command, languages: Option<&[String]>) -> io::Result<Process> {
+    cmd.args([
+        "-I",
+        "-B",
+        "-u",
+        "-c",
+        include_str!("../nemotron.py"),
+        "--turns",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     let mut child = cmd.spawn()?;

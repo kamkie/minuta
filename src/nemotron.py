@@ -350,7 +350,6 @@ def timed_labels(req):
 def turns():
     # Separate process so loading and running WhisperX cannot block Nemotron.
     global np
-    import numpy as np
     source, output = sys.stdin.buffer, sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
         languages = json.loads(source.readline())
@@ -369,6 +368,7 @@ def turns():
             if "words" in req:
                 print(json.dumps(timed_labels(req)), file=output, flush=True)
                 continue
+            import numpy as np
             size = req["duration"]
             audio = resample(source.read(48 * size))
             if req.get("embedding"):
