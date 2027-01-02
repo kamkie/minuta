@@ -147,6 +147,8 @@ pub(super) struct MeetingSession {
     pub observed_note: Option<String>,
     pub note_due: Option<u64>,
     pub refresh_board: bool,
+    /// Stop goes straight to the final note, which reads the captions as text.
+    pub final_from_text: bool,
     pub goal_requested: bool,
     pub last_auto_goal_ms: Option<u64>,
     pub update_highlights: bool,

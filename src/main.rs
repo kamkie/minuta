@@ -1233,13 +1233,29 @@ async fn assist(
                         // Corrections at Stop can invalidate the draft. The
                         // accepted note is still the best one there is.
                         let kept = listener.session().and_then(|s| s.working_note());
+                        // Until this recording has a note of its own, the one
+                        // from earlier recordings still stands.
+                        let previous = listener.session().and_then(|s| s.previous_note());
                         let agent = listener.as_agent();
-                        let remaining = if let (Some(_), Some(agent)) = (&kept, agent) {
-                            notes::unnoted_speech(
-                                &current.transcript,
-                                &current.turns,
-                                &agent.noted(),
-                            )
+                        let noted = if kept.is_some() {
+                            agent.map(|agent| agent.noted())
+                        } else if previous.is_some() {
+                            match store::read(&dir)?.note_through {
+                                Some(last) => Some(
+                                    current
+                                        .turns
+                                        .iter()
+                                        .map(|t| t.turn_id)
+                                        .filter(|id| *id <= last)
+                                        .collect(),
+                                ),
+                                None => agent.map(|agent| agent.previous().clone()),
+                            }
+                        } else {
+                            None
+                        };
+                        let remaining = if let Some(noted) = noted {
+                            notes::unnoted_speech(&current.transcript, &current.turns, &noted)
                         } else if seed.is_empty() {
                             notes::timed_speech(&current.transcript, &current.turns, 0)
                         } else {
@@ -1249,6 +1265,7 @@ async fn assist(
                             app,
                             &id,
                             serde_json::json!({"kind":"final_interrupted","note_kept":kept.is_some(),
+                                "previous_note":previous.is_some(),
                                 "remaining_bytes":remaining.len()}),
                         );
                         let name = if agent.is_some() {
@@ -1258,6 +1275,7 @@ async fn assist(
                         };
                         seed = notes::interrupted(
                             &kept.unwrap_or(seed),
+                            &previous.unwrap_or_default(),
                             name,
                             &error.message(),
                             &remaining,
@@ -1305,7 +1323,7 @@ async fn assist(
                     });
                 }
             }
-            store::replace(&dir.join("summary.md"), &seed)?;
+            store::save_note(&dir, &seed)?;
             store::export(&dir)?;
             return Ok(AssistReply {
                 text: seed,
@@ -1354,7 +1372,7 @@ async fn assist(
         .await?;
         let suggested_title = notes::take_title(&mut text);
         let _billing = app.billing.lock().unwrap();
-        store::replace(&dir.join("summary.md"), &text)?;
+        store::save_note(&dir, &text)?;
         store::export(&dir)?;
         return Ok(AssistReply {
             text,

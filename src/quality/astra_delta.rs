@@ -512,6 +512,12 @@ impl Shared {
         *self.note.lock().unwrap() = (title.to_owned(), text);
     }
 
+    /// The note of earlier recordings, as it was when this session started.
+    pub fn previous_note(&self) -> Option<String> {
+        let text = String::from_utf8_lossy(&self.summary);
+        (!text.trim().is_empty()).then(|| text.into_owned())
+    }
+
     /// The latest note the meeting accepted, if there is one. It doesn't depend
     /// on whether the transcript changed since.
     pub fn working_note(&self) -> Option<String> {
@@ -868,6 +874,21 @@ impl Connection {
                 "thread":self.thread,"turn":turn,"item":event.params["item"]["id"]}),
             );
         }
+        // The size of the thread is no billing matter. A compaction reports the
+        // new size in last with unchanged totals, and only as a sum.
+        let last = &event.params["tokenUsage"]["last"];
+        if event.method == "thread/tokenUsage/updated"
+            && event.params["threadId"] == self.thread.as_str()
+            // The replayed history of a resumed thread is older than our count.
+            && (event.usage_delta.is_some() || self.context == 0)
+        {
+            let count = |key: &str| last[key].as_u64().unwrap_or_default();
+            let size = count("totalTokens").max(count("inputTokens") + count("outputTokens"));
+            if size > 0 {
+                self.context = size;
+                self.seed.get_or_insert(size);
+            }
+        }
         let Some(usage) = event
             .usage_delta
             .as_ref()
@@ -879,8 +900,6 @@ impl Connection {
         if next.input == 0 && next.output == 0 {
             return;
         }
-        self.context = next.input + next.output;
-        self.seed.get_or_insert(self.context);
         #[cfg(test)]
         self.shared
             .record(json!({"event":"usage","task":self.mode,"thread":self.thread,"turn":event.params["turnId"],"context":self.context,"charge":next}));

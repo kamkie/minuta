@@ -3594,13 +3594,13 @@ fn stalled_audio_compaction_during_success_requires_real_clips(cx: &mut gpui_kit
 }
 
 #[gpui_kit::test]
-fn stalled_audio_stop_after_one_compacted_timeout_reattaches_once(
-    cx: &mut gpui_kit::TestAppContext,
-) {
+fn stop_after_one_compacted_timeout_sends_no_more_audio(cx: &mut gpui_kit::TestAppContext) {
     let (Recording { f, dir, context }, agent) =
         record_with_persistence(cx, AgentAudio::Single, false);
     capture(&dir);
     let mut server = attach(&f, &agent, context.path());
+    let (client, stream) = duplex(1 << 20);
+    let mut next = peer(stream);
     let script = f.rt.spawn(async move {
         server.temporary_or_resume(false).await;
         server.speech("late", &[1, 2, 3]).await;
@@ -3612,22 +3612,29 @@ fn stalled_audio_stop_after_one_compacted_timeout_reattaches_once(
             )
             .await;
         server.miss_deadline("late", 100).await;
-        let p = server.speech("drain", &[1, 2, 3]).await;
-        assert!(state(&p)["review_clips"].is_null());
-        server
-            .answer("drain", &update(json!({"note_ops":complete_note()})), 200)
-            .await;
         assert!(server.receive().await.is_none());
+        next.temporary_or_resume(false).await;
+        // begin() accepts no audio.
+        let p = next.begin("final").await;
+        assert!(message(&p).starts_with("### Recording stopped"));
+        for line in TALK.lines() {
+            assert!(message(&p).contains(line), "{line}");
+        }
+        next.answer("final", &update(json!({"note_ops":complete_note()})), 100)
+            .await;
+        assert!(next.receive().await.is_none());
     });
     spin(&f);
+    f.rt.block_on(agent.replace_on_reconnect(client));
     update_now(&f, cx);
     f.until(cx, idle);
     assert!(!agent.delayed());
     assert!(agent.listened().is_empty());
     stop(&f, cx);
     f.rt.block_on(script).unwrap();
-    assert_eq!(agent.listened(), [1, 2, 3].into());
-    assert_eq!(f.rt.block_on(agent.reconnections()), 0);
+    assert_eq!(agent.covered(), [1, 2, 3].into());
+    assert!(agent.listened().is_empty());
+    assert_eq!(f.rt.block_on(agent.reconnections()), 1);
 }
 
 #[gpui_kit::test]
@@ -3638,22 +3645,13 @@ fn transient_audio_recovery_survives_three_failures_and_still_drains_at_stop(
         let (Recording { f, dir, context }, agent) =
             record_with_persistence(cx, AgentAudio::Single, false);
         capture(&dir);
-        let mut old = attach(&f, &agent, context.path());
-        let (client, stream) = duplex(1 << 20);
-        let mut next = peer(stream);
+        let mut next = attach(&f, &agent, context.path());
         let failures = if matches!(action, "outage" | "stop") {
             5
         } else {
             3
         };
         let script = f.rt.spawn(async move {
-            old.temporary_or_resume(false).await;
-            old.speech("late", &[1]).await;
-            old.miss_deadline("late", 100).await;
-            old.speech("again", if action == "stop" { &[2, 3] } else { &[2] })
-                .await;
-            old.miss_deadline("again", 200).await;
-            assert!(old.receive().await.is_none());
             next.temporary_or_resume(false).await;
             for attempt in 1..=failures {
                 let request = next.receive().await.unwrap();
@@ -3695,19 +3693,17 @@ fn transient_audio_recovery_survives_three_failures_and_still_drains_at_stop(
             assert!(next.receive().await.is_none());
         });
         spin(&f);
-        f.rt.block_on(agent.replace_on_reconnect(client));
-        for count in [1, if action == "stop" { 3 } else { 2 }] {
-            act(&f, cx, |v, _, cx| reveal(v, count, cx));
-            update_now(&f, cx);
-            f.until(cx, idle);
-        }
+        let count = if action == "stop" { 3 } else { 2 };
+        act(&f, cx, |v, _, cx| reveal(v, count, cx));
         for (i, delay) in [5, 10, 30, 60, 120].into_iter().take(failures).enumerate() {
             let before = std::time::Instant::now();
             act(&f, cx, |v, w, cx| {
                 if i > 0 {
                     v.session.retry_analysis_at = Some(before);
+                    v.automate(Duration::ZERO, w, cx);
+                } else {
+                    v.request("memory", w, cx).unwrap();
                 }
-                v.automate(Duration::ZERO, w, cx);
                 assert!(v.streams.contains_key("memory"), "{action} attempt {i}");
             });
             f.until(cx, idle);
@@ -3716,7 +3712,7 @@ fn transient_audio_recovery_survives_three_failures_and_still_drains_at_stop(
                     assert!(v.session.failed.contains(&"memory"));
                     assert!(v.session.retry_analysis_at.is_none());
                 } else {
-                    assert_eq!(v.hint_status(cx), "Live updates delayed");
+                    assert_eq!(v.hint_status(cx), "Retrying");
                     assert!(
                         !v.session.failed.contains(&"memory"),
                         "{action} failure {}: {}",
@@ -3788,8 +3784,6 @@ fn stalled_audio_final_text_alone_warns_and_preserves_partial_work(
     let mut old = attach(&f, &agent, context.path());
     let (client, stream) = duplex(1 << 20);
     let mut next = peer(stream);
-    let (last_client, stream) = duplex(1 << 20);
-    let mut last = peer(stream);
     let script = f.rt.spawn(async move {
         old.temporary_or_resume(false).await;
         old.speech("first", &[1]).await;
@@ -3800,29 +3794,18 @@ fn stalled_audio_final_text_alone_warns_and_preserves_partial_work(
         old.speech("again", &[3]).await;
         old.miss_deadline("again", 300).await;
         assert!(old.receive().await.is_none());
+        // Stop doesn't spend another deadline on the clips.
         next.temporary_or_resume(false).await;
-        next.speech("drain", &[2, 3]).await;
-        next.item(
-            "completed",
-            "drain",
-            json!({"type":"contextCompaction","id":"c"}),
-        )
-        .await;
-        next.miss_deadline("drain", 100).await;
-        assert!(next.receive().await.is_none());
-        // One timeout at Stop is enough to finish from text on a new thread.
-        last.temporary_or_resume(false).await;
-        let p = last.begin("final").await;
+        let p = next.begin("final").await;
         assert_eq!(p["effort"], "medium");
         assert!(message(&p).contains("Live updates stalled"));
         assert!(message(&p).contains("Meeting background"));
         assert!(state(&p)["review_clips"].is_null());
-        last.answer("final", &update(json!({})), 200).await;
-        assert!(last.receive().await.is_none());
+        next.answer("final", &update(json!({})), 200).await;
+        assert!(next.receive().await.is_none());
     });
     spin(&f);
     f.rt.block_on(agent.replace_on_reconnect(client));
-    f.rt.block_on(agent.replace_on_reconnect(last_client));
     for count in 1..=3 {
         act(&f, cx, |v, _, cx| reveal(v, count, cx));
         update_now(&f, cx);
@@ -5287,7 +5270,7 @@ fn audio_lane_collects_batches_and_starts_over_before_its_thread_grows(
             // A tool call takes two responses. Only the last one tells the size.
             let (one, both) = ([40_000, 0, 100], [40_000 + context - 200, 0, 300]);
             lane.usage("a", one, one).await;
-            lane.usage("a", both, one).await;
+            lane.usage("a", both, [context - 200, 0, 200]).await;
             lane.finish("a", "completed").await;
             if replaced {
                 assert!(lane.receive().await.is_none());

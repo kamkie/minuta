@@ -1038,10 +1038,15 @@ impl Desktop {
             if self.analysis_enabled() && self.drive_editor(w, cx) {
                 return;
             }
-            // After a failed recovery another live pass would only delay the
-            // final note, which covers the same captions as text.
-            let exhausted = self.agent().is_some_and(crate::quality::Agent::exhausted);
-            let audio_due = !exhausted
+            // Another live pass on such a thread would only delay the final
+            // note, which covers the same captions as text. None follows the
+            // note either, although its own thread is fine.
+            self.session.final_from_text |= self.end_after
+                && self
+                    .agent()
+                    .is_some_and(crate::quality::Agent::finishes_from_text);
+            let from_text = self.session.final_from_text;
+            let audio_due = !from_text
                 && (self
                     .session
                     .drafts
@@ -1055,7 +1060,7 @@ impl Desktop {
             }
             // The final batch may flag measurements even on a short recording.
             if self.analysis_enabled()
-                && !exhausted
+                && !from_text
                 && self.transcript != self.session.initial_text
                 && (self.prefs.automatic
                     || self.prefs.auto_notes
@@ -1092,7 +1097,7 @@ impl Desktop {
                 self.review(crate::quality::Action::FinishSpeakers, w, cx);
                 return;
             } else if self.analysis_enabled()
-                && !exhausted
+                && !from_text
                 && !self.session.failed.contains(&"memory")
                 && let Some(id) = self.next_repaired_turn()
             {
@@ -1112,6 +1117,7 @@ impl Desktop {
                 return;
             } else {
                 self.session.finishing = false;
+                self.session.final_from_text = false;
                 let listener = self.session.drafts.listener.take();
                 let agent = listener.and_then(|l| l.as_agent().cloned());
                 self.session.drafts.delta = None;
@@ -1504,7 +1510,11 @@ impl Desktop {
         // Its wake-up is independent of the working note's review clock.
         let draining =
             mode == "memory" && self.agent().is_some_and(crate::quality::Agent::draining);
-        let pending_work = draining || self.session.note_due.is_some();
+        // The attempt on a new thread catches up with captions that the text
+        // cursor has already passed.
+        let recovering =
+            mode == "memory" && self.agent().is_some_and(|agent| agent.automatic_update().1);
+        let pending_work = draining || recovering || self.session.note_due.is_some();
         let explicit_live_request = !self.session.finishing
             && (mode == "final" || refreshing || self.session.hint_requested);
         let replay = self
@@ -1725,6 +1735,7 @@ impl Desktop {
             || self.session.finishing && !draining
             || refreshing && !self.session.finishing
             || draining && self.agent().is_some_and(crate::quality::Agent::delayed)
+            || recovering && !draining
             || replay.is_some()
             || self.session.note_due.is_some();
         if mode == "memory" {
@@ -2819,11 +2830,13 @@ impl Desktop {
             self.session.analysis_misses = self.session.analysis_misses.saturating_add(1);
         }
         self.session.retry_analysis_at = None;
-        if !self.recording
-            || self.session.finishing
-            || self.agent().is_some_and(crate::quality::Agent::exhausted)
-        {
+        if !self.recording || self.session.finishing {
             return false;
+        }
+        // Updates are paused, not failed. What the user asked for meanwhile
+        // still starts them again.
+        if self.agent().is_some_and(crate::quality::Agent::exhausted) {
+            return true;
         }
         let misses = self.session.analysis_misses;
         let recoverable = reason == "transient_error"

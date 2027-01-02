@@ -33,6 +33,10 @@ pub struct Meeting {
     pub codex_thread_cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_thread_title: Option<String>,
+    /// Last caption the saved note accounts for. Captions of a later recording
+    /// have higher IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_through: Option<u64>,
 }
 
 impl Meeting {
@@ -83,6 +87,15 @@ pub fn replace(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
     let temp = path.with_extension("tmp");
     fs::write(&temp, data).map_err(message)?;
     fs::rename(temp, path).map_err(message)
+}
+
+/// Save a generated note, which accounts for every caption so far.
+pub fn save_note(dir: &Path, text: &str) -> Result<()> {
+    let last = document(dir)?.turns.iter().map(|t| t.turn_id).max();
+    replace(&dir.join("summary.md"), text)?;
+    let mut meeting = read(dir)?;
+    meeting.note_through = last;
+    save(dir, &meeting)
 }
 
 pub fn save(dir: &Path, meeting: &Meeting) -> Result<()> {
