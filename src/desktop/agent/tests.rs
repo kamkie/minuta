@@ -1761,7 +1761,7 @@ fn same_reply_citations_revise_the_source_as_seen_before_another_edit(
             "board_ops":[
                 {"op":"create_topic","title":"Food","summary":null,"ref":"food"},
                 {"op":"add_fact","topic_id":"food","kind":"decision","text":"Salmon ordered","turn_id":1,
-                    "quote":"salmn","replaces_entry_id":null,"owner":null,"deadline":null}
+                    "quote":"salmn","replaces_entry_id":null,"owner":null,"deadline":null,"follow_up_question_id":null}
             ],
             "transcript_ops":everything()["transcript_ops"]
         }));
