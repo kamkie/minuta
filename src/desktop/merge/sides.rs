@@ -120,6 +120,35 @@ fn fact_holders(
 pub(in crate::desktop) fn fact(memory: &Value, topic: &str, fact: &Highlight) -> Holders {
     fact_holders(journal(memory), topic, fact, &|h| twins(h, fact)).or_own()
 }
+/// The words that topics cite for this reading, each with the topics whose
+/// citation moves. Topics can share a fact and cite different words for it.
+pub(in crate::desktop) fn quoted(
+    memory: &Value,
+    topic: &str,
+    fact: &Highlight,
+    moves: &dyn Fn(&Highlight) -> bool,
+) -> Vec<(String, Holders)> {
+    let quotes = std::cell::RefCell::new(vec![fact.quote.clone()]);
+    fact_holders(journal(memory), topic, fact, &|h| {
+        let mut quotes = quotes.borrow_mut();
+        if twins(h, fact) && moves(h) && !quotes.contains(&h.quote) {
+            quotes.push(h.quote.clone());
+        }
+        false
+    });
+    let mut moved = Vec::new();
+    for quote in quotes.into_inner() {
+        let holds = |h: &Highlight| twins(h, fact) && moves(h) && h.quote == quote;
+        let holders = fact_holders(journal(memory), topic, fact, &holds);
+        if holders.any() {
+            moved.push((quote, holders));
+        }
+    }
+    if moved.is_empty() {
+        moved.push((fact.quote.clone(), Holders::own()));
+    }
+    moved
+}
 /// The topics for which the next reading says something else.
 pub(in crate::desktop) fn replaced(
     memory: &Value,
@@ -149,6 +178,19 @@ pub(in crate::desktop) fn question(memory: &Value, topic: &str, id: &str) -> Hol
         }
     }
     holders(journal(memory), topic, id)
+}
+/// Withdraw a question from the topics that Undo would return it to.
+pub(in crate::desktop) fn withdraw(memory: &mut Value, holders: &Holders, id: &str) {
+    fn withdraw(merges: &mut [Value], holders: &Holders, id: &str) {
+        for (n, theirs) in &holders.from {
+            let questions = merges[*n]["source"].get_mut("questions");
+            if let Some(questions) = questions.and_then(Value::as_array_mut) {
+                questions.retain(|q| q["question_id"] != id);
+            }
+            withdraw(&mut merges[..*n], theirs, id);
+        }
+    }
+    withdraw(journal_mut(memory), holders, id);
 }
 /// The topics with a question in one of these states.
 fn asking(memory: &Value, topic: &Topic, state: impl Fn(&SpokenQuestion) -> bool) -> Holders {
@@ -262,11 +304,11 @@ pub(in crate::desktop) fn each(
     fn each(
         merges: &mut [Value],
         topic: &str,
-        status: [Value; 2],
+        mut status: [Value; 2],
         sets: &[Holders],
         change: &mut dyn FnMut(&mut Topic, &[bool]),
     ) {
-        for n in 0..merges.len() {
+        for n in (0..merges.len()).rev() {
             let (earlier, rest) = merges.split_at_mut(n);
             let merge = &mut rest[0];
             if merge["to"] != topic {
@@ -286,7 +328,10 @@ pub(in crate::desktop) fn each(
                 Some([before, after])
             };
             let held = |h: &Holders| h.own || h.from.iter().any(|(m, _)| *m < n);
-            account(merge, TARGET, sets.iter().map(held).collect());
+            // Undo of this merge leaves the topic to the one before it.
+            let own = merge[TARGET]["status"].clone();
+            status = account(merge, TARGET, sets.iter().map(held).collect())
+                .unwrap_or_else(|| [own.clone(), own]);
             let theirs = sets.iter().map(|h| h.of(n)).collect::<Vec<_>>();
             if let Some(status) =
                 account(merge, "source", theirs.iter().map(Holders::any).collect())
@@ -322,16 +367,18 @@ pub(in crate::desktop) fn settle(
         if !held[0] || side.fields.get("manual") == Some(&json!(true)) {
             return;
         }
-        let progress = if state[0] {
+        if state[0] {
             side.status = TopicStatus::Open;
-            json!(if state[2] { "partial" } else { "open" })
-        } else {
-            if state[1] && matches!(side.status, TopicStatus::Covered) {
-                side.status = TopicStatus::Deferred;
-            }
-            json!(side.status)
-        };
-        side.fields.insert("progress".into(), progress);
+            let progress = if state[2] { "partial" } else { "open" };
+            side.fields.insert("progress".into(), json!(progress));
+            return;
+        }
+        if state[1] && matches!(side.status, TopicStatus::Covered) {
+            side.status = TopicStatus::Deferred;
+        }
+        if let Some(progress) = side.fields.get_mut("progress") {
+            *progress = json!(side.status);
+        }
     });
 }
 
@@ -370,19 +417,13 @@ fn relink(merges: &[Value], row: &mut Value, own: bool, change: impl FnOnce(&mut
     for (i, link) in links.iter_mut().enumerate() {
         link[2] = json!(!own && Some(i) == first);
     }
-    if owner(own, &links) != before
-        && let Some(fields) = row.as_object_mut()
-    {
-        fields.remove("revisions");
+    if owner(own, &links) != before {
         let link = links.iter().find(|link| link[2] == true);
         let saved = link.and_then(|link| {
             let at = link[1].as_u64()? as usize;
-            let rows = &merges[place(link)?]["source"]["timeline"];
-            rows.get(at)?.get("revisions")
+            merges[place(link)?]["source"]["timeline"].get(at)
         });
-        if let Some(saved) = saved {
-            fields.insert("revisions".into(), saved.clone());
-        }
+        relabel(row, saved.unwrap_or(&Value::Null));
     }
     if !links.is_empty() {
         row[ORIGIN] = json!(links);
@@ -422,12 +463,35 @@ enum Moved {
     Edited(usize),
     Removed(usize),
     Listed(usize),
+    /// Another topic has the row now, with its own older wording.
+    Passed(usize),
 }
 
 fn saved_rows(merge: &mut Value) -> Vec<Value> {
     match merge["source"]["timeline"].take() {
         Value::Array(rows) => rows,
         _ => vec![],
+    }
+}
+
+/// A row lists the older wording of the topic whose row it is.
+fn relabel(row: &mut Value, saved: &Value) {
+    let Some(fields) = row.as_object_mut() else {
+        return;
+    };
+    match saved.get("revisions") {
+        Some(own) => drop(fields.insert("revisions".into(), own.clone())),
+        None => drop(fields.remove("revisions")),
+    }
+}
+/// Older wording that a dropped row listed goes to the row in its place.
+fn inherit(row: &mut Value, dropped: &Value) {
+    for text in super::revisions(dropped) {
+        if !super::revisions(row).contains(text) {
+            let mut list = super::revisions(row).to_vec();
+            list.push(text.clone());
+            row["revisions"] = json!(list);
+        }
     }
 }
 
@@ -441,15 +505,18 @@ fn cite(
     old: Option<&Value>,
     new: Option<&Value>,
 ) -> Vec<Moved> {
-    let replace = |row: &mut Value, at: usize| {
-        if let Some(new) = new {
-            row["quote"] = new["quote"].clone();
-            Moved::Edited(at)
-        } else {
-            *row = Value::Null;
-            Moved::Removed(at)
+    // The new words keep the row, unless another one already lists them.
+    let edit = |rows: &mut [Value], at: usize| {
+        let Some(new) = new else { return false };
+        let mut others = rows.iter().enumerate().filter(|(i, _)| *i != at);
+        if others.any(|(_, v)| same_row(v, new)) {
+            return false;
         }
+        rows[at]["quote"] = new["quote"].clone();
+        true
     };
+    let labels = rows.iter().map(|row| row["revisions"].clone());
+    let labels = labels.collect::<Vec<_>>();
     let mut moved = vec![];
     for (n, theirs) in &holders.from {
         let (earlier, rest) = merges.split_at_mut(*n);
@@ -463,37 +530,61 @@ fn cite(
                 Moved::Edited(at) => (Some(at), Some(at)),
                 Moved::Removed(at) => (Some(at), None),
                 Moved::Listed(at) => (None, Some(at)),
+                Moved::Passed(at) => {
+                    let saved = &merges[*n]["source"]["timeline"][at];
+                    let brought = json!([from, at, true]);
+                    if let Some(at) = rows.iter().position(|v| links(v).contains(&brought)) {
+                        relabel(&mut rows[at], saved);
+                    }
+                    continue;
+                }
             };
             let linked = |v: &Value| links(v).iter().any(|l| l[0] == from && l[1] == json!(left));
             if let Some(at) = left.and_then(|_| rows.iter().position(linked)) {
                 let own = owned(&rows[at]);
-                if links(&rows[at]).len() == 1 && !own {
-                    moved.push(replace(&mut rows[at], at));
+                if links(&rows[at]).len() > 1 || own {
+                    relink(merges, &mut rows[at], own, |links| {
+                        links.retain(|l| l[0] != from || l[1] != json!(left));
+                    });
+                } else if now.is_some() && edit(rows, at) {
+                    moved.push(Moved::Edited(at));
                     continue;
+                } else {
+                    rows[at] = Value::Null;
+                    moved.push(Moved::Removed(at));
                 }
-                relink(merges, &mut rows[at], own, |links| {
-                    links.retain(|l| l[0] != from || l[1] != json!(left));
-                });
             }
             if let Some((now, new)) = now.zip(new) {
-                moved.push(Moved::Listed(list_from(merges, rows, &from, now, new)));
+                let at = list_from(merges, rows, &from, now, new);
+                moved.push(Moved::Listed(at));
             }
         }
     }
     if holders.own {
         let old = old.filter(|_| !still.own);
         let found = old.and_then(|old| rows.iter().position(|v| same_source(v, old) && owned(v)));
+        let (mut dropped, mut edited) = (Value::Null, false);
         if let Some(at) = found {
-            if links(&rows[at]).is_empty() {
-                moved.push(replace(&mut rows[at], at));
-                return moved;
+            if !links(&rows[at]).is_empty() {
+                relink(merges, &mut rows[at], false, |_| {});
+            } else if edit(rows, at) {
+                moved.push(Moved::Edited(at));
+                edited = true;
+            } else {
+                dropped = rows[at].take();
+                moved.push(Moved::Removed(at));
             }
-            relink(merges, &mut rows[at], false, |_| {});
         }
-        if let Some(new) = new {
-            moved.push(Moved::Listed(list_own(rows, new)));
+        if let Some(new) = new.filter(|_| !edited) {
+            let at = list_own(rows, new);
+            inherit(&mut rows[at], &dropped);
+            moved.push(Moved::Listed(at));
         }
     }
+    let changed =
+        |(at, label): &(usize, Value)| !rows[*at].is_null() && rows[*at]["revisions"] != *label;
+    let passed = labels.into_iter().enumerate().filter(changed);
+    moved.extend(passed.map(|(at, _)| Moved::Passed(at)));
     moved
 }
 
@@ -516,14 +607,100 @@ pub(in crate::desktop) fn requote(
     old: &Value,
     new: Option<&Value>,
 ) {
+    if new.is_some_and(|new| same_source(old, new)) {
+        return;
+    }
     cite(journal_mut(memory), rows, holders, still, Some(old), new);
     rows.retain(|row| !row.is_null());
 }
 
-/// Give the destination its own account back. Returns false for older merges.
-pub(super) fn restore(dest: &mut Topic, merge: &Value) -> bool {
+/// The part of a topic that the journal keeps for the destination.
+pub(super) fn own_account(topic: &Topic) -> Topic {
+    let mut own = topic.clone();
+    own.related.clear();
+    own.questions.clear();
+    for key in ["timeline", "task_origins", "next_entry"] {
+        own.fields.remove(key);
+    }
+    own
+}
+
+/// Merges that an older version saved kept no account of the destination and
+/// no copies of shared facts. Later changes need both, so start with what Undo
+/// would leave now.
+pub(in crate::desktop) fn adopt(board: &mut store::MeetingTopics) {
+    for n in (0..journal(&board.memory).len()).rev() {
+        let merges = journal(&board.memory);
+        let merge = &merges[n];
+        if merge[TARGET].is_object() {
+            continue;
+        }
+        let to = merge["to"].as_str().unwrap_or_default().to_owned();
+        // A later merge has the destination as it was before that.
+        let later = merges[n + 1..].iter().find_map(|later| {
+            let key = if later["to"] == to {
+                TARGET
+            } else if later["from"] == to {
+                "source"
+            } else {
+                return None;
+            };
+            serde_json::from_value::<Topic>(later[key].clone()).ok()
+        });
+        let live = || super::index(board, &to).map(|at| board.topics[at].clone());
+        let Some(mut own) = later.or_else(live).map(|t| own_account(&t)) else {
+            continue;
+        };
+        let now = json!(own.status);
+        let mut status = now.clone();
+        if merge["reopened"] == true
+            && own.fields.get("manual") != Some(&json!(true))
+            && now == *merge.get(STATUS).unwrap_or(&json!("open"))
+            && let Ok(before) = serde_json::from_value(merge["status"].clone())
+        {
+            own.status = before;
+            status = merge["status"].clone();
+        }
+        if status == merge["status"] || own.fields.get("manual") == Some(&json!(true)) {
+            match merge.get("progress") {
+                Some(Value::Null) => drop(own.fields.remove("progress")),
+                Some(saved) => drop(own.fields.insert("progress".into(), saved.clone())),
+                None => {}
+            }
+        }
+        let shared = merge["shared"].as_array().cloned().unwrap_or_default();
+        let shared = shared.into_iter().map(|pair| {
+            // A reading that changed since is told apart on Undo.
+            let make = || {
+                let ours = serde_json::from_value::<Highlight>(pair[1].clone()).ok()?;
+                let theirs = merge["source"]["related"].get(pair[0].as_u64()? as usize)?;
+                let (topic, id) = super::current_entry(&board.memory, &to, &ours.entry_id)?;
+                let topic = &board.topics[super::index(board, &topic)?];
+                let now = topic.related.iter().find(|h| h.entry_id == id)?;
+                let same = now.same_reading(&ours) && now.follow_up == ours.follow_up;
+                same.then(|| json!([pair[0], pair[1], {"to":ours,"from":theirs}]))
+            };
+            // An older merge folded repeated entries of the source into one.
+            let id = pair[1]["entry_id"].as_str().unwrap_or_default();
+            let folded = self::pair(merge, "facts", id).is_some();
+            let kept = copies(&pair).is_some() || id.is_empty() || folded;
+            let made = if kept { None } else { make() };
+            made.unwrap_or(pair)
+        });
+        let shared = shared.collect::<Vec<_>>();
+        let merge = &mut journal_mut(&mut board.memory)[n];
+        merge[STATUS] = now;
+        merge[TARGET] = json!(own);
+        if !shared.is_empty() {
+            merge["shared"] = json!(shared);
+        }
+    }
+}
+
+/// Give the destination its own account back.
+pub(super) fn restore(dest: &mut Topic, merge: &Value) {
     let Ok(own) = serde_json::from_value::<Topic>(merge[TARGET].clone()) else {
-        return false;
+        return;
     };
     let mut put = |key: &str| match own.fields.get(key) {
         Some(value) => drop(dest.fields.insert(key.into(), value.clone())),
@@ -545,18 +722,17 @@ pub(super) fn restore(dest: &mut Topic, merge: &Value) -> bool {
             None => drop(dest.fields.remove("manual")),
         }
     }
-    true
 }
 
 /// Progress follows the questions a topic has left.
 pub(super) fn progress(topic: &mut Topic, status: &Value, saved: &Value) {
-    if topic.fields.get("manual") == Some(&json!(true))
-        || topic.questions.iter().any(SpokenQuestion::pending)
-    {
+    // A status set by the user says nothing about progress.
+    let manual = topic.fields.get("manual") == Some(&json!(true));
+    if !manual && topic.questions.iter().any(SpokenQuestion::pending) {
         return;
     }
     let now = json!(topic.status);
-    if now != *status || *saved == "partial" {
+    if !manual && (now != *status || *saved == "partial") {
         topic.fields.insert("progress".into(), now);
     } else if saved.is_null() {
         topic.fields.remove("progress");

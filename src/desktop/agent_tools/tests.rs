@@ -6668,13 +6668,8 @@ fn superseded_undo_follows_a_citation_with_a_new_quote() {
                     downgrade(&mut live, &saved);
                     merge::link_shared(&mut live.topics);
                 }
-                live.rows[1].edit_wording(edited.into());
-                let mut facts = live.topic(&last).related.iter();
-                let entry = facts.find(|h| h.text == "Zamówiono pompy").unwrap();
-                let entry = entry.entry_id.clone();
-                let reply = live.board(json!([{"op":"revise_source","topic_id":last,
-                    "entry_id":entry,"turn_id":2,"quote":new,"reanchor":true}]));
-                assert_eq!(statuses(&reply), ["ok"], "{reply}");
+                let requote = if late { requote_before } else { requote };
+                requote(&mut live, &last, "Zamówiono pompy", edited, new);
                 if late {
                     downgrade(&mut live, &saved);
                 }
@@ -6739,6 +6734,35 @@ fn requote(live: &mut Live, topic: &str, text: &str, caption: &str, quote: &str)
     let reply = live.board(json!([{"op":"revise_source","topic_id":topic,
         "entry_id":entry,"turn_id":2,"quote":quote,"reanchor":true}]));
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
+}
+
+/// The same by an older version. It changed every row with the old words unless
+/// another fact cited them, and nothing that a merge had saved.
+fn requote_before(live: &mut Live, topic: &str, text: &str, caption: &str, quote: &str) {
+    live.rows[1].edit_wording(caption.into());
+    let mut topics = live.topics.topics.iter_mut();
+    let topic = topics.find(|t| topic_key(t) == topic).unwrap();
+    let fact = topic.related.iter_mut().find(|h| h.text == text).unwrap();
+    let old = std::mem::replace(&mut fact.quote, quote.into());
+    if topic
+        .related
+        .iter()
+        .any(|h| h.turn_id == 2 && h.quote == old)
+    {
+        return;
+    }
+    let change = |row: &mut Value| {
+        if row["turn_id"] == 2 && row["quote"] == old {
+            row["quote"] = json!(quote);
+        }
+    };
+    topic
+        .fields
+        .get_mut("evidence")
+        .into_iter()
+        .for_each(change);
+    let rows = topic.fields["timeline"].as_array_mut().unwrap();
+    rows.iter_mut().for_each(change);
 }
 
 /// The quote and the older wording of each timeline row.
@@ -6817,6 +6841,7 @@ fn superseded_split_takes_the_row_of_its_own_topic() {
         let (from, to) = if into_a { (&b, &a) } else { (&a, &b) };
         let mut saved = vec![];
         merged(&mut live, &mut saved, from, to);
+        let requote = if older { requote_before } else { requote };
         // Both facts cite the same words, before or after a second merge.
         let mut last = to.clone();
         if chain == 1 {

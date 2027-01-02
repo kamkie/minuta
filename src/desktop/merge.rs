@@ -292,6 +292,7 @@ pub(super) fn link_shared(board: &mut MeetingTopics) {
         board.memory["merges"][n]["shared"] = json!(shared);
     }
     trace_older(board);
+    sides::adopt(board);
 }
 
 /// Whether a timeline row is the source of this reading.
@@ -661,12 +662,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let source = board.topics.remove(pos);
     let at = index(board, to).ok_or_else(unavailable)?;
     let dest = &mut board.topics[at];
-    let mut target = dest.clone();
-    target.related.clear();
-    target.questions.clear();
-    for key in ["timeline", "task_origins", "next_entry"] {
-        target.fields.remove(key);
-    }
+    let target = sides::own_account(dest);
     let mut facts = Vec::new();
     let mut questions = Vec::new();
     let mut aliases = Vec::new();
@@ -864,6 +860,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
 
 pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) -> Result<()> {
     trace_older(board);
+    sides::adopt(board);
     let entry = board
         .memory
         .get_mut("merges")
@@ -1134,16 +1131,10 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
         }
         dest.fields.insert("timeline".into(), json!(kept));
     }
-    if !sides::restore(dest, &entry)
-        && entry["reopened"] == true
-        && dest.fields.get("manual") != Some(&Value::Bool(true))
-        && json!(dest.status) == *entry.get(sides::STATUS).unwrap_or(&json!("open"))
-    {
-        dest.status = serde_json::from_value(entry["status"].clone()).map_err(|e| e.to_string())?;
-    }
+    sides::restore(dest, &entry);
     // A revised account stays here and can settle what parked the topic.
     settle_parked(dest, revised);
-    let own = entry.get(sides::TARGET).unwrap_or(&entry);
+    let own = &entry[sides::TARGET];
     sides::progress(dest, &own["status"], &own["progress"]);
     let saved = &entry["source"];
     sides::progress(&mut source, &saved["status"], &saved["progress"]);

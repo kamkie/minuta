@@ -218,6 +218,7 @@ pub(super) fn fact_count(topic: &Topic) -> usize {
 
 /// Give every question a permanent address, including those saved earlier.
 pub(in crate::desktop) fn ensure_ids(board: &mut MeetingTopics) {
+    sides::adopt(board);
     number(
         &mut board.memory,
         board.topics.iter_mut().flat_map(|t| &mut t.questions),
@@ -597,7 +598,13 @@ pub(super) fn apply(
                 item.status = status;
             }
             if let Some(text) = summary {
-                set_summary(&mut board.topics[at], &text)?;
+                let item = &mut board.topics[at];
+                set_summary(item, &text)?;
+                if !item.fields.contains_key("summary") {
+                    // Undo of a merge must not bring it back.
+                    let status = item.status.clone();
+                    sides::retire(&mut board.memory, item, &status, Holders::own());
+                }
             }
             Ok(json!({"topic_id":id}))
         }
@@ -832,7 +839,7 @@ pub(super) fn apply(
                 Ok(())
             };
             let mut changed = retract;
-            let (old, holders) = match (&question_id, &entry_id) {
+            let moved = match (&question_id, &entry_id) {
                 (Some(key), None) => {
                     ledger.fresh(&question_item(key), base)?;
                     let n = item
@@ -867,6 +874,7 @@ pub(super) fn apply(
                     });
                     let holders = sides::question(memory, &id, key);
                     if retract {
+                        sides::withdraw(memory, &holders, key);
                         item.questions.remove(n);
                     } else {
                         source["quote"] = json!(quote);
@@ -881,7 +889,7 @@ pub(super) fn apply(
                             q.known.clear();
                         }
                     }
-                    (old, holders)
+                    vec![(old, holders)]
                 }
                 (None, Some(key)) => {
                     ledger.fresh(&fact_item(&id, key), base)?;
@@ -895,7 +903,11 @@ pub(super) fn apply(
                     let fact = &mut item.related[n];
                     revised(&fact.quote)?;
                     let before = fact.clone();
-                    let holders = sides::fact(memory, &id, &before);
+                    // Another topic can cite words that still stand.
+                    let moves = |h: &Highlight| {
+                        retract || text.is_some() || !row.visible().contains(&h.quote)
+                    };
+                    let moved = sides::quoted(memory, &id, &before, &moves);
                     let mut revise = |fact: &mut Highlight| {
                         if retract {
                             // Other readings of this caption need their words in it.
@@ -913,11 +925,10 @@ pub(super) fn apply(
                                 fact.follow_up.clear();
                             }
                             fact.text.clone_from(text);
-                        } else if row.visible().contains(&fact.quote) {
-                            // Another topic can cite words that still stand.
-                            return true;
                         }
-                        fact.quote = quote.to_owned();
+                        if moves(fact) {
+                            fact.quote = quote.to_owned();
+                        }
                         true
                     };
                     sides::revise(memory, &id, &before, &mut revise);
@@ -925,7 +936,7 @@ pub(super) fn apply(
                     if !revise(fact) {
                         item.related.remove(n);
                     }
-                    (before.quote, holders)
+                    moved
                 }
                 _ => {
                     return Err(Reject::invalid(
@@ -935,7 +946,7 @@ pub(super) fn apply(
                 }
             };
             let new = (!retract).then_some(quote);
-            conversation::revise_source(memory, item, turn, &old, new, changed, &holders);
+            conversation::revise_source(memory, item, turn, &moved, new, changed);
             Ok(
                 json!({"topic_id":id,"question_id":question_id,"entry_id":entry_id,"retracted":retract,"reanchored":!changed}),
             )

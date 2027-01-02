@@ -422,22 +422,19 @@ fn update_question(
 }
 
 /// Keep topic-level evidence in step with an atomic source revision. Shared
-/// quotes still support other items and must stay in the timeline. `holders`
-/// are the topics that hold the revised entry.
+/// quotes still support other items and must stay in the timeline. `moved`
+/// has the old words with the topics that cited them for the revised entry.
 pub(super) fn revise_source(
     memory: &mut Value,
     item: &mut Topic,
     turn: &Value,
-    old: &str,
+    moved: &[(String, sides::Holders)],
     replacement: Option<&str>,
     changed: bool,
-    holders: &sides::Holders,
 ) {
-    let old = json!({"turn_id":turn["turn_id"],"quote":old});
     let new = replacement.map(|quote| evidence(turn, quote));
-    let still = sides::citing(memory, item, &old);
     let before = item.status.clone();
-    let revise = |item: &mut Topic, shared: bool| {
+    let revise = |item: &mut Topic, old: &Value, shared: bool| {
         if changed {
             item.fields.remove("summary");
         }
@@ -464,22 +461,31 @@ pub(super) fn revise_source(
             }
         }
     };
-    revise(item, still.any());
-    if let Some(rows) = item
-        .fields
-        .get_mut("timeline")
-        .and_then(Value::as_array_mut)
-    {
-        sides::requote(memory, rows, holders, &still, &old, new.as_ref());
-        rows.sort_by_key(|r| r["index"].as_u64());
+    let moved = moved.iter().map(|(quote, holders)| {
+        let old = json!({"turn_id":turn["turn_id"],"quote":quote});
+        let still = sides::citing(memory, item, &old);
+        (old, [holders.clone(), still])
+    });
+    let moved = moved.collect::<Vec<_>>();
+    for (old, [holders, still]) in &moved {
+        revise(item, old, still.any());
+        if let Some(rows) = item
+            .fields
+            .get_mut("timeline")
+            .and_then(Value::as_array_mut)
+        {
+            sides::requote(memory, rows, holders, still, old, new.as_ref());
+            rows.sort_by_key(|r| r["index"].as_u64());
+        }
     }
     sync_questions(item);
-    let sets = [holders.clone(), still];
-    sides::each(memory, item, &before, &sets, &mut |side, held| {
-        if held[0] {
-            revise(side, held[1]);
-        }
-    });
+    for (old, sets) in &moved {
+        sides::each(memory, item, &before, sets, &mut |side, held| {
+            if held[0] {
+                revise(side, old, held[1]);
+            }
+        });
+    }
 }
 
 /// Topics in which a later statement took the place of a fact. A summary
@@ -610,6 +616,7 @@ pub(super) fn merge(
     if !recognized {
         return None;
     }
+    sides::adopt(state);
     let changes = data["changes"]
         .as_array()
         .map(Vec::as_slice)
@@ -1008,7 +1015,9 @@ pub(super) fn merge(
         }
         let summary = field(change, "summary", 600);
         let id = super::board::topic_key(&item);
-        if change["summary"].is_string() && !newer.contains(&id) {
+        let summarizes = change["summary"].is_string() && !newer.contains(&id);
+        let cleared = summarizes && summary.is_empty();
+        if summarizes {
             summarized.insert(id);
             if summary.is_empty() {
                 item.fields.remove("summary");
@@ -1043,11 +1052,6 @@ pub(super) fn merge(
                     .position(|q| !intent.is_empty() && q.intent == intent)
             });
         let concluded = current.is_none() || !known.is_empty() || !gaps.is_empty();
-        let about = match touched {
-            Some(at) => sides::question(memory, &id, &item.questions[at].question_id),
-            None if concluded => sides::Holders::own(),
-            None => Default::default(),
-        };
         let mut facts = sides::Holders::default();
         let mut replaced = sides::Holders::default();
         let mut reading = None;
@@ -1123,9 +1127,18 @@ pub(super) fn merge(
                 }
             }
         }
+        // Without a question the account is about the fact.
+        let about = match touched {
+            Some(at) => sides::question(memory, &id, &item.questions[at].question_id),
+            None if concluded => facts.clone().or_own(),
+            None => Default::default(),
+        };
         let mut holders = about.clone();
         holders.add(facts.clone());
         let holders = holders.or_own();
+        if cleared {
+            replaced.add(holders.clone());
+        }
         let mut rows = match item.fields.remove("timeline") {
             Some(Value::Array(rows)) => rows,
             _ => vec![],

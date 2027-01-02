@@ -199,15 +199,16 @@ impl<'a> Citations<'a> {
         // A joined reading outlives its join. Undo can spread its words over
         // several rows and a later cut can move them to another join, so time
         // them by the captions that the reading was made from.
+        // Without the timing of one of them the range is unknown.
         let earlier = source.prior_groups.iter().filter_map(|(&k, ids)| {
             let reading = source.prior_evidence.get(k)?;
             (!quote.is_empty() && reading.contains(quote)).then_some((reading, ids))
         });
         if let Some(span) = earlier
-            .filter_map(|(reading, ids)| self.spoken(reading, ids, quote))
-            .reduce(TurnSpan::cover)
+            .map(|(reading, ids)| self.spoken(reading, ids, quote))
+            .reduce(|a, b| Some(a?.cover(b?)))
         {
-            return Some(span);
+            return span;
         }
         parts.iter().map(|(_, s)| *s).reduce(TurnSpan::cover)
     }
