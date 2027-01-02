@@ -533,6 +533,7 @@ pub(super) fn sync_questions(item: &mut Topic) {
     {
         // Answering one parked question leaves its siblings parked.
         item.status = TopicStatus::Deferred;
+        item.fields.insert("progress".into(), json!(item.status));
     }
 }
 
@@ -680,6 +681,7 @@ pub(super) fn merge(
     let prior_len = state.topics.len();
     let mut updated = BTreeSet::new();
     let mut summarized = BTreeSet::new();
+    let mut summaries = vec![];
     // A summary that changed while this reply was prepared is newer than it.
     let newer = state
         .topics
@@ -1110,6 +1112,8 @@ pub(super) fn merge(
             if let Some(next) = item.related.iter().find(|h| h.entry_id == entry).cloned() {
                 facts = sides::fact(memory, &id, old.as_ref().unwrap_or(&next));
                 if let Some(old) = old {
+                    // Each topic can cite its own words for a shared fact.
+                    let quoted = sides::quoted(memory, &id, &old, &|_| true);
                     if next.kind != Kind::Question {
                         replaced = sides::replaced(memory, &id, &old, &next);
                     }
@@ -1123,7 +1127,7 @@ pub(super) fn merge(
                         copy.supersede(next);
                         true
                     });
-                    reading = Some((old, next));
+                    reading = Some((old, next, quoted));
                 }
             }
         }
@@ -1138,6 +1142,10 @@ pub(super) fn merge(
         let holders = holders.or_own();
         if cleared {
             replaced.add(holders.clone());
+        }
+        if summarizes {
+            let summary = item.fields.get("summary").cloned();
+            summaries.push((id.clone(), holders.clone(), summary));
         }
         let mut rows = match item.fields.remove("timeline") {
             Some(Value::Array(rows)) => rows,
@@ -1162,9 +1170,8 @@ pub(super) fn merge(
                     && r["turn_id"] == source["turn_id"]
                     && r["muted"] != true
                     && r["text"].as_str().is_some_and(|s| s.contains(quote))
-            }) && !rows.iter().any(|r| r["turn_id"] == prior["turn_id"])
-            {
-                sides::record(memory, &mut rows, &holders, &evidence(prior, quote));
+            }) {
+                sides::support(memory, &mut rows, &holders, &evidence(prior, quote));
             }
         }
         rows.sort_by_key(|r| r["index"].as_u64());
@@ -1217,7 +1224,12 @@ pub(super) fn merge(
         let before_status = item.status.clone();
         conclude(&mut item);
         sync_questions(&mut item);
-        let sets = vec![about, facts, replaced];
+        let mut sets = vec![about, facts, replaced];
+        let count = sets.len();
+        if let Some((_, _, quoted)) = &reading {
+            sets.extend(quoted.iter().map(|(_, holders)| holders.clone()));
+        }
+        let newest = item.fields.get("summary").filter(|_| newer.contains(&id));
         sides::settle(memory, &item, &before_status, sets, &mut |side, held| {
             if held[0] {
                 if let Some(q) = &asked {
@@ -1228,18 +1240,23 @@ pub(super) fn merge(
                     side.fields.insert("intent".into(), json!(intent));
                 }
             }
-            if held[1]
-                && let Some((old, next)) = &reading
-            {
-                // Its saved title still leads to the merged topic.
-                let title = side.title.clone();
-                super::board::follow(side, old, next, proof.clone());
-                side.title = title;
+            if let Some((old, next, quoted)) = &reading {
+                for ((quote, _), _) in quoted.iter().zip(&held[count..]).filter(|(_, h)| **h) {
+                    let mut old = old.clone();
+                    old.quote.clone_from(quote);
+                    // Its saved title still leads to the merged topic.
+                    let title = side.title.clone();
+                    super::board::follow(side, &old, next, proof.clone());
+                    side.title = title;
+                }
             }
             if held[0] {
                 conclude(side);
+                if change["keep_status"] == true {
+                    side.fields.insert("progress".into(), json!(side.status));
+                }
             }
-            if held[2] {
+            if held[2] && (newest.is_none() || side.fields.get("summary") != newest) {
                 side.fields.remove("summary");
             }
         });
@@ -1251,6 +1268,10 @@ pub(super) fn merge(
         } else {
             state.topics.push(item);
         }
+    }
+    // A summary of this reply also covers the facts that it replaces.
+    for (topic, holders, summary) in summaries {
+        sides::describe(memory, &topic, &holders, summary.as_ref());
     }
     for (topic, data, proof, question) in proposals {
         super::opportunities::propose(state, &topic, data, &proof, question);

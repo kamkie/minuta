@@ -600,11 +600,9 @@ pub(super) fn apply(
             if let Some(text) = summary {
                 let item = &mut board.topics[at];
                 set_summary(item, &text)?;
-                if !item.fields.contains_key("summary") {
-                    // Undo of a merge must not bring it back.
-                    let status = item.status.clone();
-                    sides::retire(&mut board.memory, item, &status, Holders::own());
-                }
+                // Undo of a merge must not bring back the one before it.
+                let summary = item.fields.get("summary");
+                sides::describe(&mut board.memory, &id, &Holders::own(), summary);
             }
             Ok(json!({"topic_id":id}))
         }

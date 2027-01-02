@@ -642,12 +642,22 @@ impl Engine {
         let mut retired = BTreeSet::new();
         for topic in &mut current.topics {
             let id = topic_key(topic);
-            if replaced.contains(&id)
-                && !rewritten.contains(&id)
-                && self.board.fresh(&board::summary_item(&id), base).is_ok()
-                && topic.fields.remove("summary").is_some()
-            {
-                retired.insert(id);
+            let memory = &mut current.memory;
+            if rewritten.contains(&id) {
+                let summary = topic.fields.get("summary");
+                let own = merge::sides::Holders::own();
+                merge::sides::describe(memory, &id, &own, summary);
+                continue;
+            }
+            if !replaced.contains(&id) {
+                continue;
+            }
+            if self.board.fresh(&board::summary_item(&id), base).is_ok() {
+                if topic.fields.remove("summary").is_some() {
+                    retired.insert(id);
+                }
+            } else if let Some(summary) = topic.fields.get("summary") {
+                merge::sides::keep_summary(memory, &m.topics.memory, &id, summary);
             }
         }
         for row in results

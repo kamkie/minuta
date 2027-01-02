@@ -42,6 +42,10 @@ impl Holders {
             }
         }
     }
+    /// Whether a merge left it in the topic that it merged into.
+    fn before(&self, merge: usize) -> bool {
+        self.own || self.from.iter().any(|(n, _)| *n < merge)
+    }
     /// What no other topic is known to hold is the topic's own.
     pub fn or_own(mut self) -> Self {
         self.own |= !self.any();
@@ -327,10 +331,9 @@ pub(in crate::desktop) fn each(
                 merge[key] = json!(topic);
                 Some([before, after])
             };
-            let held = |h: &Holders| h.own || h.from.iter().any(|(m, _)| *m < n);
             // Undo of this merge leaves the topic to the one before it.
             let own = merge[TARGET]["status"].clone();
-            status = account(merge, TARGET, sets.iter().map(held).collect())
+            status = account(merge, TARGET, sets.iter().map(|h| h.before(n)).collect())
                 .unwrap_or_else(|| [own.clone(), own]);
             let theirs = sets.iter().map(|h| h.of(n)).collect::<Vec<_>>();
             if let Some(status) =
@@ -375,9 +378,7 @@ pub(in crate::desktop) fn settle(
         }
         if state[1] && matches!(side.status, TopicStatus::Covered) {
             side.status = TopicStatus::Deferred;
-        }
-        if let Some(progress) = side.fields.get_mut("progress") {
-            *progress = json!(side.status);
+            side.fields.insert("progress".into(), json!(side.status));
         }
     });
 }
@@ -392,6 +393,44 @@ pub(in crate::desktop) fn retire(
     each(memory, topic, before, &[holders], &mut |side, _| {
         side.fields.remove("summary");
     });
+}
+
+/// Destinations that hold this summary, written since their merge, keep it if
+/// another topic's fact retires it later.
+pub(in crate::desktop) fn describe(
+    memory: &mut Value,
+    topic: &str,
+    holders: &Holders,
+    summary: Option<&Value>,
+) {
+    for (n, merge) in journal_mut(memory).iter_mut().enumerate() {
+        if merge["to"] == topic && holders.before(n) {
+            put_summary(merge, summary);
+        }
+    }
+}
+/// A summary that is newer than a change outlives it. Give it back to the
+/// destinations that had it before the change.
+pub(in crate::desktop) fn keep_summary(
+    memory: &mut Value,
+    before: &Value,
+    topic: &str,
+    summary: &Value,
+) {
+    for (merge, old) in journal_mut(memory).iter_mut().zip(journal(before)) {
+        if merge["to"] == topic && old[TARGET]["summary"] == *summary {
+            put_summary(merge, Some(summary));
+        }
+    }
+}
+fn put_summary(merge: &mut Value, summary: Option<&Value>) {
+    let Some(own) = merge.get_mut(TARGET).and_then(Value::as_object_mut) else {
+        return;
+    };
+    match summary {
+        Some(summary) => drop(own.insert("summary".into(), summary.clone())),
+        None => drop(own.remove("summary")),
+    }
 }
 
 fn same_row(a: &Value, b: &Value) -> bool {
@@ -446,6 +485,9 @@ fn list_from(merges: &[Value], rows: &mut Vec<Value>, from: &str, at: usize, row
     let Some(found) = rows.iter().position(|v| same_row(v, row)) else {
         let mut row = row.clone();
         row[ORIGIN] = json!([[from, at, true]]);
+        if let Some(merge) = merges.iter().rfind(|m| m["from"] == from) {
+            relabel(&mut row, &merge["source"]["timeline"][at]);
+        }
         rows.push(row);
         return rows.len() - 1;
     };
@@ -566,6 +608,8 @@ fn cite(
         let (mut dropped, mut edited) = (Value::Null, false);
         if let Some(at) = found {
             if !links(&rows[at]).is_empty() {
+                // The row stays with the other topics. Its older wording moves.
+                dropped = rows[at].clone();
                 relink(merges, &mut rows[at], false, |_| {});
             } else if edit(rows, at) {
                 moved.push(Moved::Edited(at));
@@ -598,6 +642,30 @@ pub(in crate::desktop) fn record(
     let still = Holders::default();
     cite(journal_mut(memory), rows, holders, &still, None, Some(row));
 }
+/// Record a supporting citation in the timeline of each of these topics that
+/// lists nothing from its caption yet.
+pub(in crate::desktop) fn support(
+    memory: &mut Value,
+    rows: &mut Vec<Value>,
+    holders: &Holders,
+    row: &Value,
+) {
+    fn lacking(merges: &[Value], rows: &[Value], holders: &Holders, turn: &Value) -> Holders {
+        let listed = |row: &Value| row["turn_id"] == *turn && owned(row);
+        let from = holders.from.iter().filter_map(|(n, theirs)| {
+            let saved = merges[*n]["source"]["timeline"].as_array();
+            let saved = saved.map_or(&[][..], Vec::as_slice);
+            let theirs = lacking(&merges[..*n], saved, theirs, turn);
+            theirs.any().then_some((*n, theirs))
+        });
+        Holders {
+            own: holders.own && !rows.iter().any(listed),
+            from: from.collect(),
+        }
+    }
+    let holders = lacking(journal(memory), rows, holders, &row["turn_id"]);
+    record(memory, rows, &holders, row);
+}
 /// Move a citation to new words, or withdraw it without any.
 pub(in crate::desktop) fn requote(
     memory: &mut Value,
@@ -623,6 +691,34 @@ pub(super) fn own_account(topic: &Topic) -> Topic {
         own.fields.remove(key);
     }
     own
+}
+
+/// The copy of a fact that Undo of every merge after this one leaves in the
+/// destination. None if it was withdrawn, or an older version changed it in a
+/// way that only Undo can tell apart.
+fn standing(
+    board: &store::MeetingTopics,
+    merge: usize,
+    to: &str,
+    entry: &str,
+) -> Option<Highlight> {
+    let (mut topic, mut id) = (to.to_owned(), entry.to_owned());
+    for later in &journal(&board.memory)[merge + 1..] {
+        if later["from"] != topic {
+            continue;
+        }
+        let saved = later["source"]["related"].as_array()?;
+        let at = saved.iter().position(|h| h["entry_id"] == id)?;
+        let row = |key: &str| later[key].as_array()?.iter().find(|row| row[0] == at);
+        // The destination of a shared fact can have its own source and owner.
+        let Some(moved) = row("facts") else {
+            return copies(row("shared")?)?[1].clone();
+        };
+        id = moved[1].as_str()?.to_owned();
+        topic = later["to"].as_str()?.to_owned();
+    }
+    let topic = &board.topics[super::index(board, &topic)?];
+    topic.related.iter().find(|h| h.entry_id == id).cloned()
 }
 
 /// Merges that an older version saved kept no account of the destination and
@@ -674,9 +770,7 @@ pub(in crate::desktop) fn adopt(board: &mut store::MeetingTopics) {
             let make = || {
                 let ours = serde_json::from_value::<Highlight>(pair[1].clone()).ok()?;
                 let theirs = merge["source"]["related"].get(pair[0].as_u64()? as usize)?;
-                let (topic, id) = super::current_entry(&board.memory, &to, &ours.entry_id)?;
-                let topic = &board.topics[super::index(board, &topic)?];
-                let now = topic.related.iter().find(|h| h.entry_id == id)?;
+                let now = standing(board, n, &to, &ours.entry_id)?;
                 let same = now.same_reading(&ours) && now.follow_up == ours.follow_up;
                 same.then(|| json!([pair[0], pair[1], {"to":ours,"from":theirs}]))
             };

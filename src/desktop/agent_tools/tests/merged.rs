@@ -76,8 +76,7 @@ fn quotes(live: &Live, topic: &str) -> Vec<String> {
     quotes.collect()
 }
 
-/// A topic without the numbers that a merge gives out. An answer and the status
-/// that it gave the topic are the same progress.
+/// A topic without the numbers that a merge gives out.
 fn account(live: &Live, topic: &str) -> Value {
     let mut topic = live.topic(topic).clone();
     for old in topic.related.iter_mut().flat_map(|h| &mut h.superseded) {
@@ -87,9 +86,6 @@ fn account(live: &Live, topic: &str) -> Value {
     let fields = topic.as_object_mut().unwrap();
     fields.remove("next_entry");
     fields.retain(|_, value| *value != json!([]) && *value != json!({}));
-    if fields.get("progress") == Some(&json!("answered")) {
-        fields.insert("progress".into(), fields["status"].clone());
-    }
     topic
 }
 
@@ -923,5 +919,302 @@ fn undo_leaves_no_progress_in_a_topic_that_the_user_parked() {
         assert_eq!(topic.fields["manual"], true);
         assert_eq!(status(&live, &budget), "deferred");
         assert_eq!(live.topic(&venue).fields["progress"], "partial");
+    }
+}
+
+fn act(live: &mut Live, topic: &str, turn: u64, quote: &str, owner: &str) {
+    let op = json!([{"op":"add_fact","topic_id":topic,"kind":"action","text":"Call the hall",
+        "turn_id":turn,"quote":quote,"owner":owner}]);
+    ok(live, op);
+}
+
+#[test]
+fn undo_of_older_nested_merges_returns_each_owner() {
+    let mut live = aligned(&["I call the hall", "Thanks"]);
+    let [a, b, c] = create(&mut live, ["A", "B", "C"]);
+    for (topic, owner) in [(&a, "Ada"), (&b, "Ben"), (&c, "Cam")] {
+        act(&mut live, topic, 1, "call the hall", owner);
+    }
+    for older in [false, true] {
+        // The last topic holds the action itself, or takes it from A.
+        for held in [true, false] {
+            let mut live = copy(&live);
+            if !held {
+                let item = live.topics.topics.iter_mut().find(|t| topic_key(t) == c);
+                item.unwrap().related.clear();
+            }
+            merge::combine(&mut live.topics, &b, &a).unwrap();
+            merge::combine(&mut live.topics, &a, &c).unwrap();
+            if older {
+                without_sides(&mut live);
+            }
+            hear(&mut live, 1, "hall", "hotel");
+            reanchor(&mut live, &c, "Call the hall", 1, "call the hotel");
+            for _ in 0..2 {
+                undo_reopened(&mut live);
+            }
+            let cam = if held { &[(&c, "Cam")][..] } else { &[] };
+            for (topic, owner) in [(&a, "Ada"), (&b, "Ben")].iter().chain(cam) {
+                let fact = &live.topic(topic).related[0];
+                assert_eq!((&*fact.owner, &*fact.quote), (*owner, "call the hotel"));
+            }
+        }
+    }
+}
+
+#[test]
+fn reanchored_facts_keep_the_older_wording_of_their_own_row() {
+    let mut live = aligned(&["We order 20 pumps", "Thanks"]);
+    let [budget, venue, other] = create(&mut live, ["Budget", "Venue", "Other"]);
+    for (topic, text, older) in [(&budget, "A", "Older A"), (&venue, "B", "Older B")] {
+        add(&mut live, topic, "observation", text, 1, "20 pumps");
+        let item = live
+            .topics
+            .topics
+            .iter_mut()
+            .find(|t| topic_key(t) == *topic);
+        item.unwrap().fields["timeline"][0]["revisions"] = json!([older]);
+    }
+    for (from, to) in [(&venue, &budget), (&budget, &venue)] {
+        for order in [&["A"][..], &["B"], &["A", "B"], &["B", "A"]] {
+            for chained in [false, true] {
+                let (mut merged, mut apart) = (copy(&live), copy(&live));
+                merge::combine(&mut merged.topics, from, to).unwrap();
+                let mut last = to;
+                if chained {
+                    merge::combine(&mut merged.topics, to, &other).unwrap();
+                    last = &other;
+                }
+                for live in [&mut merged, &mut apart] {
+                    hear(live, 1, "20", "12");
+                }
+                for text in order {
+                    let own = if *text == "A" { &budget } else { &venue };
+                    reanchor(&mut merged, last, text, 1, "12 pumps");
+                    reanchor(&mut apart, own, text, 1, "12 pumps");
+                }
+                same_as_apart(&mut merged, &apart, &[&budget, &venue]);
+                for (topic, older) in [(&budget, "Older A"), (&venue, "Older B")] {
+                    let row = &merged.topic(topic).fields["timeline"][0];
+                    assert_eq!(row["revisions"], json!([older]), "{order:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_returns_the_new_evidence_of_a_replaced_shared_action() {
+    let mut live = aligned(&["I call the hall", "Ok", "Ben calls the park"]);
+    let [budget, venue] = create(&mut live, ["Budget", "Venue"]);
+    act(&mut live, &budget, 1, "call the hall", "");
+    act(&mut live, &venue, 1, "I call", "");
+    for (from, to) in [(&venue, &budget), (&budget, &venue)] {
+        for corrected in [false, true] {
+            let (mut merged, mut apart) = (copy(&live), copy(&live));
+            merge::combine(&mut merged.topics, from, to).unwrap();
+            if corrected {
+                // Only the budget cites the corrected word.
+                for (live, topic) in [(&mut merged, to), (&mut apart, &budget)] {
+                    hear(live, 1, "hall", "hotel");
+                    let shown = entry_of(live, topic, "Call the hall");
+                    let quote = &live.topic(topic).related.iter();
+                    let quote = quote.clone().find(|h| h.entry_id == shown).unwrap();
+                    if quote.quote == "call the hall" {
+                        reanchor(live, topic, "Call the hall", 1, "call the hotel");
+                    }
+                }
+            }
+            replace(
+                &mut merged,
+                to,
+                "Call the hall",
+                "Call the park",
+                3,
+                "the park",
+            );
+            for topic in [&budget, &venue] {
+                replace(
+                    &mut apart,
+                    topic,
+                    "Call the hall",
+                    "Call the park",
+                    3,
+                    "the park",
+                );
+            }
+            undo_reopened(&mut merged);
+            for topic in [&budget, &venue] {
+                let proof = |live: &Live| live.topic(topic).fields["evidence"].clone();
+                assert_eq!(proof(&merged), proof(&apart));
+                assert_eq!(proof(&merged)["turn_id"], 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_returns_a_supporting_citation_that_the_other_topic_also_listed() {
+    let mut live = aligned(&[
+        "We meet in the library",
+        "The park is free",
+        "So we meet there",
+    ]);
+    let [budget, venue, other] = create(&mut live, ["Budget", "Venue", "Other"]);
+    add(
+        &mut live,
+        &budget,
+        "observation",
+        "Costs nothing",
+        2,
+        "is free",
+    );
+    add(
+        &mut live,
+        &venue,
+        "observation",
+        "In the library",
+        1,
+        "library",
+    );
+    // The other topic cites the same words or others from that caption.
+    for support in ["is free", "The park"] {
+        for (from, to) in [(&venue, &budget), (&budget, &venue)] {
+            for chained in [false, true] {
+                let (mut merged, mut apart) = (copy(&live), copy(&live));
+                merge::combine(&mut merged.topics, from, to).unwrap();
+                let mut last = to;
+                if chained {
+                    merge::combine(&mut merged.topics, to, &other).unwrap();
+                    last = &other;
+                }
+                for (live, topic) in [(&mut merged, last), (&mut apart, &venue)] {
+                    let entry = entry_of(live, topic, "In the library");
+                    listen(
+                        live,
+                        3,
+                        json!({"id":topic,"replaces_id":entry,"kind":"observation",
+                            "text":"In the park","quote":"we meet there","known":"The park",
+                            "state":"open","summary":"",
+                            "support":[{"turn_id":2,"quote":support}]}),
+                    );
+                }
+                same_as_apart(&mut merged, &apart, &[&budget, &venue, &other]);
+                assert_eq!(quotes(&merged, &budget), ["is free"]);
+                let own = ["library", support, "we meet there"];
+                assert_eq!(quotes(&merged, &venue), own);
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_returns_the_latest_summary_of_the_destination() {
+    let mut live = aligned(&["It costs 40 euro", "We meet in the library", "No, a park"]);
+    let [alpha, beta, other] = create(&mut live, ["Alpha", "Beta", "Other"]);
+    add(
+        &mut live,
+        &alpha,
+        "observation",
+        "Costs 40 euro",
+        1,
+        "40 euro",
+    );
+    add(
+        &mut live,
+        &beta,
+        "observation",
+        "In the library",
+        2,
+        "library",
+    );
+    let summary = |live: &Live, id: &str| live.topic(id).fields.get("summary").cloned();
+    let revise = json!({"op":"update_topic","topic_id":alpha,"summary":"Revised alpha"});
+    for later in [false, true] {
+        let mut live = copy(&live);
+        merge::combine(&mut live.topics, &beta, &alpha).unwrap();
+        if later {
+            merge::combine(&mut live.topics, &other, &alpha).unwrap();
+        }
+        // Astra Live can write it with a fact of its own topic.
+        for automatic in [false, true] {
+            let mut live = copy(&live);
+            if automatic {
+                let change = json!({"id":alpha,"kind":"observation","text":"Costs 40 euro",
+                    "quote":"40 euro","summary":"Revised alpha"});
+                listen(&mut live, 1, change);
+            } else {
+                ok(&mut live, json!([revise]));
+            }
+            replace(
+                &mut live,
+                &alpha,
+                "In the library",
+                "In a park",
+                3,
+                "a park",
+            );
+            assert_eq!(summary(&live, &alpha), None);
+            if later {
+                // The topic still has the replaced fact.
+                undo_reopened(&mut live);
+                assert_eq!(summary(&live, &alpha), None);
+            }
+            undo_reopened(&mut live);
+            assert_eq!(summary(&live, &alpha), Some(json!("Revised alpha")));
+            assert_eq!(summary(&live, &beta), None);
+        }
+    }
+    // The order of operations in one call does not matter.
+    merge::combine(&mut live.topics, &beta, &alpha).unwrap();
+    let entry = entry_of(&live, &alpha, "Costs 40 euro");
+    let fact = json!({"op":"add_fact","topic_id":alpha,"replaces_entry_id":entry,
+        "kind":"observation","text":"Costs a park","turn_id":3,"quote":"park"});
+    ok(&mut live, json!([revise, fact]));
+    replace(
+        &mut live,
+        &alpha,
+        "In the library",
+        "In a park",
+        3,
+        "a park",
+    );
+    undo_reopened(&mut live);
+    assert_eq!(summary(&live, &alpha), Some(json!("Revised alpha")));
+}
+
+#[test]
+fn undo_returns_the_progress_of_an_answer_beside_a_deferred_question() {
+    let mut live = aligned(&["It costs 40 euro", "Where?", "When?", "Later", "No park"]);
+    let [budget, venue] = create(&mut live, ["Budget", "Venue"]);
+    add(
+        &mut live,
+        &budget,
+        "decision",
+        "Costs 40 euro",
+        1,
+        "40 euro",
+    );
+    ask(&mut live, &venue, "Where?", 2);
+    for parked in [false, true] {
+        if parked {
+            let when = ask(&mut live, &venue, "When?", 3);
+            answer(&mut live, &when, "deferred", "Later", 4, "Later");
+        }
+        for (from, to) in [(&venue, &budget), (&budget, &venue)] {
+            let (mut merged, mut apart) = (copy(&live), copy(&live));
+            merge::combine(&mut merged.topics, from, to).unwrap();
+            for (live, topic) in [(&mut merged, to), (&mut apart, &venue)] {
+                listen(
+                    live,
+                    5,
+                    json!({"id":topic,"quote":"No park","intent":"Where?",
+                        "state":"negative","known":"No park","gaps":[]}),
+                );
+            }
+            same_as_apart(&mut merged, &apart, &[&budget, &venue]);
+            let progress = if parked { "deferred" } else { "negative" };
+            assert_eq!(merged.topic(&venue).fields["progress"], progress);
+        }
     }
 }
