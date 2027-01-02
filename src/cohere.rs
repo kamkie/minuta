@@ -375,14 +375,14 @@ impl Engine {
         let mut worker = slot.worker.take().ok_or_else(failed)?;
         let reply = worker.decode(pcm, SECOND_PASS).await?;
         slot.worker = Some(worker);
-        if reply.words.is_empty()
-            || !reply
-                .words
-                .iter()
-                .map(|w| w.0.trim())
-                .eq(reply.text.split_whitespace())
+        if !reply
+            .words
+            .iter()
+            .map(|w| w.0.trim())
+            .eq(reply.text.split_whitespace())
         {
-            return Err(failed());
+            // A well-framed but unaligned reply affects only this window.
+            return Ok(Vec::new());
         }
         Ok(reply.words)
     }

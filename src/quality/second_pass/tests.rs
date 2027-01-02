@@ -275,19 +275,55 @@ async fn failures_and_a_dropped_english_turn_preserve_pass_one() {
         .unwrap(),
         "cohere_second_pass_kept"
     );
-    assert!(
+    assert_eq!(
         reconcile(dir, &c, &a, BUDGET, |_| async {
             let mut w = words();
             w[0].2 = 5001;
             Ok(w)
         })
         .await
-        .is_err()
+        .unwrap(),
+        "cohere_second_pass_kept"
     );
     let doc = store::document(dir).unwrap();
     assert_eq!(doc.transcript, old.transcript);
     assert_eq!(doc.turns, old.turns);
     assert!(doc.transcript.contains("Call the driver."));
+}
+
+#[tokio::test]
+async fn invalid_windows_are_local_and_timeout_keeps_completed_work() {
+    for timeout in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (c, a) = fixture(dir, 16);
+        wav(dir, std::iter::repeat_n(42, 1_920_000));
+        let mut calls = 0;
+        let result = reconcile(dir, &c, &a, Duration::from_secs(2), |_| {
+            calls += 1;
+            let n = calls;
+            async move {
+                match n {
+                    1 => Ok((0..6)
+                        .map(|i| ("Changed.".into(), i * 5000, (i + 1) * 5000))
+                        .collect()),
+                    2 if timeout => std::future::pending().await,
+                    2 => Ok(Vec::new()),
+                    _ => Ok(words()),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, "cohere_second_pass_applied");
+        let doc = store::document(dir).unwrap();
+        assert_eq!(doc.turns[0].visible(), "Changed.");
+        assert_eq!(doc.turns[6..12], c.turns()[6..12]);
+        assert_eq!(
+            doc.turns[12].visible(),
+            if timeout { "Tak." } else { "Nowa wersja." }
+        );
+    }
 }
 
 #[tokio::test]

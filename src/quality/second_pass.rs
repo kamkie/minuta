@@ -254,9 +254,8 @@ async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
     c: &Captions,
     archive: &mut Archive,
     mut decode: impl FnMut(Vec<i16>) -> F,
-) -> Result<usize> {
+) -> Result<()> {
     let mut votes = voices::TimedVotes::default();
-    let mut accepted = 0;
     for range in windows(archive, c) {
         let turns = &mut archive.sheet.turns[range];
         let start = turns[0].start - c.offset_ms;
@@ -274,7 +273,8 @@ async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
                 .any(|(s, a, b)| s.split_whitespace().count() != 1 || a >= b || *b > duration)
             || words.windows(2).any(|p| p[0].2 > p[1].1)
         {
-            return Err(cohere::failed());
+            diagnostics::speech(dir, "cohere_second_pass_invalid", 1, start, false);
+            continue;
         }
         let frames = c.voices.frames(start, end);
         if !frames.iter().any(|&v| v > 0) || uncovered(&words, &frames, start % 80, duration) {
@@ -282,13 +282,11 @@ async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
             continue;
         }
         let labels = window_labels(c, turns, &frames, &words, &mut votes).await?;
-        if apply(turns, &words, &labels, c) {
-            accepted += 1;
-        } else {
+        if !apply(turns, &words, &labels, c) {
             diagnostics::speech(dir, "cohere_second_pass_empty_row", 1, start, false);
         }
     }
-    Ok(accepted)
+    Ok(())
 }
 
 async fn reconcile<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
@@ -301,10 +299,15 @@ async fn reconcile<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
     let old = c.transcript();
     let mut archive = before.clone();
     let result = tokio::time::timeout(budget, stage(dir, c, &mut archive, decode)).await;
-    let Ok(result) = result else {
+    // apply() is synchronous. Cancellation can only leave whole windows staged.
+    if let Ok(result) = result {
+        result?;
+    } else if archive.sheet == before.sheet {
         return Ok("cohere_second_pass_timeout");
-    };
-    if result? == 0 {
+    } else {
+        diagnostics::speech(dir, "cohere_second_pass_timeout", 1, c.offset_ms, false);
+    }
+    if archive.sheet == before.sheet {
         return Ok("cohere_second_pass_kept");
     }
     let current = store::document(dir)?;
