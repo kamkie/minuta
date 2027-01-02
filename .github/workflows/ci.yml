@@ -10,19 +10,17 @@ permissions:
   contents: read
 
 jobs:
-  tests:
-    name: Windows tests / ${{ matrix.profile }}
+  # Pull requests test the dev profile, which compiles in a fraction of the time and adds overflow
+  # checks. Pushes and release tags also test the optimized build. These are separate jobs because
+  # the result of a matrix can hide a cancelled leg from the Windows x64 check.
+  test-dev:
+    name: Windows tests / dev
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pull requests test the dev profile, which compiles in a fraction of the time and adds
-        # overflow checks. Pushes and release tags also test the optimized build.
-        profile: ${{ fromJSON(github.event_name == 'push' && '["dev", "release"]' || '["dev"]') }}
     env:
+      PROFILE: dev
       # The workspace drive is faster than the system drive for unpacking crates.
       CARGO_HOME: D:\cargo
-    steps:
+    steps: &test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -34,12 +32,19 @@ jobs:
       - run: python -I -B tests/cohere.py
       - run: python -I -B tests/test_bilingual.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.profile }}
       - name: Rust tests
         run: |
           New-Item -ItemType Directory -Force _scratch
-          cargo test --locked --profile ${{ matrix.profile }}
+          cargo test --locked --profile $env:PROFILE
+
+  test-release:
+    name: Windows tests / release
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    env:
+      PROFILE: release
+      CARGO_HOME: D:\cargo
+    steps: *test-steps
 
   build:
     name: Windows lint and release build
@@ -83,16 +88,23 @@ jobs:
           if-no-files-found: error
 
   windows:
-    # The branch rules require this name. It passes only when every Windows job passed.
+    # The branch rules require this name. Every Windows job must pass. Only pull requests may skip
+    # the release tests.
     name: Windows x64
-    needs: [tests, build]
+    needs: [build, test-dev, test-release]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "$TESTS $BUILD" = "success success"
+      - run: |
+          echo "build=$BUILD test-dev=$TEST_DEV test-release=$TEST_RELEASE event=$EVENT"
+          test "$BUILD" = success
+          test "$TEST_DEV" = success
+          test "$TEST_RELEASE" = success || test "$EVENT $TEST_RELEASE" = "pull_request skipped"
         env:
-          TESTS: ${{ needs.tests.result }}
+          EVENT: ${{ github.event_name }}
           BUILD: ${{ needs.build.result }}
+          TEST_DEV: ${{ needs.test-dev.result }}
+          TEST_RELEASE: ${{ needs.test-release.result }}
 
   codeql:
     name: CodeQL / ${{ matrix.language }}

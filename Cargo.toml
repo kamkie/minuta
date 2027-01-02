@@ -3,8 +3,6 @@ name = "minuta"
 version = "0.14.0"
 edition = "2024"
 publish = false
-# src/main.rs includes tests/build_version.rs.
-autotests = false
 
 [build-dependencies]
 embed-resource = "3"
