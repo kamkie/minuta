@@ -70,7 +70,38 @@ fn affinity(topic: &Topic, h: &Highlight, mic: bool) -> usize {
     0
 }
 
-pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
+/// Evidence of an untracked topic follows the fact it was taken from.
+pub(super) fn follow(topic: &mut Topic, old: &Highlight, h: &Highlight, evidence: Value) {
+    let tracked = topic.fields.contains_key("question")
+        || topic.fields.contains_key("asked")
+        || topic.fields.contains_key("known")
+        || topic
+            .fields
+            .get("gaps")
+            .and_then(Value::as_array)
+            .is_some_and(|g| !g.is_empty());
+    if !tracked
+        && topic
+            .fields
+            .get("evidence")
+            .is_some_and(|e| e["turn_id"] == old.turn_id && e["quote"] == old.quote)
+    {
+        if topic.title == old.text {
+            topic.title = h.text.clone();
+        }
+        topic.fields.insert("kind".into(), json!(h.kind));
+        topic.fields.insert("evidence".into(), evidence);
+        topic.quote.clone_from(&h.quote);
+    }
+}
+
+/// Add a fact or the next reading of one. Returns its entry ID and the reading
+/// that it replaced.
+pub(super) fn attach(
+    topic: &mut Topic,
+    mut h: Highlight,
+    evidence: Value,
+) -> (String, Option<Highlight>) {
     let replaces = std::mem::take(&mut h.replaces);
     h.topic.clear();
     h.subject.clear();
@@ -95,39 +126,15 @@ pub(super) fn attach(topic: &mut Topic, mut h: Highlight, evidence: Value) {
         h.entry_id = format!("e{}-{slot}", h.turn_id);
         *next = json!(slot.saturating_add(1));
     }
-    if let Some(index) = target {
-        let old = &mut rows[index];
-        let tracked = topic.fields.contains_key("question")
-            || topic.fields.contains_key("asked")
-            || topic.fields.contains_key("known")
-            || topic
-                .fields
-                .get("gaps")
-                .and_then(Value::as_array)
-                .is_some_and(|g| !g.is_empty());
-        if !tracked
-            && topic
-                .fields
-                .get("evidence")
-                .is_some_and(|e| e["turn_id"] == old.turn_id && e["quote"] == old.quote)
-        {
-            if topic.title == old.text {
-                topic.title = h.text.clone();
-            }
-            topic.fields.insert("kind".into(), json!(h.kind));
-            topic.fields.insert("evidence".into(), evidence);
-            topic.quote.clone_from(&h.quote);
-        }
-        // A restatement is the same reading. Anything else becomes history.
-        let same = h.restates(old);
-        h.superseded = std::mem::take(&mut old.superseded);
-        let earlier = std::mem::replace(old, h);
-        if !same {
-            old.superseded.push(earlier);
-        }
-    } else {
+    let entry = h.entry_id.clone();
+    let Some(index) = target else {
         topic.related.push(h);
-    }
+        return (entry, None);
+    };
+    let old = topic.related[index].clone();
+    follow(topic, &old, &h, evidence);
+    topic.related[index].supersede(h);
+    (entry, Some(old))
 }
 
 /// Import the flat notes in older saved meetings. Live updates go through conversation::merge.

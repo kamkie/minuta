@@ -479,16 +479,52 @@ pub(in crate::desktop) fn quoted_from(
     at: usize,
     quote: &str,
 ) -> (usize, usize) {
-    let read = |texts: &[&str]| {
-        let rows = texts.iter().enumerate();
-        rows.flat_map(|(row, text)| tokens(row, text))
-            .collect::<Vec<_>>()
-    };
     let (spoken, display) = (read(physical), read(shown));
-    let whole_join = (0, physical.len().saturating_sub(1));
-    let Some(text) = shown.get(at).filter(|_| !quote.is_empty()) else {
-        return whole_join;
+    let keys = |tokens: &[Token]| tokens.iter().map(|t| t.key.clone()).collect::<Vec<_>>();
+    let places = if keys(&spoken) == keys(&display) {
+        Some(spoken.iter().map(|t| (t.row, t.row)).collect())
+    } else {
+        origins(&spoken, &display)
     };
+    let text = shown.get(at).copied().unwrap_or_default();
+    locate(&display, places, text, at, quote).unwrap_or((0, physical.len().saturating_sub(1)))
+}
+
+/// The same for words quoted from an earlier reading of one caption. It showed
+/// a part of the join without a gap, which tells repeated words apart.
+pub(in crate::desktop) fn read_from(
+    physical: &[&str],
+    reading: &str,
+    quote: &str,
+) -> (usize, usize) {
+    let (spoken, display) = (read(physical), read(&[reading]));
+    let same = |run: &&[Token]| run.iter().zip(&display).all(|(a, b)| a.key == b.key);
+    let places = spoken
+        .windows(display.len().max(1))
+        .filter(same)
+        .map(|run| run.iter().map(|t| (t.row, t.row)).collect::<Vec<_>>())
+        .reduce(|a, b| {
+            let both = a.iter().zip(&b);
+            both.map(|(a, b)| (a.0.min(b.0), a.1.max(b.1))).collect()
+        })
+        .or_else(|| origins(&spoken, &display));
+    locate(&display, places, reading, 0, quote).unwrap_or((0, physical.len().saturating_sub(1)))
+}
+
+fn read(texts: &[&str]) -> Vec<Token> {
+    let rows = texts.iter().enumerate();
+    rows.flat_map(|(row, text)| tokens(row, text)).collect()
+}
+
+/// Where the quoted words of this caption come from, given that of each token.
+fn locate(
+    display: &[Token],
+    places: Option<Vec<(usize, usize)>>,
+    text: &str,
+    at: usize,
+    quote: &str,
+) -> Option<(usize, usize)> {
+    let places = places.filter(|_| !quote.is_empty())?;
     // Each place that shows the quote, and whether it ends at word edges. A
     // short answer can also be the beginning of a longer word.
     let found = text
@@ -515,21 +551,8 @@ pub(in crate::desktop) fn quoted_from(
         .iter()
         .filter(|(_, whole)| partial || *whole)
         .flat_map(|(hit, _)| hit.iter().copied());
-    let places = if spoken
-        .iter()
-        .map(|t| &t.key)
-        .eq(display.iter().map(|t| &t.key))
-    {
-        Some(spoken.iter().map(|t| (t.row, t.row)).collect())
-    } else {
-        origins(&spoken, &display)
-    };
-    places
-        .and_then(|places| {
-            hits.map(|i| places[i])
-                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-        })
-        .unwrap_or(whole_join)
+    hits.map(|i| places[i])
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 fn staged_speaker<'a>(row: &'a TranscriptTurn, old: &TranscriptTurn, line: &'a str) -> &'a str {

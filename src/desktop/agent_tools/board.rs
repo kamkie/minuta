@@ -1,10 +1,13 @@
 //! Topic, fact and question operations. Evidence rules and storage come from
 //! conversation::merge, so both Astra Live protocols build the same board.
+use super::merge::sides::{self, Holders};
 use super::{
     Ledger, Meeting, Op, Reject, Status, checked, conversation, fingerprint, hint_key, line, merge,
     tasks, topic_key,
 };
-use crate::store::{AnswerState, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus};
+use crate::store::{
+    AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -457,15 +460,34 @@ fn rejected() -> Reject {
 }
 
 // A topic created by title gets its first evidence with its first entry.
-fn anchor(topic: &mut Topic, kind: Kind, turn: &Value, quote: &str) {
-    if topic.fields.contains_key("evidence") {
-        return;
-    }
-    topic
-        .fields
-        .insert("evidence".into(), conversation::evidence(turn, quote));
-    topic.fields.insert("kind".into(), json!(kind));
-    topic.quote = quote.to_owned();
+fn anchor(
+    board: &mut MeetingTopics,
+    at: usize,
+    kind: Kind,
+    turn: &Value,
+    quote: &str,
+    holders: Holders,
+) {
+    let anchor = |topic: &mut Topic| {
+        if topic.fields.contains_key("evidence") {
+            return;
+        }
+        topic
+            .fields
+            .insert("evidence".into(), conversation::evidence(turn, quote));
+        topic.fields.insert("kind".into(), json!(kind));
+        topic.quote = quote.to_owned();
+    };
+    let item = &mut board.topics[at];
+    anchor(item);
+    let status = item.status.clone();
+    sides::each(
+        &mut board.memory,
+        item,
+        &status,
+        &[holders],
+        &mut |side, _| anchor(side),
+    );
 }
 
 fn gaps(list: Option<Vec<String>>) -> Result<Option<Vec<String>>, Reject> {
@@ -662,17 +684,16 @@ pub(super) fn apply(
                 change["replaces_id"] = json!(entry);
             }
             propose(m, board, turns, change);
-            let item = &mut board.topics[at];
-            let entry = item
+            let entry = board.topics[at]
                 .related
                 .iter()
                 // Another entry can already say the same in the same words.
                 .filter(|h| target.is_none_or(|id| h.entry_id == id))
                 .find(|h| h.turn_id == turn_id && h.text == text && h.quote == quote)
-                .map(|h| (h.entry_id.clone(), h.follow_up.clone()))
                 .ok_or_else(rejected)?;
-            anchor(item, kind, turn, quote);
-            let (entry, follow_up) = entry;
+            let holders = sides::fact(&board.memory, &id, entry);
+            let (entry, follow_up) = (entry.entry_id.clone(), entry.follow_up.clone());
+            anchor(board, at, kind, turn, quote, holders);
             let mut reply = json!({"topic_id":id,"entry_id":entry});
             if !follow_up.is_empty() {
                 reply["follow_up_question_id"] = json!(follow_up);
@@ -746,7 +767,8 @@ pub(super) fn apply(
             if existing {
                 reply["existing"] = json!(true);
             }
-            anchor(item, Kind::Question, turn, quote);
+            let holders = sides::question(&board.memory, &id, &q.question_id);
+            anchor(board, at, Kind::Question, turn, quote, holders);
             Ok(reply)
         }
         BoardOp::ReviseSource {
@@ -797,7 +819,8 @@ pub(super) fn apply(
             {
                 return Err(Reject::locked("removed_by_user", ""));
             }
-            let item = &mut board.topics[at];
+            let MeetingTopics { topics, memory, .. } = board;
+            let item = &mut topics[at];
             let id = topic_key(item);
             let revised = |old: &str| {
                 if old.is_empty() || row.visible().contains(old) || !row.supports(old) {
@@ -809,7 +832,7 @@ pub(super) fn apply(
                 Ok(())
             };
             let mut changed = retract;
-            let old = match (&question_id, &entry_id) {
+            let (old, holders) = match (&question_id, &entry_id) {
                 (Some(key), None) => {
                     ledger.fresh(&question_item(key), base)?;
                     let n = item
@@ -830,17 +853,19 @@ pub(super) fn apply(
                         if h.kind != Kind::Question || h.text != q.text {
                             return true;
                         }
-                        if retract {
-                            return false;
-                        }
-                        if let Some(replacement) = &text {
-                            h.text.clone_from(replacement);
-                        }
-                        if h.turn_id == turn_id {
-                            h.quote = quote.into();
-                        }
-                        true
+                        let mut mirror = |h: &mut Highlight| {
+                            if let Some(replacement) = &text {
+                                h.text.clone_from(replacement);
+                            }
+                            if h.turn_id == turn_id {
+                                h.quote = quote.into();
+                            }
+                            !retract
+                        };
+                        sides::revise(memory, &id, &h.clone(), &mut mirror);
+                        mirror(h)
                     });
+                    let holders = sides::question(memory, &id, key);
                     if retract {
                         item.questions.remove(n);
                     } else {
@@ -856,7 +881,7 @@ pub(super) fn apply(
                             q.known.clear();
                         }
                     }
-                    old
+                    (old, holders)
                 }
                 (None, Some(key)) => {
                     ledger.fresh(&fact_item(&id, key), base)?;
@@ -869,30 +894,38 @@ pub(super) fn apply(
                         .ok_or_else(rejected)?;
                     let fact = &mut item.related[n];
                     revised(&fact.quote)?;
-                    let old = fact.quote.clone();
-                    if retract {
-                        // Other readings of this caption need their words in it.
-                        fact.superseded
-                            .retain(|h| h.turn_id != turn_id || row.visible().contains(&h.quote));
-                        // The user can have edited another caption since.
-                        let stands = |h: &crate::store::Highlight| {
-                            evidence(m, turns, h.turn_id, None).is_ok() && h.stands(m.rows)
-                        };
-                        if !fact.withdraw(stands) {
-                            item.related.remove(n);
+                    let before = fact.clone();
+                    let holders = sides::fact(memory, &id, &before);
+                    let mut revise = |fact: &mut Highlight| {
+                        if retract {
+                            // Other readings of this caption need their words in it.
+                            fact.superseded.retain(|h| {
+                                h.turn_id != turn_id || row.visible().contains(&h.quote)
+                            });
+                            // The user can have edited another caption since.
+                            return fact.withdraw(|h| {
+                                evidence(m, turns, h.turn_id, None).is_ok() && h.stands(m.rows)
+                            });
                         }
-                    } else {
                         if let Some(text) = &text {
-                            changed = fact.text != *text;
-                            fact.text.clone_from(text);
                             // Another meaning can be another commitment.
-                            if changed {
+                            if fact.text != *text {
                                 fact.follow_up.clear();
                             }
+                            fact.text.clone_from(text);
+                        } else if row.visible().contains(&fact.quote) {
+                            // Another topic can cite words that still stand.
+                            return true;
                         }
                         fact.quote = quote.to_owned();
+                        true
+                    };
+                    sides::revise(memory, &id, &before, &mut revise);
+                    changed |= text.as_ref().is_some_and(|text| before.text != *text);
+                    if !revise(fact) {
+                        item.related.remove(n);
                     }
-                    old
+                    (before.quote, holders)
                 }
                 _ => {
                     return Err(Reject::invalid(
@@ -901,7 +934,8 @@ pub(super) fn apply(
                     ));
                 }
             };
-            conversation::revise_source(item, turn, &old, (!retract).then_some(quote), changed);
+            let new = (!retract).then_some(quote);
+            conversation::revise_source(memory, item, turn, &old, new, changed, &holders);
             Ok(
                 json!({"topic_id":id,"question_id":question_id,"entry_id":entry_id,"retracted":retract,"reanchored":!changed}),
             )
@@ -941,7 +975,10 @@ pub(super) fn apply(
                 q.answer = None;
                 q.known = known.unwrap_or_default();
                 q.gaps = missing.unwrap_or_default();
+                let before = item.status.clone();
                 conversation::sync_questions(item);
+                let holders = vec![sides::question(&board.memory, &owner, &id)];
+                sides::settle(&mut board.memory, item, &before, holders, &mut |_, _| {});
                 return Ok(reply);
             }
             let resolved = !matches!(
@@ -986,7 +1023,7 @@ pub(super) fn apply(
             let old = board.topics[at].clone();
             let mut change = json!({"id":owner,"kind":"observation","intent":old.questions[n].intent,
                 "state":state,"known":known,"gaps":missing,"turn_id":turn_id,"quote":quote,
-                "speaker_independent":independent});
+                "speaker_independent":independent,"keep_status":true});
             if state == AnswerState::Deferred {
                 change["kind"] = json!(Kind::Deferred);
             }

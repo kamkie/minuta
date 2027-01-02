@@ -1,6 +1,7 @@
 //! Apply proposed changes only against the completed turns sent for analysis.
 use super::{
     actions, hint_key,
+    merge::sides,
     store::{AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus},
 };
 use serde_json::{Value, json};
@@ -421,63 +422,64 @@ fn update_question(
 }
 
 /// Keep topic-level evidence in step with an atomic source revision. Shared
-/// quotes still support other items and must stay in the timeline.
+/// quotes still support other items and must stay in the timeline. `holders`
+/// are the topics that hold the revised entry.
 pub(super) fn revise_source(
+    memory: &mut Value,
     item: &mut Topic,
     turn: &Value,
     old: &str,
     replacement: Option<&str>,
     changed: bool,
+    holders: &sides::Holders,
 ) {
-    let matches = |v: &Value| v["turn_id"] == turn["turn_id"] && v["quote"] == old;
-    let shared = item.questions.iter().any(|q| q.sources.iter().any(matches))
-        || item
-            .related
-            .iter()
-            .any(|h| turn["turn_id"] == h.turn_id && h.quote == old);
-    if changed {
-        item.fields.remove("summary");
-    }
-    if !shared {
+    let old = json!({"turn_id":turn["turn_id"],"quote":old});
+    let new = replacement.map(|quote| evidence(turn, quote));
+    let still = sides::citing(memory, item, &old);
+    let before = item.status.clone();
+    let revise = |item: &mut Topic, shared: bool| {
+        if changed {
+            item.fields.remove("summary");
+        }
         for key in ["question", "asked", "evidence"] {
-            if item.fields.get(key).is_some_and(matches) {
-                if let Some(quote) = replacement {
-                    item.fields.insert(key.into(), evidence(turn, quote));
-                } else {
-                    item.fields.remove(key);
+            let cites = |v: &Value| v["turn_id"] == old["turn_id"] && v["quote"] == old["quote"];
+            if shared || !item.fields.get(key).is_some_and(cites) {
+                continue;
+            }
+            if let Some(proof) = &new {
+                item.fields.insert(key.into(), proof.clone());
+            } else {
+                item.fields.remove(key);
+            }
+            if key == "evidence" {
+                item.quote = replacement.unwrap_or_default().into();
+                if !changed {
+                    continue;
                 }
-                if key == "evidence" {
-                    item.quote = replacement.unwrap_or_default().into();
-                    if !changed {
-                        continue;
-                    }
-                    item.detail.clear();
-                    item.fields.remove("intent");
-                    for field in ["known", "gaps"] {
-                        item.fields.remove(field);
-                    }
+                item.detail.clear();
+                item.fields.remove("intent");
+                for field in ["known", "gaps"] {
+                    item.fields.remove(field);
                 }
             }
         }
-        if let Some(history) = item
-            .fields
-            .get_mut("timeline")
-            .and_then(Value::as_array_mut)
-        {
-            history.retain_mut(|v| {
-                if !matches(v) {
-                    return true;
-                }
-                if let Some(quote) = replacement {
-                    v["quote"] = json!(quote);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+    };
+    revise(item, still.any());
+    if let Some(rows) = item
+        .fields
+        .get_mut("timeline")
+        .and_then(Value::as_array_mut)
+    {
+        sides::requote(memory, rows, holders, &still, &old, new.as_ref());
+        rows.sort_by_key(|r| r["index"].as_u64());
     }
     sync_questions(item);
+    let sets = [holders.clone(), still];
+    sides::each(memory, item, &before, &sets, &mut |side, held| {
+        if held[0] {
+            revise(side, held[1]);
+        }
+    });
 }
 
 /// Topics in which a later statement took the place of a fact. A summary
@@ -903,6 +905,7 @@ pub(super) fn merge(
         {
             continue;
         }
+        let mut asked = None;
         if let Some(t) = resolution["asked"]
             .as_u64()
             .map(|n| n as usize)
@@ -915,7 +918,8 @@ pub(super) fn merge(
         {
             let q = evidence(t, t["text"].as_str().unwrap_or_default());
             item.fields.entry("question").or_insert(q.clone());
-            item.fields.insert("asked".into(), q);
+            item.fields.insert("asked".into(), q.clone());
+            asked = Some(q);
         }
         if resolved
             && status != "deferred"
@@ -959,6 +963,7 @@ pub(super) fn merge(
                 json!({"ids":[known["turn_id"], known["turn_id"]],"at":[known["index"], known["index"]]})
             };
         }
+        let questions = json!(item.questions);
         if !update_question(
             &mut item,
             resolution,
@@ -1001,40 +1006,6 @@ pub(super) fn merge(
         {
             continue;
         }
-        let timeline = item.fields.entry("timeline").or_insert(json!([]));
-        if let Some(rows) = timeline.as_array_mut() {
-            if rows.is_empty()
-                && let Some(prior) = old.and_then(|t| t.fields.get("evidence"))
-                && *prior != proof
-            {
-                rows.push(prior.clone());
-            }
-            if !rows.iter().any(|r| {
-                r["turn_id"] == proof["turn_id"]
-                    && r["quote"] == proof["quote"]
-                    && r["index"] == proof["index"]
-            }) {
-                rows.push(proof.clone());
-            }
-            for source in change["support"].as_array().into_iter().flatten().take(6) {
-                let Some(quote) = source["quote"]
-                    .as_str()
-                    .filter(|q| !q.trim().is_empty() && q.len() <= 1200)
-                else {
-                    continue;
-                };
-                if let Some(prior) = turns.iter().take(new.start).rev().take(12).find(|r| {
-                    r["turn_id"].is_u64()
-                        && r["turn_id"] == source["turn_id"]
-                        && r["muted"] != true
-                        && r["text"].as_str().is_some_and(|s| s.contains(quote))
-                }) && !rows.iter().any(|r| r["turn_id"] == prior["turn_id"])
-                {
-                    rows.push(evidence(prior, quote));
-                }
-            }
-            rows.sort_by_key(|r| r["index"].as_u64());
-        }
         let summary = field(change, "summary", 600);
         let id = super::board::topic_key(&item);
         if change["summary"].is_string() && !newer.contains(&id) {
@@ -1056,6 +1027,30 @@ pub(super) fn merge(
                 question,
             ));
         }
+        // While topics are merged, a change belongs to those that hold its
+        // question or fact.
+        let id = super::board::topic_key(&item);
+        let touched = item
+            .questions
+            .iter()
+            .position(|q| {
+                let known = questions.as_array().into_iter().flatten();
+                !known.into_iter().any(|old| *old == json!(q))
+            })
+            .or_else(|| {
+                item.questions
+                    .iter()
+                    .position(|q| !intent.is_empty() && q.intent == intent)
+            });
+        let concluded = current.is_none() || !known.is_empty() || !gaps.is_empty();
+        let about = match touched {
+            Some(at) => sides::question(memory, &id, &item.questions[at].question_id),
+            None if concluded => sides::Holders::own(),
+            None => Default::default(),
+        };
+        let mut facts = sides::Holders::default();
+        let mut replaced = sides::Holders::default();
+        let mut reading = None;
         if fact && let Some(turn_id) = turn["turn_id"].as_u64() {
             let detail = |key| {
                 if kind == Kind::Action {
@@ -1079,7 +1074,7 @@ pub(super) fn merge(
             } else {
                 String::new()
             };
-            super::board::attach(
+            let (entry, old) = super::board::attach(
                 &mut item,
                 Highlight {
                     follow_up,
@@ -1108,46 +1103,133 @@ pub(super) fn merge(
                 },
                 proof.clone(),
             );
+            if let Some(next) = item.related.iter().find(|h| h.entry_id == entry).cloned() {
+                facts = sides::fact(memory, &id, old.as_ref().unwrap_or(&next));
+                if let Some(old) = old {
+                    if next.kind != Kind::Question {
+                        replaced = sides::replaced(memory, &id, &old, &next);
+                    }
+                    sides::revise(memory, &id, &old, &mut |copy| {
+                        let mut next = next.clone();
+                        next.entry_id.clone_from(&copy.entry_id);
+                        // Each copy follows up its own topic's question.
+                        if next.follow_up == old.follow_up {
+                            next.follow_up.clone_from(&copy.follow_up);
+                        }
+                        copy.supersede(next);
+                        true
+                    });
+                    reading = Some((old, next));
+                }
+            }
         }
+        let mut holders = about.clone();
+        holders.add(facts.clone());
+        let holders = holders.or_own();
+        let mut rows = match item.fields.remove("timeline") {
+            Some(Value::Array(rows)) => rows,
+            _ => vec![],
+        };
+        if rows.is_empty()
+            && let Some(prior) = old.and_then(|t| t.fields.get("evidence"))
+            && *prior != proof
+        {
+            rows.push(prior.clone());
+        }
+        sides::record(memory, &mut rows, &holders, &proof);
+        for source in change["support"].as_array().into_iter().flatten().take(6) {
+            let Some(quote) = source["quote"]
+                .as_str()
+                .filter(|q| !q.trim().is_empty() && q.len() <= 1200)
+            else {
+                continue;
+            };
+            if let Some(prior) = turns.iter().take(new.start).rev().take(12).find(|r| {
+                r["turn_id"].is_u64()
+                    && r["turn_id"] == source["turn_id"]
+                    && r["muted"] != true
+                    && r["text"].as_str().is_some_and(|s| s.contains(quote))
+            }) && !rows.iter().any(|r| r["turn_id"] == prior["turn_id"])
+            {
+                sides::record(memory, &mut rows, &holders, &evidence(prior, quote));
+            }
+        }
+        rows.sort_by_key(|r| r["index"].as_u64());
+        item.fields.insert("timeline".into(), json!(rows));
         item.fields.remove("standalone");
         // An additional observation cannot erase an outstanding question or its evidence.
-        if current.is_none() || !known.is_empty() || !gaps.is_empty() {
-            item.fields.insert("kind".into(), json!(kind));
-            item.fields.insert("evidence".into(), proof);
-            item.quote = quote;
-            if !known.is_empty() {
-                item.fields.insert("known".into(), json!(known));
+        let conclude = |item: &mut Topic| {
+            if concluded {
+                item.fields.insert("kind".into(), json!(kind));
+                item.fields.insert("evidence".into(), proof.clone());
+                item.quote.clone_from(&quote);
+                if !known.is_empty() {
+                    item.fields.insert("known".into(), json!(known));
+                }
+                if !gaps.is_empty() || resolved || current.is_none() {
+                    item.detail = if gaps.is_empty() {
+                        known.clone()
+                    } else {
+                        gaps.join(" · ")
+                    };
+                    item.fields.insert("gaps".into(), json!(gaps));
+                    item.fields.insert(
+                        "progress".into(),
+                        json!(if status.is_empty() { "open" } else { &status }),
+                    );
+                } else if !known.is_empty()
+                    && item
+                        .fields
+                        .get("gaps")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                {
+                    item.detail.clone_from(&known);
+                }
             }
-            if !gaps.is_empty() || resolved || current.is_none() {
-                item.detail = if gaps.is_empty() {
-                    known
-                } else {
-                    gaps.join(" · ")
-                };
-                item.fields.insert("gaps".into(), json!(gaps));
-                item.fields.insert(
-                    "progress".into(),
-                    json!(if status.is_empty() { "open" } else { &status }),
-                );
-            } else if !known.is_empty()
-                && item
-                    .fields
-                    .get("gaps")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
+            // The agent closes a topic by itself, unless it waits for this. The
+            // user can have parked one of the merged topics.
+            if resolved
+                && (open(item) || item.fields.get("manual") != Some(&json!(true)))
+                && (change["keep_status"] != true || matches!(item.status, TopicStatus::Deferred))
             {
-                item.detail = known;
+                item.fields.insert("manual".into(), json!(false));
+                item.status = if status == "deferred" {
+                    TopicStatus::Deferred
+                } else {
+                    TopicStatus::Covered
+                };
             }
-        }
-        if resolved {
-            item.fields.insert("manual".into(), json!(false));
-            item.status = if status == "deferred" {
-                TopicStatus::Deferred
-            } else {
-                TopicStatus::Covered
-            };
-        }
+        };
+        let before_status = item.status.clone();
+        conclude(&mut item);
         sync_questions(&mut item);
+        let sets = vec![about, facts, replaced];
+        sides::settle(memory, &item, &before_status, sets, &mut |side, held| {
+            if held[0] {
+                if let Some(q) = &asked {
+                    side.fields.entry("question").or_insert(q.clone());
+                    side.fields.insert("asked".into(), q.clone());
+                }
+                if !intent.is_empty() {
+                    side.fields.insert("intent".into(), json!(intent));
+                }
+            }
+            if held[1]
+                && let Some((old, next)) = &reading
+            {
+                // Its saved title still leads to the merged topic.
+                let title = side.title.clone();
+                super::board::follow(side, old, next, proof.clone());
+                side.title = title;
+            }
+            if held[0] {
+                conclude(side);
+            }
+            if held[2] {
+                side.fields.remove("summary");
+            }
+        });
         if let Some(i) = current {
             // The first accepted change checked the in-flight snapshot.
             // Further changes see our own closure or reopening in this batch.
@@ -1303,10 +1385,15 @@ pub(super) fn reconcile_turns(
     });
     let lines = text.lines().collect::<Vec<_>>();
     for topic in &mut state.topics {
+        let id = super::board::topic_key(topic);
+        let memory = &mut state.memory;
+        // Merged topics whose saved summary no longer holds either.
+        let mut stale = sides::Holders::default();
         let mut changed = false;
         topic.questions.retain_mut(|q| {
             if !q.sources.iter_mut().all(|v| refresh(v, &lines, rows)) {
                 changed = true;
+                stale.add(sides::question(memory, &id, &q.question_id));
                 return false;
             }
             if q.answer.as_mut().is_some_and(|v| !refresh(v, &lines, rows)) {
@@ -1315,6 +1402,7 @@ pub(super) fn reconcile_turns(
                 q.gaps.clear();
                 q.state = AnswerState::Open;
                 changed = true;
+                stale.add(sides::question(memory, &id, &q.question_id));
             }
             // The user can edit away the words of an answer that stays in
             // history. Like any other outcome, it no longer completes a task.
@@ -1345,8 +1433,14 @@ pub(super) fn reconcile_turns(
         topic.related.retain_mut(|h| {
             h.superseded.retain(cited);
             cited(h) || {
+                let before = h.clone();
                 let kept = h.withdraw(|h| h.stands(rows));
                 withdrawn |= kept;
+                stale.add(sides::fact(memory, &id, &before));
+                sides::revise(memory, &id, &before, &mut |h| {
+                    h.superseded.retain(cited);
+                    cited(h) || h.withdraw(|h| h.stands(rows))
+                });
                 kept
             }
         });
@@ -1359,11 +1453,18 @@ pub(super) fn reconcile_turns(
             .and_then(Value::as_array_mut)
         {
             let count = rows_history.len();
-            rows_history.retain_mut(|v| refresh(v, &lines, rows));
+            rows_history.retain_mut(|v| {
+                let kept = refresh(v, &lines, rows);
+                if !kept {
+                    stale.add(sides::listing(memory, &id, v));
+                }
+                kept
+            });
             if count != rows_history.len() {
                 topic.fields.remove("summary");
             }
         }
+        let before = topic.status.clone();
         let mut valid = true;
         for key in ["question", "asked", "evidence"] {
             if let Some(v) = topic.fields.get_mut(key)
@@ -1385,6 +1486,7 @@ pub(super) fn reconcile_turns(
             }
         }
         sync_questions(topic);
+        sides::retire(memory, topic, &before, stale);
     }
     super::tasks::sync_follow_ups(state);
 }

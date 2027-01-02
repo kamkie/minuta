@@ -34,7 +34,7 @@ pub(super) use edits::{Edit, Edits, Read};
 pub(super) use note::Note;
 use spec::NAMESPACE;
 pub(super) use spec::{editor, functions, update};
-pub(super) use transcript::{moved_quote, quoted_from, revisable};
+pub(super) use transcript::{moved_quote, quoted_from, read_from, revisable};
 
 const MAX_OPS: usize = 40;
 // A retry repeats a call of the same turn. This covers dozens of the largest

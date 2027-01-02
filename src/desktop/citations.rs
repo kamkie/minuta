@@ -196,29 +196,35 @@ impl<'a> Citations<'a> {
         {
             return source.span.filter(|s| s.start < s.end);
         }
-        // Undo can spread a joined quote over several restored rows.
-        for (&k, ids) in &source.prior_groups {
-            if quote.is_empty() || !source.prior_evidence.get(k)?.contains(quote) {
-                continue;
-            }
-            let mut text = String::new();
-            let mut span = None;
-            for row in ids
-                .iter()
-                .filter_map(|id| self.positions.get(id))
-                .skip_while(|&&j| j != i)
-            {
-                let row = &self.rows[*row];
-                text.push_str(row.visible());
-                let next = row.span?;
-                span = Some(span.map_or(next, |s: TurnSpan| s.cover(next)));
-                if text.contains(quote) {
-                    return span;
-                }
-                text.push(' ');
-            }
+        // A joined reading outlives its join. Undo can spread its words over
+        // several rows and a later cut can move them to another join, so time
+        // them by the captions that the reading was made from.
+        let earlier = source.prior_groups.iter().filter_map(|(&k, ids)| {
+            let reading = source.prior_evidence.get(k)?;
+            (!quote.is_empty() && reading.contains(quote)).then_some((reading, ids))
+        });
+        if let Some(span) = earlier
+            .filter_map(|(reading, ids)| self.spoken(reading, ids, quote))
+            .reduce(TurnSpan::cover)
+        {
+            return Some(span);
         }
         parts.iter().map(|(_, s)| *s).reduce(TurnSpan::cover)
+    }
+
+    /// The recording range of words quoted from a reading of joined captions.
+    fn spoken(&self, reading: &str, ids: &[u64], quote: &str) -> Option<TurnSpan> {
+        let rows = ids
+            .iter()
+            .map(|id| Some(&self.rows[*self.positions.get(id)?]))
+            .collect::<Option<Vec<_>>>()?;
+        let physical = rows.iter().map(|r| r.display_text.as_str());
+        let physical = physical.collect::<Vec<_>>();
+        let (first, last) = agent_tools::read_from(&physical, reading, quote);
+        rows[first..=last]
+            .iter()
+            .map(|r| r.span.filter(|s| s.start < s.end && !r.private_audio))
+            .reduce(|a, b| Some(a?.cover(b?)))?
     }
 
     // Keep the hint's excerpt and jump tied to the same visible caption.

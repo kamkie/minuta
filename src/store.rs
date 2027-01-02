@@ -218,6 +218,17 @@ impl Highlight {
             && (&self.owner, &self.deadline) == (&other.owner, &other.deadline)
     }
 
+    /// A later reading takes the place of this one. A restatement is the same
+    /// reading. Anything else becomes history.
+    pub fn supersede(&mut self, mut next: Highlight) {
+        let same = next.restates(self);
+        next.superseded = std::mem::take(&mut self.superseded);
+        let earlier = std::mem::replace(self, next);
+        if !same {
+            self.superseded.push(earlier);
+        }
+    }
+
     /// Whether this reading can apply again, going by its own turn.
     pub fn stands(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter()

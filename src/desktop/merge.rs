@@ -7,6 +7,8 @@ use super::{
     *,
 };
 
+pub(super) mod sides;
+
 pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
     destination(&board.memory, id)
 }
@@ -505,7 +507,14 @@ fn origins(merges: &[Value], topic: &str, entry: &str) -> Vec<String> {
             return self::origins(&merges[..n], from, entry);
         }
         for pair in rows("shared").filter(|pair| pair[1]["entry_id"] == entry) {
-            origins.extend(before(&pair[0]));
+            // One of the topics can have withdrawn its copy since.
+            let [ours, theirs] = sides::copies(pair).map_or([true; 2], |c| c.map(|h| h.is_some()));
+            if !ours {
+                origins.clear();
+            }
+            if theirs {
+                origins.extend(before(&pair[0]));
+            }
         }
     }
     origins
@@ -652,6 +661,12 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let source = board.topics.remove(pos);
     let at = index(board, to).ok_or_else(unavailable)?;
     let dest = &mut board.topics[at];
+    let mut target = dest.clone();
+    target.related.clear();
+    target.questions.clear();
+    for key in ["timeline", "task_origins", "next_entry"] {
+        target.fields.remove(key);
+    }
     let mut facts = Vec::new();
     let mut questions = Vec::new();
     let mut aliases = Vec::new();
@@ -701,7 +716,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         let same = |v: &store::Highlight| twins(v, h) && follows(v) == follows(h);
         if let Some(at) = own.iter().position(|&n| same(&dest.related[n])) {
             let twin = &mut dest.related[own.remove(at)];
-            shared.push(json!([i, twin]));
+            shared.push(json!([i, twin, {"to":twin,"from":h}]));
             join_history(&mut twin.superseded, &h.superseded, &order);
             continue;
         }
@@ -839,8 +854,8 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     }
     board.memory["merges"].as_array_mut().unwrap().push(json!({
         "from":from,"to":to,"source":source,"pos":pos,"facts":facts,"shared":shared,"questions":questions,
-        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"imported":imported,"reopened":reopened,"merged_status":merged_status,"status":old_status,"progress":old_progress,
-        TRACED:true
+        "evidence":evidence,"linked":linked,"completed":completed,"pins":moved_pins,"imported":imported,"reopened":reopened,sides::STATUS:merged_status,"status":old_status,"progress":old_progress,
+        sides::TARGET:target,TRACED:true
     }));
     board.memory["merge_offer"] = Value::Null;
     tasks::sync_follow_ups(board);
@@ -926,6 +941,21 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
             gone.push(i);
             continue;
         };
+        if let Some([ours, theirs]) = sides::copies(row) {
+            match theirs {
+                Some(mut copy) => {
+                    copy.entry_id.clone_from(&original.entry_id);
+                    *original = copy;
+                }
+                None => gone.push(i),
+            }
+            match ours {
+                Some(copy) => dest.related[at] = copy,
+                None => drop(dest.related.remove(at)),
+            }
+            continue;
+        }
+        // An older merge left no copies. Tell them apart by their readings.
         let only = |a: &store::Highlight, b: &store::Highlight| {
             a.superseded
                 .iter()
@@ -1052,6 +1082,7 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
                 // A new quote of the source's fact also applies to its saved
                 // row. Everything else on that row stays as the topic had it.
                 if let Some(saved) = link[1].as_u64().and_then(|n| own.get_mut(n as usize))
+                    && !saved.is_null()
                     && cited(&source, &row)
                     && !cited(&source, saved)
                 {
@@ -1077,13 +1108,15 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
         }
         let holds = |list: &[Value], row: &Value| list.iter().any(|v| same_source(v, row));
         if let Some(own) = own.as_array_mut() {
+            // A row that the source withdrew left a gap.
+            own.retain(|row| !row.is_null());
             let saved = own.len();
             for row in kept.iter().chain(&imported) {
                 if cited(&source, row) && !holds(own, row) {
                     own.push(plain(row));
                 }
             }
-            if own.len() > saved {
+            if own.len() > saved || !own.is_sorted_by_key(|v| v["index"].as_u64()) {
                 own.sort_by_key(|v| v["index"].as_u64());
             }
         }
@@ -1101,20 +1134,19 @@ pub(super) fn undo(board: &mut MeetingTopics, rows: &[store::TranscriptTurn]) ->
         }
         dest.fields.insert("timeline".into(), json!(kept));
     }
-    if entry["reopened"] == true
+    if !sides::restore(dest, &entry)
+        && entry["reopened"] == true
         && dest.fields.get("manual") != Some(&Value::Bool(true))
-        && json!(dest.status) == *entry.get("merged_status").unwrap_or(&json!("open"))
+        && json!(dest.status) == *entry.get(sides::STATUS).unwrap_or(&json!("open"))
     {
         dest.status = serde_json::from_value(entry["status"].clone()).map_err(|e| e.to_string())?;
-        if entry["progress"].is_null() {
-            dest.fields.remove("progress");
-        } else {
-            dest.fields
-                .insert("progress".into(), entry["progress"].clone());
-        }
     }
     // A revised account stays here and can settle what parked the topic.
     settle_parked(dest, revised);
+    let own = entry.get(sides::TARGET).unwrap_or(&entry);
+    sides::progress(dest, &own["status"], &own["progress"]);
+    let saved = &entry["source"];
+    sides::progress(&mut source, &saved["status"], &saved["progress"]);
     // The restored questions answer to their own IDs again.
     if let Some(aliases) = board
         .memory

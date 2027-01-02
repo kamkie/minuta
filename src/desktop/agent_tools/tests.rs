@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::{AnswerState, Correction, TopicStatus};
+mod merged;
 
 /// A meeting without a window. It applies effects the way Desktop does.
 #[derive(Default)]
@@ -6252,15 +6253,27 @@ fn superseded_histories_stay_apart_when_the_destination_holds_one_copy() {
     }
 }
 
+/// Merges with what they saved at the time. Older versions left that alone.
+fn merged(live: &mut Live, saved: &mut Vec<Value>, from: &str, to: &str) {
+    merge::combine(&mut live.topics, from, to).unwrap();
+    let merges = live.topics.memory["merges"].as_array().unwrap();
+    saved.push(merges.last().unwrap().clone());
+}
+
 /// Older versions kept no earlier readings and no shared facts.
-fn downgrade(live: &mut Live) {
+fn downgrade(live: &mut Live, saved: &[Value]) {
     for fact in live.topics.topics.iter_mut().flat_map(|t| &mut t.related) {
         fact.superseded.clear();
     }
-    for merge in live.topics.memory["merges"].as_array_mut().unwrap() {
+    let merges = live.topics.memory["merges"].as_array_mut().unwrap();
+    for (i, merge) in merges.iter_mut().enumerate() {
+        if let Some(old) = saved.get(i) {
+            merge["source"] = old["source"].clone();
+        }
         let merge = merge.as_object_mut().unwrap();
-        merge.remove("shared");
-        merge.remove("traced");
+        for key in ["shared", "traced", "target"] {
+            merge.remove(key);
+        }
         let rows = merge["source"].get_mut("timeline");
         for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
             row.as_object_mut().unwrap().remove("merged_from");
@@ -6287,13 +6300,14 @@ fn superseded_undo_of_an_older_merge_ignores_entries_recorded_later() {
     let ids =
         [0, 1, 2].map(|i: usize| reply["results"][i]["topic_id"].as_str().unwrap().to_owned());
     let [_, entry, _] = [0, 1, 2].map(|i: usize| live.fact(&ids[i], 3, "1921", text));
-    merge::combine(&mut live.topics, &ids[0], &ids[1]).unwrap();
+    let mut saved = vec![];
+    merged(&mut live, &mut saved, &ids[0], &ids[1]);
     live.board(
         json!([{"op":"add_fact","topic_id":ids[1],"replaces_entry_id":entry,
         "kind":"observation","text":corrected,"turn_id":4,"quote":"1923"}]),
     );
-    merge::combine(&mut live.topics, &ids[2], &ids[1]).unwrap();
-    downgrade(&mut live);
+    merged(&mut live, &mut saved, &ids[2], &ids[1]);
+    downgrade(&mut live, &saved);
     assert_eq!(texts(&live, &ids[1]), [corrected, text]);
     merge::link_shared(&mut live.topics);
     for _ in 0..2 {
@@ -6337,7 +6351,7 @@ fn superseded_undo_follows_entries_that_an_older_merge_folded() {
         live.topics.topics[at].related.truncate(2);
         let merge = &mut live.topics.memory["merges"][0];
         merge["facts"].as_array_mut().unwrap().truncate(1);
-        downgrade(&mut live);
+        downgrade(&mut live, &[]);
         merge::link_shared(&mut live.topics);
         let copy = live.topic(&target).related[1].entry_id.clone();
         assert_eq!(texts(&live, &target), ["Ben podaje rok 1923", text]);
@@ -6643,14 +6657,15 @@ fn superseded_undo_follows_a_citation_with_a_new_quote() {
                 } else {
                     (&other, &moved)
                 };
-                merge::combine(&mut live.topics, from, to).unwrap();
+                let mut saved = vec![];
+                merged(&mut live, &mut saved, from, to);
                 let mut last = to.clone();
                 if chained {
                     last = party(&mut live);
-                    merge::combine(&mut live.topics, to, &last).unwrap();
+                    merged(&mut live, &mut saved, to, &last);
                 }
                 if older && !late {
-                    downgrade(&mut live);
+                    downgrade(&mut live, &saved);
                     merge::link_shared(&mut live.topics);
                 }
                 live.rows[1].edit_wording(edited.into());
@@ -6661,7 +6676,7 @@ fn superseded_undo_follows_a_citation_with_a_new_quote() {
                     "entry_id":entry,"turn_id":2,"quote":new,"reanchor":true}]));
                 assert_eq!(statuses(&reply), ["ok"], "{reply}");
                 if late {
-                    downgrade(&mut live);
+                    downgrade(&mut live, &saved);
                 }
                 for _ in 0..1 + usize::from(chained) {
                     undo_reopened(&mut live);
@@ -6739,18 +6754,20 @@ fn superseded_undo_tells_older_rows_apart_after_both_quotes_changed() {
     for a_is_source in [true, false] {
         let (mut live, [a, b]) = listed();
         let (from, to) = if a_is_source { (&a, &b) } else { (&b, &a) };
-        merge::combine(&mut live.topics, from, to).unwrap();
+        let mut saved = vec![];
+        merged(&mut live, &mut saved, from, to);
         // A now cites the words that B cited before.
         requote(&mut live, to, "Fakt B", "Dwadzieścia", "Dwadzieścia");
         requote(&mut live, to, "Fakt A", "20 pomp", "pomp");
-        downgrade(&mut live);
+        downgrade(&mut live, &saved);
         undo_reopened(&mut live);
         assert_eq!(listings(&live, &a), json!([["pomp", ["A"]]]));
         assert_eq!(listings(&live, &b), json!([["Dwadzieścia", ["B"]]]));
     }
     // The older version replaced B's fact and listed its wording.
     let (mut live, [a, b]) = listed();
-    merge::combine(&mut live.topics, &b, &a).unwrap();
+    let mut saved = vec![];
+    merged(&mut live, &mut saved, &b, &a);
     let entry = entry_of(&live, &a, "Fakt B");
     live.board(
         json!([{"op":"add_fact","topic_id":a,"replaces_entry_id":entry,
@@ -6763,7 +6780,7 @@ fn superseded_undo_tells_older_rows_apart_after_both_quotes_changed() {
             row["revisions"] = json!(["B", "Fakt B"]);
         }
     }
-    downgrade(&mut live);
+    downgrade(&mut live, &saved);
     undo_reopened(&mut live);
     let rows = listings(&live, &a);
     assert!(!rows.to_string().contains("\"B\""), "{rows}");
@@ -6798,7 +6815,8 @@ fn superseded_split_takes_the_row_of_its_own_topic() {
         let moved = ["A", "B"][moved];
         let (mut live, [a, b]) = listed();
         let (from, to) = if into_a { (&b, &a) } else { (&a, &b) };
-        merge::combine(&mut live.topics, from, to).unwrap();
+        let mut saved = vec![];
+        merged(&mut live, &mut saved, from, to);
         // Both facts cite the same words, before or after a second merge.
         let mut last = to.clone();
         if chain == 1 {
@@ -6806,7 +6824,7 @@ fn superseded_split_takes_the_row_of_its_own_topic() {
         }
         if chain > 0 {
             last = party(&mut live);
-            merge::combine(&mut live.topics, to, &last).unwrap();
+            merged(&mut live, &mut saved, to, &last);
         }
         if chain != 1 {
             requote(&mut live, &last, "Fakt A", "20 pomp", "pomp");
@@ -6815,7 +6833,7 @@ fn superseded_split_takes_the_row_of_its_own_topic() {
             if chain == 1 {
                 join_rows(&mut live);
             }
-            downgrade(&mut live);
+            downgrade(&mut live, &saved);
             merge::link_shared(&mut live.topics);
         }
         let entry = entry_of(&live, &last, &format!("Fakt {moved}"));
@@ -6867,7 +6885,8 @@ fn superseded_undo_of_an_older_merge_keeps_the_rows_of_the_destination() {
             for (topic, listed) in live.topics.topics.iter_mut().zip([&ours, &theirs]) {
                 topic.fields.get_mut("timeline").unwrap()[0]["revisions"] = listed.clone();
             }
-            merge::combine(&mut live.topics, &b, &a).unwrap();
+            let mut saved = vec![];
+            merged(&mut live, &mut saved, &b, &a);
             live.rows[1].edit_wording("Dwadzieścia".into());
             let entry = entry_of(&live, &a, "Fakt B");
             let reply = live.board(json!([{"op":"revise_source","topic_id":a,"entry_id":entry,
@@ -6888,7 +6907,7 @@ fn superseded_undo_of_an_older_merge_keeps_the_rows_of_the_destination() {
                 listed.push(json!("Fakt A"));
                 expected = json!([["pomp", listed], ["Trzydzieści", null]]);
             }
-            downgrade(&mut live);
+            downgrade(&mut live, &saved);
             undo_reopened(&mut live);
             assert_eq!(listings(&live, &a), expected, "{ours} {theirs}");
             assert_eq!(listings(&live, &b), json!([["pomp", theirs]]));
