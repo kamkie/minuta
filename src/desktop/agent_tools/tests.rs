@@ -4183,6 +4183,34 @@ fn a_follow_up_reopens_when_its_answer_is_withdrawn_or_loses_its_evidence() {
 }
 
 #[test]
+fn a_reopened_follow_up_does_not_bring_back_a_stale_hint() {
+    let mut p = Parked::new();
+    let entry = p.hr.rsplit_once('/').unwrap().1.to_owned();
+    let facts = p.live.topics.topics.iter_mut().flat_map(|t| &mut t.related);
+    for fact in facts.filter(|h| h.entry_id == entry) {
+        fact.intent = "ask-hr".into();
+    }
+    let cue = |stale: bool| json!({"id":p.topic,"kind":"remind","text":"Ask HR","intent":"ask-hr","state":"live","stale":stale});
+    p.live.topics.memory["history"] = json!([cue(true), cue(false)]);
+    let states = |board: &MeetingTopics| {
+        let rows = board.memory["history"].as_array().unwrap().iter();
+        rows.map(|r| r["state"].clone()).collect::<Vec<_>>()
+    };
+    p.answer("answered");
+    assert_eq!(states(&p.live.topics), ["addressed", "addressed"]);
+
+    // The answer loses its evidence, or the question is opened again.
+    let mut edited = p.live.topics.clone();
+    let mut rows = p.live.rows.clone();
+    rows[3].manual_edit = Some("Maria left".into());
+    conversation::reconcile_turns(&mut edited, &p.live.transcript, &rows);
+    assert_eq!(states(&edited), ["withdrawn", "unaddressed"]);
+    p.live
+        .board(json!([{"op":"update_question","question_id":"q-1","state":"open"}]));
+    assert_eq!(states(&p.live.topics), ["withdrawn", "unaddressed"]);
+}
+
+#[test]
 fn asking_the_question_again_reopens_its_follow_up() {
     let mut p = Parked::new();
     p.answer("answered");

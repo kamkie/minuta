@@ -249,9 +249,7 @@ pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {
 fn reopen_cues(board: &mut store::MeetingTopics, id: &str) {
     for row in board.memory["history"].as_array_mut().into_iter().flatten() {
         if row["closed_by_task"] == id && opportunities::stage(row) == Some(Stage::Addressed) {
-            row["state"] = json!(Stage::Unaddressed);
-            row["resolution"] = Value::Null;
-            row["closed_by_task"] = Value::Null;
+            opportunities::reopen(row);
         }
     }
 }

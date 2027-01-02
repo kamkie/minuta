@@ -53,6 +53,18 @@ pub(super) fn change(state: &mut store::MeetingTopics, h: &Hint, next: Stage) {
     }
 }
 
+/// What settled the card no longer does. A stale card must not wait again.
+pub(super) fn reopen(row: &mut Value) {
+    let stale = row["stale"] == true;
+    row["state"] = json!(if stale {
+        Stage::Withdrawn
+    } else {
+        Stage::Unaddressed
+    });
+    row["resolution"] = Value::Null;
+    row["closed_by_task"] = Value::Null;
+}
+
 pub(super) fn same_subject(h: &Hint, subject: &Value) -> bool {
     !h.topic.is_empty() || hint_key(subject.as_str().unwrap_or_default()) == hint_key(&h.subject)
 }

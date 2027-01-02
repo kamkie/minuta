@@ -556,6 +556,41 @@ fn corrections_that_leave_the_evidence_alone_keep_every_card(cx: &mut gpui_kit::
 }
 
 #[gpui_kit::test]
+fn a_card_next_to_an_answer_from_a_corrected_caption_uses_the_new_wording(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    // The answer quotes the correction, so that is applied before the card.
+    let mut first = cards(false);
+    first["board_ops"] = json!([
+        {"op":"create_topic","title":"Launch","summary":null,"ref":"launch"},
+        {"op":"open_question","topic_id":"launch","text":"When is the launch?","intent":"launch-date",
+            "turn_ids":[2],"known":null,"gaps":null,"ref":"when"},
+        {"op":"update_question","question_id":"when","state":"answered","known":null,"gaps":null,
+            "answer":"12 March","answer_turn_id":4,"answer_quote":"on 12 March","speaker_independent":null}
+    ]);
+    let mut op = correct(4, "20", "12");
+    op["vocabulary"] = Value::Null;
+    first["transcript_ops"] = json!([op]);
+    let (Recording { f, .. }, agent, script) = with_cards(cx, first);
+    act(&f, cx, |v, _, _| {
+        assert!(v.transcript.contains("12 March"));
+        assert_eq!(v.topics.topics[0].questions[0].known, "12 March");
+    });
+    assert!(!silence(&f, cx), "Astra knows its own correction");
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        assert_eq!(shown(v), [STALE, OTHER]);
+        edit(v, "again", correct(4, "12", "13"), cx);
+        assert_eq!(shown(v), [OTHER]);
+        assert_eq!(stage(v, STALE), "withdrawn");
+    });
+    assert!(silence(&f, cx));
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    assert_eq!(f.rt.block_on(script).unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
 fn a_stale_card_stays_while_it_is_read_or_pinned(cx: &mut gpui_kit::TestAppContext) {
     for pinned in [false, true] {
         let (Recording { f, .. }, agent, script) = with_cards(cx, cards(false));
