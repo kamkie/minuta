@@ -1,6 +1,8 @@
 use super::*;
 use crate::store::{AnswerState, Correction, TopicStatus};
 
+mod topics;
+
 /// A meeting without a window. It applies effects the way Desktop does.
 #[derive(Default)]
 pub(in crate::desktop) struct Live {
@@ -122,6 +124,19 @@ impl Live {
     }
 }
 
+/// Replace a topic with new ones. Returns their IDs.
+fn split<const N: usize>(live: &mut Live, source: &str, parts: [(&str, Value); N]) -> [String; N] {
+    let topics = parts.map(|(title, ids)| json!({"title":title,"entry_ids":ids}));
+    let reply = live
+        .board(json!([{"op":"split_topic","source_topic_id":source,"topics":topics.as_slice()}]));
+    assert_eq!(statuses(&reply), ["ok"], "{reply}");
+    assert_eq!(reply["results"][0]["removed_topic_id"], source);
+    std::array::from_fn(|n| {
+        let id = &reply["results"][0]["topics"][n]["topic_id"];
+        id.as_str().unwrap().to_owned()
+    })
+}
+
 const TALK: &str = "[00:01] Ada · We ordered 40 trays of salmon\n\
 [00:05] Ben · Who brings the rice?\n\
 [00:09] Ada · Ben brings the rice on Friday\n\
@@ -171,14 +186,23 @@ fn delta_topics_are_created_updated_split_and_merged_with_stable_ids() {
 
     let reply = live.board(json!([
         {"op":"update_topic","topic_id":order,"title":"Fish order","status":"covered","summary":"Placed"},
-        {"op":"split_topic","source_topic_id":order,"new_title":"Delivery","move_entry_ids":[price]}
+        {"op":"split_topic","source_topic_id":order,"topics":[
+            {"title":"Fish order","summary":"Placed","entry_ids":[salmon]},
+            {"title":"Delivery","entry_ids":[price]}]}
     ]));
     assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
-    let delivery = reply["results"][1]["topic_id"].as_str().unwrap().to_owned();
-    assert_ne!(delivery, order);
-    assert_eq!(live.topic(&order).title, "Fish order");
-    assert!(matches!(live.topic(&order).status, TopicStatus::Covered));
-    assert_eq!(live.topic(&order).related.len(), 1);
+    let made = &reply["results"][1]["topics"];
+    let [fish, delivery] = [0, 1].map(|n| made[n]["topic_id"].as_str().unwrap().to_owned());
+    // The old topic is gone. The new ones take its place and its status.
+    let ids = live.topics.topics.iter().map(topic_key);
+    assert_eq!(
+        ids.collect::<Vec<_>>(),
+        [fish.clone(), delivery.clone(), costs.clone()]
+    );
+    assert_eq!(live.topic(&fish).title, "Fish order");
+    assert_eq!(live.topic(&fish).fields["summary"], "Placed");
+    assert!(matches!(live.topic(&fish).status, TopicStatus::Covered));
+    assert_eq!(live.topic(&fish).related.len(), 1);
     assert_eq!(live.topic(&delivery).related[0].entry_id, price);
     assert_eq!(live.topic(&delivery).fields["evidence"]["turn_id"], 5);
 
@@ -355,42 +379,6 @@ fn delta_board_respects_the_user_and_the_evidence() {
     // Facts from the tools survive reconciliation with the same transcript.
     conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
     assert_eq!(live.topic("ai").related.len(), 1);
-}
-
-#[test]
-fn delta_split_carries_questions_and_task_results() {
-    let mut live = Live::new(TALK);
-    let id = live.board(json!([{"op":"create_topic","title":"Party"}]))["results"][0]["topic_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let reply = live.board(json!([
-        {"op":"add_fact","topic_id":id,"kind":"action","text":"Ben brings rice","turn_id":3,
-            "quote":"Ben brings the rice","owner":"Ben","deadline":"Friday"},
-        {"op":"open_question","topic_id":id,"text":"Who brings the rice?","intent":"rice","turn_ids":[2]},
-        {"op":"add_fact","topic_id":id,"kind":"observation","text":"Salmon ordered","turn_id":1,"quote":"40 trays"}
-    ]));
-    let entry = reply["results"][0]["entry_id"].as_str().unwrap().to_owned();
-    let task = tasks::task_id(live.topic(&id), &live.topic(&id).related[0], 0);
-    let all = json!([{"op":"split_topic","source_topic_id":id,"new_title":"Everything",
-        "move_entry_ids":[entry,"q-1",reply["results"][2]["entry_id"]]}]);
-    assert_eq!(live.board(all)["results"][0]["code"], "nothing_left");
-    let reply = live.board(
-        json!([{"op":"split_topic","source_topic_id":id,"new_title":"Rice",
-        "new_summary":"Ben","move_entry_ids":[entry,"q-1"]}]),
-    );
-    let rice = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
-    let topic = live.topic(&rice);
-    assert_eq!(topic.questions[0].question_id, "q-1");
-    let i = topic
-        .related
-        .iter()
-        .position(|h| h.entry_id == entry)
-        .unwrap();
-    assert_eq!(tasks::task_id(topic, &topic.related[i], i), task);
-    assert_eq!(topic.related[i].owner, "Ben");
-    assert!(live.topic(&id).questions.is_empty());
-    assert_eq!(live.topic(&id).related.len(), 1);
 }
 
 #[test]
@@ -1204,104 +1192,6 @@ fn delta_stale_question_cannot_replace_a_revised_fact() {
     );
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
     assert_eq!(live.topic(&ids[1]).related[0].text, revised);
-}
-
-#[test]
-fn delta_undo_after_merge_and_split_keeps_every_entry_once() {
-    let mut live = Live::new(TALK);
-    let made = live.board(json!([
-        {"op":"create_topic","title":"Party"},{"op":"create_topic","title":"Rice"}
-    ]));
-    let [party, rice] = [0, 1].map(|i| made["results"][i]["topic_id"].as_str().unwrap().to_owned());
-    live.fact(&party, 1, "40 trays", "Salmon ordered");
-    live.fact(&rice, 3, "on Friday", "Rice on Friday");
-    live.fact(&rice, 5, "120 euro", "Delivery costs 120 euro");
-    let reply = live.board(json!([
-        {"op":"open_question","topic_id":rice,"text":"Who brings the rice?","intent":"rice","turn_ids":[2]},
-        {"op":"open_question","topic_id":rice,"text":"How much rice?","intent":"amount","turn_ids":[2]},
-        {"op":"merge_topics","source_topic_ids":[rice],"target_topic_id":party}
-    ]));
-    assert_eq!(statuses(&reply), ["ok", "ok", "ok"], "{reply}");
-    let moved = live
-        .topic(&party)
-        .related
-        .iter()
-        .find(|h| h.text == "Rice on Friday")
-        .unwrap()
-        .entry_id
-        .clone();
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":party,
-        "new_title":"Friday","move_entry_ids":[moved,"q-1"]}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    let friday = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
-    // The journal survives storage.
-    live.topics = serde_json::from_value(json!(live.topics)).unwrap();
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-
-    let facts = |live: &Live, id: &str| {
-        let topic = live.topic(id);
-        let related = topic.related.iter();
-        related
-            .filter(|h| h.kind != crate::store::Kind::Question)
-            .map(|h| h.text.clone())
-            .collect::<Vec<_>>()
-    };
-    let asked = |live: &Live, id: &str| {
-        let questions = live.topic(id).questions.iter();
-        questions.map(|q| q.question_id.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(facts(&live, &party), ["Salmon ordered"]);
-    assert_eq!(facts(&live, &rice), ["Delivery costs 120 euro"]);
-    assert_eq!(facts(&live, &friday), ["Rice on Friday"]);
-    assert_eq!(asked(&live, &party), Vec::<String>::new());
-    assert_eq!(asked(&live, &rice), ["q-2"]);
-    assert_eq!(asked(&live, &friday), ["q-1"]);
-    // The ID still leads to the topic that holds the question.
-    let reply = live.board(
-        json!([{"op":"update_question","question_id":"q-1","state":"answered",
-        "answer":"Ben","answer_turn_id":3,"answer_quote":"Ben brings the rice"}]),
-    );
-    assert_eq!(reply["results"][0]["topic_id"], friday.as_str());
-}
-
-#[test]
-fn delta_undo_of_nested_merges_respects_a_split() {
-    let mut live = Live::new(TALK);
-    let made = live.board(json!([
-        {"op":"create_topic","title":"A"},{"op":"create_topic","title":"B"},{"op":"create_topic","title":"C"}
-    ]));
-    let [a, b, c] = [0, 1, 2].map(|i| made["results"][i]["topic_id"].as_str().unwrap().to_owned());
-    live.fact(&a, 1, "40 trays", "Salmon");
-    live.fact(&b, 5, "120 euro", "Delivery");
-    live.fact(&c, 3, "on Friday", "Friday");
-    live.board(
-        json!([{"op":"open_question","topic_id":c,"text":"Who?","intent":"who","turn_ids":[2]}]),
-    );
-    for (from, to) in [(&c, &b), (&b, &a)] {
-        let reply = live
-            .board(json!([{"op":"merge_topics","source_topic_ids":[from],"target_topic_id":to}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    }
-    let id = live
-        .topic(&a)
-        .related
-        .iter()
-        .find(|h| h.text == "Friday")
-        .unwrap()
-        .entry_id
-        .clone();
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":a,"new_title":"D","move_entry_ids":[id,"q-1"]}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    let all = live.topics.topics.iter();
-    let count = |text: &str| {
-        let facts = live.topics.topics.iter().flat_map(|t| &t.related);
-        facts.filter(|h| h.text == text).count()
-    };
-    assert_eq!(["Salmon", "Delivery", "Friday"].map(count), [1, 1, 1]);
-    assert_eq!(all.flat_map(|t| &t.questions).count(), 1);
-    assert!(live.topic(&c).questions.is_empty());
 }
 
 #[test]
@@ -4321,7 +4211,7 @@ fn asking_the_question_again_reopens_its_follow_up() {
 }
 
 #[test]
-fn a_follow_up_keeps_its_identity_through_merge_split_and_undo() {
+fn a_follow_up_keeps_its_identity_through_a_merge_and_a_split() {
     // Split nothing, the question with its follow-up, or the question alone.
     for split in 0..3 {
         let mut p = Parked::new();
@@ -4339,30 +4229,37 @@ fn a_follow_up_keeps_its_identity_through_merge_split_and_undo() {
         );
         if split > 0 {
             let related = &p.live.topic(&venue).related;
-            let hr = related.iter().find(|h| !h.follow_up.is_empty()).unwrap();
-            let mut moved = vec![json!("q-1")];
-            if split == 1 {
-                moved.push(json!(hr.entry_id));
-            }
-            let reply = p
-                .live
-                .board(json!([{"op":"split_topic","source_topic_id":venue,
-                "new_title":"First aid","move_entry_ids":moved}]));
-            assert_eq!(statuses(&reply), ["ok"], "{reply}");
+            let facts = related
+                .iter()
+                .filter(|h| h.kind != crate::store::Kind::Question);
+            let (mut moved, rest): (Vec<_>, Vec<_>) =
+                facts.partition(|h| split == 1 && !h.follow_up.is_empty());
+            assert_eq!(moved.len(), usize::from(split == 1));
+            let ids = |facts: &mut Vec<&crate::store::Highlight>| {
+                let ids = facts.drain(..).map(|h| json!(h.entry_id));
+                ids.collect::<Vec<_>>()
+            };
+            let mut moved = ids(&mut moved);
+            moved.push(json!("q-1"));
+            let rest = ids(&mut { rest });
+            super::tests::split(
+                &mut p.live,
+                &venue,
+                [("First aid", json!(moved)), ("Event", json!(rest))],
+            );
         }
         p.reload();
         assert_eq!(p.answer("answered")["status"], "ok");
         assert!(p.done());
         p.reload();
-        merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
-        p.reload();
+        conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
         assert!(p.done(), "{split}");
         assert!(p.outcome(&other).is_null());
     }
 }
 
 #[test]
-fn undoing_a_merge_of_identical_deferred_questions_restores_each_follow_up() {
+fn merging_identical_deferred_questions_settles_both_follow_ups() {
     for (source, target) in [(0, 1), (1, 0)] {
         let mut live = Live::new(FIRST_AID);
         let mut ids = Vec::new();
@@ -4397,15 +4294,7 @@ fn undoing_a_merge_of_identical_deferred_questions_restores_each_follow_up() {
         );
         assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
         assert_eq!(done(&live), [true, true]);
-        live.topics = serde_json::from_value(json!(live.topics)).unwrap();
-        merge::undo(&mut live.topics, &live.rows).unwrap();
-        // The source question is deferred again, and so is its follow-up.
-        assert_eq!(
-            live.topic(&ids[source]).questions[0].state,
-            AnswerState::Deferred
-        );
-        assert_eq!(done(&live), [target == 0, target == 1]);
-        // Each question answers for its own follow-up again.
+        // The folded question still answers to its own ID.
         let reply = live.board(
             json!([{"op":"update_question","question_id":format!("q-{}", source + 1),
             "state":"negative","answer":"Nobody","answer_turn_id":5,"answer_quote":"nobody"}]),
@@ -4416,7 +4305,7 @@ fn undoing_a_merge_of_identical_deferred_questions_restores_each_follow_up() {
 }
 
 #[test]
-fn superseded_equal_follow_ups_keep_the_question_of_their_topic() {
+fn superseded_equal_follow_ups_keep_their_question_in_a_merge() {
     for same_question in [true, false] {
         let mut live = Live::new(FIRST_AID);
         let mut add = |title: &str, question: &str, intent: &str| {
@@ -4445,7 +4334,6 @@ fn superseded_equal_follow_ups_keep_the_question_of_their_topic() {
             let rows = actions(live, id);
             json!(rows.iter().map(|h| &h.follow_up).collect::<Vec<_>>())
         };
-        let before = json!(live.topics.topics);
         merge::combine(&mut live.topics, &safety, &venue).unwrap();
         // One question needs one action. Two questions need both.
         let expected = if same_question {
@@ -4454,105 +4342,23 @@ fn superseded_equal_follow_ups_keep_the_question_of_their_topic() {
             json!(["q-2", "q-1"])
         };
         assert_eq!(links(&live, &venue), expected);
-        let merged = live.topics.clone();
-        merge::undo(&mut live.topics, &live.rows).unwrap();
-        for (now, old) in live.topics.topics.iter().zip(before.as_array().unwrap()) {
-            assert_eq!(json!(now.related), old["related"]);
-        }
-        // A correction while merged leaves each topic its own question.
-        live.topics = merged;
-        let entry = actions(&live, &venue)[0].entry_id.clone();
-        let reply = live.board(json!([{"op":"add_fact","topic_id":venue,"kind":"action",
-            "text":"Ask HR about first aid today","turn_id":3,"quote":"I will ask HR",
-            "replaces_entry_id":entry,"follow_up_question_id":"q-2"}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        merge::undo(&mut live.topics, &live.rows).unwrap();
-        assert_eq!(links(&live, &safety), json!(["q-1"]));
-        assert_eq!(links(&live, &venue), json!(["q-2"]));
-        assert_eq!(
-            actions(&live, &safety)[0].text.ends_with("today"),
-            same_question
-        );
         let reply = live.board(json!([{"op":"update_question","question_id":"q-1",
             "state":"answered","answer":"Maria","answer_turn_id":4,
             "answer_quote":"Maria covers first aid"}]));
         assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        let rows = tasks::context(&live.topics);
-        let done = |id: &str| {
-            let task = format!("{id}/{}", actions(&live, id)[0].entry_id);
-            rows.iter().find(|r| r["id"] == task.as_str()).unwrap()["outcome"] == "completed"
+        let done = tasks::context(&live.topics);
+        let done = done.iter().map(|row| row["outcome"] == "completed");
+        let expected = if same_question {
+            vec![true]
+        } else {
+            vec![false, true]
         };
-        assert!(done(&safety));
-        assert!(!done(&venue));
+        assert_eq!(done.collect::<Vec<_>>(), expected);
     }
 }
 
 #[test]
-fn superseded_undo_keeps_a_changed_follow_up_link() {
-    // The shared action loses its link, or follows up another question.
-    for relinked in [false, true] {
-        // The action can get new wording after that.
-        for reworded in [false, true] {
-            let mut live = Live::new(FIRST_AID);
-            let mut ids = Vec::new();
-            for title in ["Safety", "Venue"] {
-                let made = live.board(json!([{"op":"create_topic","title":title}]));
-                let id = made["results"][0]["topic_id"].as_str().unwrap().to_owned();
-                let reply = live.board(first_aid(&id));
-                assert_eq!(statuses(&reply), ["ok"; 3], "{reply}");
-                ids.push(id);
-            }
-            let action = |live: &Live, id: &str| {
-                let rows = &live.topic(id).related;
-                let found = rows.iter().find(|h| h.kind == crate::store::Kind::Action);
-                found.unwrap().clone()
-            };
-            merge::combine(&mut live.topics, &ids[0], &ids[1]).unwrap();
-            let entry = action(&live, &ids[1]).entry_id;
-            let mut change = json!({"op":"add_fact","topic_id":ids[1],"kind":"action",
-                "text":"Ask HR about first aid","turn_id":3,"quote":"I will ask HR",
-                "replaces_entry_id":entry});
-            if relinked {
-                let reply = live.board(json!([
-                    {"op":"open_question","topic_id":ids[1],"text":"Who chairs?","intent":"chair","turn_ids":[2],"ref":"chair"},
-                    {"op":"update_question","question_id":"chair","state":"deferred","known":"Ask HR",
-                        "answer_turn_id":3,"answer_quote":"come back to that"}
-                ]));
-                assert_eq!(statuses(&reply), ["ok"; 2], "{reply}");
-                change["follow_up_question_id"] = json!("q-3");
-            }
-            let link = if relinked { "q-3" } else { "" };
-            let reply = live.board(json!([change]));
-            assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            assert_eq!(action(&live, &ids[1]).follow_up, link);
-            if reworded {
-                change["text"] = json!("Ask HR about first aid today");
-                let reply = live.board(json!([change]));
-                assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            }
-            live.topics = serde_json::from_value(json!(live.topics)).unwrap();
-            merge::undo(&mut live.topics, &live.rows).unwrap();
-            for id in &ids {
-                let now = action(&live, id);
-                assert_eq!(now.follow_up, link, "{id}");
-                assert_eq!(now.superseded.len(), usize::from(reworded));
-                assert!(now.superseded.iter().all(|h| h.follow_up == link));
-            }
-            // The restored question no longer completes the action.
-            let reply = live.board(json!([{"op":"update_question","question_id":"q-1",
-                "state":"answered","answer":"Maria","answer_turn_id":4,
-                "answer_quote":"Maria covers first aid"}]));
-            assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            let task = format!("{}/{}", ids[0], action(&live, &ids[0]).entry_id);
-            let rows = tasks::context(&live.topics);
-            let row = rows.iter().find(|r| r["id"] == task.as_str()).unwrap();
-            assert!(row["outcome"].is_null(), "{row}");
-        }
-    }
-}
-
-#[test]
-fn undoing_a_merge_that_parked_the_target_restores_its_status() {
+fn merging_a_parked_topic_parks_a_covered_target() {
     let mut p = Parked::new();
     let reply = p.live.board(json!([
         {"op":"create_topic","title":"Venue","ref":"new-1"},
@@ -4563,8 +4369,6 @@ fn undoing_a_merge_that_parked_the_target_restores_its_status() {
     assert_eq!(statuses(&reply), ["ok"; 4], "{reply}");
     let venue = reply["results"][0]["topic_id"].as_str().unwrap();
     assert_eq!(json!(p.live.topic(venue).status), "deferred");
-    merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
-    assert_eq!(json!(p.live.topic(venue).status), "covered");
 }
 
 #[test]
@@ -4665,7 +4469,7 @@ fn only_words_after_the_deferral_settle_it() {
 }
 
 #[test]
-fn a_follow_up_revised_after_chained_merges_stays_settled_through_undo() {
+fn a_follow_up_revised_after_chained_merges_stays_settled() {
     let mut p = Parked::new();
     let mut from = p.topic.clone();
     for title in ["Venue", "Event"] {
@@ -4684,14 +4488,10 @@ fn a_follow_up_revised_after_chained_merges_stays_settled_through_undo() {
     assert_eq!(statuses(&p.live.board(revise)), ["ok"]);
     assert_eq!(p.answer("negative")["status"], "ok");
     assert!(p.done());
-    for _ in 0..2 {
-        p.reload();
-        merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
-        assert!(p.done());
-    }
+    p.reload();
     conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
     assert!(p.done());
-    let hr = p.live.topic(&p.topic).related.iter();
+    let hr = p.live.topic(&from).related.iter();
     assert_eq!(hr.filter(|h| h.text == "Ask HR about Maria").count(), 1);
 }
 
@@ -4849,61 +4649,6 @@ fn an_answer_can_show_on_a_caption_before_its_question() {
         assert_eq!(settled(&live), [false; 2], "{agent}");
         settle(&mut live, agent, 1, "Maria will");
         assert_eq!(settled(&live), [true; 2], "{agent}");
-    }
-}
-
-#[test]
-fn undo_settles_a_restored_topic_whose_question_was_answered() {
-    for merges in [1, 2] {
-        for case in ["answered", "sibling", "manual", "moved"] {
-            let mut p = Parked::new();
-            let reply = p.live.board(json!([
-                {"op":"open_question","topic_id":p.topic,"text":"Who chairs?","intent":"chair","turn_ids":[2]},
-                {"op":"update_question","question_id":"q-2","state":"deferred","known":"Later",
-                    "answer_turn_id":3,"answer_quote":"come back to that"}
-            ]));
-            assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
-            if case != "sibling" {
-                p.live.topics.topics[0].questions.remove(1);
-            }
-            let parked = json!([{"op":"update_topic","topic_id":p.topic,"status":"deferred"}]);
-            assert_eq!(statuses(&p.live.board(parked)), ["ok"]);
-            if case == "manual" {
-                let _ = crate::desktop::A::Later(0).set_topic_status(&mut p.live.topics);
-            }
-            let mut from = p.topic.clone();
-            for title in ["Venue", "Event"].iter().take(merges) {
-                let reply = p.live.board(json!([
-                    {"op":"create_topic","title":title,"ref":"new-1"},
-                    {"op":"open_question","topic_id":"new-1","text":format!("When is the {title}?"),
-                        "intent":title,"turn_ids":[2]}
-                ]));
-                let to = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
-                merge::combine(&mut p.live.topics, &from, &to).unwrap();
-                from = to;
-            }
-            if case == "moved" {
-                let reply = p
-                    .live
-                    .board(json!([{"op":"split_topic","source_topic_id":from,
-                    "new_title":"First aid","move_entry_ids":["q-1"]}]));
-                assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            }
-            assert_eq!(p.answer("answered")["status"], "ok");
-            for _ in 0..merges {
-                p.reload();
-                merge::undo(&mut p.live.topics, &p.live.rows).unwrap();
-            }
-            conversation::reconcile_turns(&mut p.live.topics, &p.live.transcript, &p.live.rows);
-            assert!(p.done(), "{merges} {case}");
-            // Its own question came back answered only in the first case.
-            let expected = if case == "answered" {
-                "covered"
-            } else {
-                "deferred"
-            };
-            assert_eq!(p.status(), expected, "{merges} {case}");
-        }
     }
 }
 
@@ -5534,8 +5279,8 @@ fn superseded_control_keeps_a_genuine_disagreement_current() {
 }
 
 #[test]
-fn superseded_readings_follow_split_merge_and_undo() {
-    let (mut live, topic, entries) = lecture();
+fn superseded_readings_follow_a_merge_and_a_split() {
+    let (mut live, topic, _) = lecture();
     let target =
         live.board(json!([{"op":"create_topic","title":"Historia"}]))["results"][0]["topic_id"]
             .as_str()
@@ -5547,28 +5292,17 @@ fn superseded_readings_follow_split_merge_and_undo() {
     let reply = live.board(json!(answers(&target, &moved)));
     assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
     assert_eq!(readings(live.topic(&target)), answered());
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    assert!(live.topic(&target).related.is_empty());
-    assert_eq!(readings(live.topic(&topic)), answered());
-    assert_eq!(live.topic(&topic).related[0].entry_id, entries[0]);
-    assert!(!live.topic(&topic).fields.contains_key("summary"));
-    // Undo without an intervening answer restores the topic unchanged.
-    live.board(json!([{"op":"update_topic","topic_id":topic,"summary":"Drukarnia"}]));
-    let before = json!(live.topics.topics);
-    merge::combine(&mut live.topics, &topic, &target).unwrap();
-    assert_eq!(readings(live.topic(&target)), answered());
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    assert_eq!(readings(live.topic(&topic)), answered());
-    assert_eq!(live.topic(&topic).fields["summary"], "Drukarnia");
-    assert_eq!(
-        json!(live.topics.topics)[0]["related"],
-        before[0]["related"]
+    assert!(live.topics.topics.iter().all(|t| topic_key(t) != topic));
+    let [split, rest] = split(
+        &mut live,
+        &target,
+        [
+            ("Data", json!([moved[0]])),
+            ("Drukarnia", json!([moved[1]])),
+        ],
     );
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":topic,
-        "new_title":"Data","move_entry_ids":[entries[0]]}]));
-    let split = reply["results"][0]["topic_id"].as_str().unwrap();
-    assert_eq!(readings(live.topic(split)), json!([answered()[0]]));
-    assert_eq!(readings(live.topic(&topic)), json!([answered()[1]]));
+    assert_eq!(readings(live.topic(&split)), json!([answered()[0]]));
+    assert_eq!(readings(live.topic(&rest)), json!([answered()[1]]));
 }
 
 #[test]
@@ -5631,7 +5365,7 @@ fn superseded_facts_leave_a_status_set_by_the_user() {
 }
 
 #[test]
-fn superseded_reading_withdrawn_after_a_merge_moves_back_on_undo() {
+fn superseded_reading_stands_again_after_a_merge() {
     let (mut live, topic, entries) = lecture();
     let target = party(&mut live);
     // The destination already uses the next entry numbers.
@@ -5648,17 +5382,7 @@ fn superseded_reading_withdrawn_after_a_merge_moves_back_on_undo() {
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
     assert_eq!(live.topic(&target).related[1].text, "Data nieznana");
     assert_eq!(live.topic(&target).related[1].entry_id, moved);
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    assert_eq!(
-        readings(live.topic(&target)),
-        json!([[["Ben podaje rok 1923", 4, "1923"], []]])
-    );
-    assert_eq!(
-        readings(live.topic(&topic)),
-        json!([[["Data nieznana", 1, "Nie podano daty"], []], answered()[1]])
-    );
-    assert_eq!(live.topic(&topic).related[0].entry_id, entries[0]);
-    assert!(!live.topic(&topic).fields.contains_key("summary"));
+    assert_eq!(live.topic(&target).related.len(), 3);
 }
 
 /// Another topic to merge with.
@@ -5694,7 +5418,7 @@ fn superseded_fact_in_an_older_batch_keeps_a_newer_summary() {
 }
 
 #[test]
-fn superseded_histories_of_a_shared_fact_join_and_part_again() {
+fn superseded_histories_of_a_shared_fact_join() {
     let (mut live, topic, [entry, _]) = lecture();
     let target = party(&mut live);
     let other = live.fact(&target, 2, "Zaraz powiem", "Rok padnie później");
@@ -5706,7 +5430,6 @@ fn superseded_histories_of_a_shared_fact_join_and_part_again() {
     live.board(fact(&topic, &entry, text, 3, "1921"));
     live.board(fact(&target, &other, text, 3, "w 1921 roku"));
     live.board(json!([{"op":"update_topic","topic_id":target,"summary":"Rok 1921"}]));
-    let before = json!(live.topics.topics);
     merge::combine(&mut live.topics, &topic, &target).unwrap();
     let unknown = json!(["Data nieznana", 1, "Nie podano daty"]);
     let later = json!(["Rok padnie później", 2, "Zaraz powiem"]);
@@ -5715,91 +5438,14 @@ fn superseded_histories_of_a_shared_fact_join_and_part_again() {
         readings(live.topic(&target))[0],
         json!([[text, 3, "w 1921 roku"], [unknown, later]])
     );
-    // Undo alone restores both topics.
-    let merged = live.topics.clone();
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    for (now, old) in live.topics.topics.iter().zip(before.as_array().unwrap()) {
-        assert_eq!(json!(now.related), old["related"]);
-        assert_eq!(json!(now.fields.get("summary")), old["summary"]);
-    }
-    // One correction replaces the only current copy and reaches both topics.
-    live.topics = merged.clone();
-    live.board(fact(&target, &other, "Założono w 1923 roku", 4, "1923"));
-    assert_eq!(live.topic(&target).related.len(), 2);
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    let fixed = json!(["Założono w 1923 roku", 4, "1923"]);
-    assert_eq!(
-        readings(live.topic(&topic))[0],
-        json!([fixed, [unknown, [text, 3, "1921"]]])
-    );
-    assert_eq!(live.topic(&topic).related[0].entry_id, entry);
-    assert_eq!(
-        readings(live.topic(&target)),
-        json!([[fixed, [later, [text, 3, "w 1921 roku"]]]])
-    );
-    // Without the shared evidence each topic falls back to its own reading.
-    live.topics = merged;
+    // Without the shared evidence the latest earlier reading stands again.
     live.rows[2].edit_wording("Założyli drukarnię".into());
     let reply = live.board(
         json!([{"op":"revise_source","topic_id":target,"entry_id":other,
         "turn_id":3,"quote":"drukarnię","retract":true}]),
     );
     assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    assert_eq!(readings(live.topic(&topic))[0], json!([unknown, []]));
-    assert_eq!(readings(live.topic(&target)), json!([[later, []]]));
-}
-
-#[test]
-fn superseded_undo_does_not_revive_a_reading_edited_away_by_the_user() {
-    // The edited reading can be the older or the newer one, and can belong to
-    // the topic that moves or to the one that stays.
-    for edited in [0, 1] {
-        for moved in [0, 1] {
-            for by_user in [true, false] {
-                let (mut live, first, [entry, _]) = lecture();
-                let second = party(&mut live);
-                let other = live.fact(&second, 2, "Zaraz powiem", "Rok padnie później");
-                let topics = [first, second];
-                for (topic, entry) in topics.iter().zip([&entry, &other]) {
-                    live.board(json!([{"op":"add_fact","topic_id":topic,"replaces_entry_id":entry,
-                        "kind":"observation","text":"Założono w 1921 roku","turn_id":3,"quote":"1921"}]));
-                }
-                let (from, to) = (&topics[moved], &topics[1 - moved]);
-                merge::combine(&mut live.topics, from, to).unwrap();
-                if by_user {
-                    live.rows[edited].edit_wording("Inne słowa".into());
-                } else {
-                    // Astra reviews its own correction, so the reading stays.
-                    live.rows[edited].display_text = "Inne słowa".into();
-                }
-                let quote = ["Nie podano daty", "Zaraz powiem"][edited];
-                live.transcript = live.transcript.replace(quote, "Inne słowa");
-                live.rows[2].edit_wording("Założyli drukarnię".into());
-                let entry = live.topic(to).related.iter().find(|h| h.turn_id == 3);
-                let entry = entry.unwrap().entry_id.clone();
-                let reply = live
-                    .board(json!([{"op":"revise_source","topic_id":to,"entry_id":entry,
-                    "turn_id":3,"quote":"drukarnię","retract":true}]));
-                assert_eq!(statuses(&reply), ["ok"], "{reply}");
-                merge::undo(&mut live.topics, &live.rows).unwrap();
-                let check = |live: &Live| {
-                    for (i, text) in ["Data nieznana", "Rok padnie później"].iter().enumerate() {
-                        let rows = &live.topic(&topics[i]).related;
-                        assert_eq!(
-                            rows.iter().any(|h| h.text == *text),
-                            i != edited || !by_user,
-                            "{edited} {moved} {by_user} {i}"
-                        );
-                        assert!(rows.iter().all(|h| h.turn_id != 3));
-                    }
-                };
-                check(&live);
-                conversation::reconcile_turns(&mut live.topics, &live.transcript, &live.rows);
-                check(&live);
-            }
-        }
-    }
+    assert_eq!(readings(live.topic(&target))[0], json!([later, [unknown]]));
 }
 
 #[test]
@@ -5942,92 +5588,9 @@ fn reopen(live: &mut Live) {
     live.topics = crate::store::topics(dir.path()).unwrap();
 }
 
-/// Two merges in a row. The shared fact is in every topic, the other fact
-/// only in the first.
-fn chain() -> (Live, [String; 3], [String; 2]) {
-    let mut live = Live::new(LECTURE);
-    let reply = live.board(json!(
-        ["A", "B", "C"].map(|title| json!({"op":"create_topic","title":title,"summary":title}))
-    ));
-    let ids =
-        [0, 1, 2].map(|i: usize| reply["results"][i]["topic_id"].as_str().unwrap().to_owned());
-    live.fact(&ids[0], 1, "Nie podano daty", "Data nieznana");
-    for id in &ids {
-        live.fact(id, 3, "1921", "Założono w 1921 roku");
-    }
-    live.fact(&ids[1], 4, "1923", "Ben podaje rok 1923");
-    live.fact(&ids[2], 3, "drukarnię", "Założyli drukarnię");
-    merge::combine(&mut live.topics, &ids[0], &ids[1]).unwrap();
-    merge::combine(&mut live.topics, &ids[1], &ids[2]).unwrap();
-    let entry = |text: &str| {
-        let facts = &live.topic(&ids[2]).related;
-        assert_eq!(facts.iter().filter(|h| h.text == text).count(), 1);
-        let fact = facts.iter().find(|h| h.text == text).unwrap();
-        fact.entry_id.clone()
-    };
-    let entries = [entry("Założono w 1921 roku"), entry("Data nieznana")];
-    (live, ids, entries)
-}
-
 fn texts(live: &Live, id: &str) -> Vec<String> {
     let facts = &live.topic(id).related;
     facts.iter().map(|h| h.text.clone()).collect()
-}
-
-#[test]
-fn superseded_undo_leaves_split_facts_in_the_new_topic() {
-    let (mut live, ids, entries) = chain();
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":ids[2],
-        "new_title":"Daty","move_entry_ids":entries}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    let split = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
-    for _ in 0..2 {
-        reopen(&mut live);
-        merge::undo(&mut live.topics, &live.rows).unwrap();
-    }
-    reopen(&mut live);
-    assert!(texts(&live, &ids[0]).is_empty());
-    assert_eq!(texts(&live, &ids[1]), ["Ben podaje rok 1923"]);
-    assert_eq!(texts(&live, &ids[2]), ["Założyli drukarnię"]);
-    let mut moved = texts(&live, &split);
-    moved.sort();
-    assert_eq!(moved, ["Data nieznana", "Założono w 1921 roku"]);
-}
-
-#[test]
-fn superseded_undo_does_not_bring_back_withdrawn_facts() {
-    let (mut live, ids, entries) = chain();
-    live.rows[0].edit_wording("Podano adres".into());
-    live.rows[2].edit_wording("Założyli drukarnię".into());
-    let retract = |entry: &str, turn: u64, quote: &str| {
-        json!({"op":"revise_source","topic_id":ids[2],"entry_id":entry,
-        "turn_id":turn,"quote":quote,"retract":true})
-    };
-    let reply = live.board(json!([
-        retract(&entries[0], 3, "drukarnię"),
-        retract(&entries[1], 1, "adres")
-    ]));
-    assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
-    for _ in 0..2 {
-        reopen(&mut live);
-        merge::undo(&mut live.topics, &live.rows).unwrap();
-    }
-    assert!(texts(&live, &ids[0]).is_empty());
-    assert!(!live.topic(&ids[0]).fields.contains_key("summary"));
-    assert_eq!(texts(&live, &ids[1]), ["Ben podaje rok 1923"]);
-    assert_eq!(texts(&live, &ids[2]), ["Założyli drukarnię"]);
-
-    // Control: undo alone returns every fact and summary.
-    let (mut live, ids, _) = chain();
-    for _ in 0..2 {
-        reopen(&mut live);
-        merge::undo(&mut live.topics, &live.rows).unwrap();
-    }
-    let date = "Założono w 1921 roku";
-    assert_eq!(texts(&live, &ids[0]), ["Data nieznana", date]);
-    assert_eq!(texts(&live, &ids[1]), [date, "Ben podaje rok 1923"]);
-    assert_eq!(texts(&live, &ids[2]), [date, "Założyli drukarnię"]);
-    assert_eq!(live.topic(&ids[0]).fields["summary"], "A");
 }
 
 #[test]
@@ -6068,15 +5631,27 @@ fn superseded_fact_ref_follows_its_own_fact_through_a_merge() {
     assert_eq!(statuses(&reply), ["ok", "invalid"], "{reply}");
     assert_eq!(reply["results"][1]["code"], "moved_ref");
     assert_eq!(readings(live.topic(&b)), json!([unrelated]));
-    // A split takes the fact away from the topic it was named in.
-    let (mut live, _, b, _) = start();
-    let reply = live.board(json!([
-        add(&b),
-        {"op":"split_topic","source_topic_id":b,"new_title":"Daty","move_entry_ids":["new-1"]},
-        replace(&b)
-    ]));
-    assert_eq!(statuses(&reply), ["ok", "ok", "invalid"], "{reply}");
-    assert_eq!(readings(live.topic(&b)), json!([unrelated]));
+    // After a split the name leads to the new topic that holds the fact.
+    for (to, result) in [("dates", "ok"), ("rest", "invalid")] {
+        let (mut live, _, b, other) = start();
+        let reply = live.board(json!([
+            add(&b),
+            {"op":"split_topic","source_topic_id":b,"topics":[
+                {"title":"Daty","entry_ids":["new-1"],"ref":"dates"},
+                {"title":"Druk","entry_ids":[other],"ref":"rest"}]},
+            replace(to)
+        ]));
+        assert_eq!(statuses(&reply), ["ok", "ok", result], "{reply}");
+        let made = &reply["results"][1]["topics"];
+        let [dates, rest] = [0, 1].map(|n| made[n]["topic_id"].as_str().unwrap());
+        assert_eq!(made[0]["ref"], "dates");
+        assert_eq!(readings(live.topic(rest)), json!([unrelated]));
+        if to == "dates" {
+            assert_eq!(readings(live.topic(dates)), json!([answered()[0]]));
+        } else {
+            assert_eq!(reply["results"][2]["code"], "moved_ref");
+        }
+    }
 }
 
 #[test]
@@ -6109,23 +5684,19 @@ fn converged() -> (Live, String, [String; 2]) {
 }
 
 #[test]
-fn superseded_histories_of_converging_entries_survive_a_round_trip() {
-    let (mut live, topic, entries) = converged();
+fn superseded_histories_of_converging_entries_survive_a_merge() {
+    let (mut live, topic, _) = converged();
     live.topics.topics[0].related[0].owner = "Ada".into();
-    let before = json!(live.topic(&topic).related);
+    let before = readings(live.topic(&topic));
     let target = party(&mut live);
     merge::combine(&mut live.topics, &topic, &target).unwrap();
-    assert_eq!(live.topic(&target).related.len(), 2);
     reopen(&mut live);
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-    assert_eq!(json!(live.topic(&topic).related), before);
-    assert_eq!(live.topic(&topic).related[1].entry_id, entries[1]);
-    assert_eq!(before[0]["superseded"][0]["text"], "Data nieznana");
-    assert_eq!(
-        before[1]["superseded"][0]["text"],
-        "Nie wiadomo, co założyli"
+    assert_eq!(readings(live.topic(&target)), before);
+    assert_eq!(live.topic(&target).related[0].owner, "Ada");
+    assert_ne!(
+        live.topic(&target).related[0].entry_id,
+        live.topic(&target).related[1].entry_id
     );
-    assert!(live.topic(&target).related.is_empty());
 }
 
 #[test]
@@ -6172,311 +5743,32 @@ pub(in crate::desktop) const LEGACY_MERGE: &str = r#"{"goal":"","topics":[
    "pos":0,"facts":[[0,"e1-2"]],"questions":[],"evidence":[],"linked":[],"completed":[],"pins":[],
    "adopted":[],"reopened":false,"status":"open","progress":null}],"merge_offer":null}}"#;
 
-fn legacy() -> Live {
-    let mut live = Live::new(LECTURE);
-    live.topics = serde_json::from_str(LEGACY_MERGE).unwrap();
-    merge::link_shared(&mut live.topics);
-    live
-}
-
-/// Undo after saving and opening the meeting once more.
-fn undo_reopened(live: &mut Live) {
-    reopen(live);
-    merge::link_shared(&mut live.topics);
-    merge::undo(&mut live.topics, &live.rows).unwrap();
-}
-
-fn split_off(live: &mut Live, entry: &str) -> String {
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":"b",
-        "new_title":"C","move_entry_ids":[entry]}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    reply["results"][0]["topic_id"].as_str().unwrap().into()
-}
-
-#[test]
-fn superseded_undo_follows_a_shared_fact_in_an_older_journal() {
-    // Plain Undo gives each topic its own copy.
-    let mut live = legacy();
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet", "Opened in 1921"]);
-    assert_eq!(live.topic("a").related[1].quote, "w 1921 roku");
-    assert_eq!(live.topic("a").fields["summary"], "Opening");
-    assert_eq!(texts(&live, "b"), ["Opened in 1921", "Ben read 1923"]);
-    // A correction reaches both topics, each with its own source.
-    let mut live = legacy();
-    live.board(
-        json!([{"op":"add_fact","topic_id":"b","replaces_entry_id":"e3-0",
-        "kind":"observation","text":"Opened in 1923","turn_id":4,"quote":"1923 roku"}]),
-    );
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet", "Opened in 1923"]);
-    for (id, at, quote) in [("a", 1, "w 1921 roku"), ("b", 0, "1921")] {
-        let earlier = &live.topic(id).related[at].superseded;
-        assert_eq!((earlier.len(), earlier[0].quote.as_str()), (1, quote));
-    }
-    // A split or a withdrawal takes the fact from both.
-    let mut live = legacy();
-    let split = split_off(&mut live, "e3-0");
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet"]);
-    assert_eq!(texts(&live, "b"), ["Ben read 1923"]);
-    assert_eq!(texts(&live, &split), ["Opened in 1921"]);
-    let mut live = legacy();
-    live.rows[2].edit_wording("Założyli drukarnię".into());
-    let reply = live.board(
-        json!([{"op":"revise_source","topic_id":"b","entry_id":"e3-0",
-        "turn_id":3,"quote":"drukarnię","retract":true}]),
-    );
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet"]);
-}
-
-#[test]
-fn superseded_undo_of_an_older_merge_ignores_unrelated_matches() {
-    let restate = |topic: &str| {
-        json!([{"op":"add_fact","topic_id":topic,"replaces_entry_id":"e3-0","kind":"observation",
-            "text":"Opened in 1921","turn_id":4,"quote":"1923 roku"}])
-    };
-    // D holds the same statement on its own. The destination repeats it later.
-    let mut live = legacy();
-    let other = party(&mut live);
-    live.fact(&other, 3, "1921", "Opened in 1921");
-    live.board(restate("b"));
-    assert_eq!(live.topic("b").related[0].turn_id, 4);
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet", "Opened in 1921"]);
-    assert_eq!(texts(&live, "b"), ["Opened in 1921", "Ben read 1923"]);
-    assert_eq!(texts(&live, &other), ["Opened in 1921"]);
-    // The fact was split off and repeated later in its new topic.
-    let mut live = legacy();
-    let split = split_off(&mut live, "e3-0");
-    live.board(restate(&split));
-    assert_eq!(live.topic(&split).related[0].turn_id, 4);
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet"]);
-    assert_eq!(texts(&live, &split), ["Opened in 1921"]);
-    // Split by the older version, its origin is unknown. Keep the saved copy.
-    let mut live = legacy();
-    let split = split_off(&mut live, "e3-0");
-    let merge = live.topics.memory["merges"][0].as_object_mut().unwrap();
-    merge.remove("shared");
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet", "Opened in 1921"]);
-    assert_eq!(texts(&live, &split), ["Opened in 1921"]);
-}
-
-#[test]
-fn superseded_undo_follows_a_shared_fact_through_older_chained_merges() {
-    let (mut live, ids, [entry, _]) = chain();
-    for merge in live.topics.memory["merges"].as_array_mut().unwrap() {
-        merge.as_object_mut().unwrap().remove("shared");
-    }
-    merge::link_shared(&mut live.topics);
-    let split = live.board(json!([{"op":"split_topic","source_topic_id":ids[2],
-        "new_title":"D","move_entry_ids":[entry]}]));
-    assert_eq!(statuses(&split), ["ok"], "{split}");
-    for _ in 0..2 {
-        undo_reopened(&mut live);
-    }
-    assert_eq!(texts(&live, &ids[0]), ["Data nieznana"]);
-    assert_eq!(texts(&live, &ids[1]), ["Ben podaje rok 1923"]);
-    assert_eq!(texts(&live, &ids[2]), ["Założyli drukarnię"]);
-}
-
 #[test]
 fn superseded_histories_stay_apart_when_the_destination_holds_one_copy() {
     let date = json!(["Data nieznana", 1, "Nie podano daty"]);
     let object = json!(["Nie wiadomo, co założyli", 2, "Zaraz powiem"]);
     let same = json!(["Założyli drukarnię w 1921 roku", 3, "drukarnię w 1921"]);
-    let fixed = json!(["Założono w 1923 roku", 4, "1923"]);
     for chained in [false, true] {
-        let start = || {
-            let (mut live, topic, _) = converged();
-            let target = party(&mut live);
-            live.fact(
-                &target,
-                3,
-                "drukarnię w 1921",
-                "Założyli drukarnię w 1921 roku",
-            );
-            merge::combine(&mut live.topics, &topic, &target).unwrap();
-            let mut last = target.clone();
-            if chained {
-                let reply = live.board(json!([{"op":"create_topic","title":"Druk"}]));
-                last = reply["results"][0]["topic_id"].as_str().unwrap().into();
-                merge::combine(&mut live.topics, &target, &last).unwrap();
-            }
-            assert_eq!(
-                readings(live.topic(&last)),
-                json!([[same, [date]], [same, [object]]])
-            );
-            let ids = [0, 1].map(|i: usize| live.topic(&last).related[i].entry_id.clone());
-            (live, topic, target, last, ids)
-        };
-        let undo_all = |live: &mut Live| {
-            for _ in 0..1 + usize::from(chained) {
-                undo_reopened(live);
-            }
-        };
-        // A correction of the shared copy reaches its own pair only.
-        let (mut live, topic, target, last, ids) = start();
-        let reply = live.board(json!([{"op":"add_fact","topic_id":last,
-            "replaces_entry_id":ids[0],"kind":"observation","text":"Założono w 1923 roku",
-            "turn_id":4,"quote":"1923"}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        undo_all(&mut live);
-        assert_eq!(
-            readings(live.topic(&topic)),
-            json!([[fixed, [date, same]], [same, [object]]])
-        );
-        assert_eq!(readings(live.topic(&target)), json!([[fixed, [same]]]));
-        // After a withdrawal each entry falls back to its own reading.
-        let (mut live, topic, target, last, ids) = start();
-        live.rows[2].edit_wording("Założyli drukarnię".into());
-        let reply = live.board(json!(
-            ids.map(|entry| json!({"op":"revise_source",
-            "topic_id":last,"entry_id":entry,"turn_id":3,"quote":"Założyli","retract":true}))
-        ));
-        assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
-        undo_all(&mut live);
-        assert_eq!(
-            readings(live.topic(&topic)),
-            json!([[date, []], [object, []]])
-        );
-        assert!(live.topic(&target).related.is_empty());
-    }
-}
-
-/// Older versions kept no earlier readings and no shared facts.
-fn downgrade(live: &mut Live) {
-    for fact in live.topics.topics.iter_mut().flat_map(|t| &mut t.related) {
-        fact.superseded.clear();
-    }
-    for merge in live.topics.memory["merges"].as_array_mut().unwrap() {
-        let merge = merge.as_object_mut().unwrap();
-        merge.remove("shared");
-        merge.remove("traced");
-        let rows = merge["source"].get_mut("timeline");
-        for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
-            row.as_object_mut().unwrap().remove("merged_from");
-        }
-    }
-    for topic in &mut live.topics.topics {
-        let rows = topic.fields.get_mut("timeline");
-        for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
-            row.as_object_mut().unwrap().remove("merged_from");
-        }
-    }
-}
-
-#[test]
-fn superseded_undo_of_an_older_merge_ignores_entries_recorded_later() {
-    let text = "Opened in 1921";
-    let corrected = "Opened in 1923";
-    // A and B hold the same fact. After the merge B is corrected, then C
-    // brings the old statement along.
-    let mut live = Live::new(LECTURE);
-    let reply = live.board(json!(
-        ["A", "B", "C"].map(|title| json!({"op":"create_topic","title":title}))
-    ));
-    let ids =
-        [0, 1, 2].map(|i: usize| reply["results"][i]["topic_id"].as_str().unwrap().to_owned());
-    let [_, entry, _] = [0, 1, 2].map(|i: usize| live.fact(&ids[i], 3, "1921", text));
-    merge::combine(&mut live.topics, &ids[0], &ids[1]).unwrap();
-    live.board(
-        json!([{"op":"add_fact","topic_id":ids[1],"replaces_entry_id":entry,
-        "kind":"observation","text":corrected,"turn_id":4,"quote":"1923"}]),
-    );
-    merge::combine(&mut live.topics, &ids[2], &ids[1]).unwrap();
-    downgrade(&mut live);
-    assert_eq!(texts(&live, &ids[1]), [corrected, text]);
-    merge::link_shared(&mut live.topics);
-    for _ in 0..2 {
-        undo_reopened(&mut live);
-    }
-    assert_eq!(texts(&live, &ids[0]), [text]);
-    assert_eq!(texts(&live, &ids[1]), [corrected]);
-    assert_eq!(texts(&live, &ids[2]), [text]);
-
-    // The same with a statement that B itself recorded after the merge.
-    let mut live = Live::new(LECTURE);
-    live.topics = serde_json::from_str(LEGACY_MERGE).unwrap();
-    let facts = &mut live.topics.topics[0].related;
-    let mut later = facts[0].clone();
-    later.entry_id = "e3-3".into();
-    facts[0].text = corrected.into();
-    facts.push(later);
-    merge::link_shared(&mut live.topics);
-    let split = split_off(&mut live, "e3-3");
-    undo_reopened(&mut live);
-    assert_eq!(texts(&live, "a"), ["No date yet", text]);
-    assert_eq!(texts(&live, "b"), [corrected, "Ben read 1923"]);
-    assert_eq!(texts(&live, &split), [text]);
-}
-
-#[test]
-fn superseded_undo_follows_entries_that_an_older_merge_folded() {
-    let text = "Założyli drukarnię w 1921 roku";
-    let start = || {
-        let (mut live, topic, entries) = converged();
-        live.topics.topics[0].related[1].quote = "1921 roku".into();
-        for fact in &mut live.topics.topics[0].related {
-            fact.superseded.clear();
-        }
-        let before = json!(live.topic(&topic).related);
+        let (mut live, topic, _) = converged();
         let target = party(&mut live);
-        live.fact(&target, 4, "1923", "Ben podaje rok 1923");
+        live.fact(
+            &target,
+            3,
+            "drukarnię w 1921",
+            "Założyli drukarnię w 1921 roku",
+        );
         merge::combine(&mut live.topics, &topic, &target).unwrap();
-        // The older merge kept one copy and recorded only the first entry.
-        let at = live.topics.topics.len() - 1;
-        live.topics.topics[at].related.truncate(2);
-        let merge = &mut live.topics.memory["merges"][0];
-        merge["facts"].as_array_mut().unwrap().truncate(1);
-        downgrade(&mut live);
-        merge::link_shared(&mut live.topics);
-        let copy = live.topic(&target).related[1].entry_id.clone();
-        assert_eq!(texts(&live, &target), ["Ben podaje rok 1923", text]);
-        (live, topic, target, copy, before, entries)
-    };
-    // Plain Undo returns both entries with their own evidence.
-    let (mut live, topic, target, _, before, _) = start();
-    undo_reopened(&mut live);
-    assert_eq!(json!(live.topic(&topic).related), before);
-    assert_eq!(texts(&live, &target), ["Ben podaje rok 1923"]);
-
-    // A split takes the copy from both.
-    let (mut live, topic, target, copy, ..) = start();
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":target,
-        "new_title":"Druk","move_entry_ids":[copy]}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    let split = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
-    undo_reopened(&mut live);
-    assert!(texts(&live, &topic).is_empty());
-    assert_eq!(texts(&live, &target), ["Ben podaje rok 1923"]);
-    assert_eq!(texts(&live, &split), [text]);
-
-    // A correction reaches both, each with its own evidence.
-    let (mut live, topic, target, copy, _, entries) = start();
-    let reply = live.board(json!([{"op":"add_fact","topic_id":target,
-        "replaces_entry_id":copy,"kind":"observation","text":"Założono w 1922 roku",
-        "turn_id":4,"quote":"1923 roku"}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    undo_reopened(&mut live);
-    let fixed = json!(["Założono w 1922 roku", 4, "1923 roku"]);
-    assert_eq!(
-        readings(live.topic(&topic)),
-        json!([
-            [fixed, [[text, 3, "drukarnię w 1921"]]],
-            [fixed, [[text, 3, "1921 roku"]]]
-        ])
-    );
-    let facts = &live.topic(&topic).related;
-    assert_eq!(
-        [&facts[0].entry_id, &facts[1].entry_id],
-        [&entries[0], &entries[1]]
-    );
-    assert_eq!(texts(&live, &target), ["Ben podaje rok 1923"]);
+        let mut last = target.clone();
+        if chained {
+            let reply = live.board(json!([{"op":"create_topic","title":"Druk"}]));
+            last = reply["results"][0]["topic_id"].as_str().unwrap().into();
+            merge::combine(&mut live.topics, &target, &last).unwrap();
+        }
+        assert_eq!(
+            readings(live.topic(&last)),
+            json!([[same, [date]], [same, [object]]])
+        );
+    }
 }
 
 /// Four captions that correct one number.
@@ -6522,11 +5814,12 @@ fn superseded_readings_keep_their_order_after_a_split_and_a_merge() {
     for cited in [true, false] {
         let (mut live, [a, c]) = numbers();
         let entry = count(&mut live, &a, &[1, 2, 3]);
-        live.fact(&a, 1, "pomp", "Mowa o pompach");
-        let reply = live.board(json!([{"op":"split_topic","source_topic_id":a,
-            "new_title":"B","move_entry_ids":[entry]}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        let b = reply["results"][0]["topic_id"].as_str().unwrap().to_owned();
+        let other = live.fact(&a, 1, "pomp", "Mowa o pompach");
+        let [b, _] = split(
+            &mut live,
+            &a,
+            [("B", json!([entry])), ("Pompy", json!([other]))],
+        );
         let fields = &live.topic(&b).fields;
         let turns = fields["timeline"].as_array().unwrap().iter();
         assert_eq!(turns.map(|v| &v["turn_id"]).collect::<Vec<_>>(), [1, 2, 3]);
@@ -6541,9 +5834,7 @@ fn superseded_readings_keep_their_order_after_a_split_and_a_merge() {
         count(&mut live, &c, &[1, 3]);
         merge::combine(&mut live.topics, &c, &b).unwrap();
         assert_eq!(earlier(&live, &b), [1, 2]);
-        undo_reopened(&mut live);
-        assert_eq!(earlier(&live, &b), [1, 2]);
-        assert_eq!(earlier(&live, &c), [1]);
+        reopen(&mut live);
         // Without the last statement the one before it stands again.
         live.rows[2].edit_wording("Nie wiem".into());
         let entry = live.topic(&b).related[0].entry_id.clone();
@@ -6605,428 +5896,6 @@ fn superseded_order_does_not_depend_on_the_merge_direction() {
                 }
                 merge::combine(&mut live.topics, &c, &last).unwrap();
                 assert_eq!(earlier(&live, &last), expected, "{ours:?} {theirs:?}");
-                // Withdrawn before Undo, each topic keeps its own history.
-                live.rows[3].edit_wording("Nie wiem".into());
-                let entry = live.topic(&last).related[0].entry_id.clone();
-                let reply = live.board(json!([{"op":"revise_source","topic_id":last,
-                    "entry_id":entry,"turn_id":4,"quote":"Nie wiem","retract":true}]));
-                assert_eq!(statuses(&reply), ["ok"], "{reply}");
-                assert_eq!(texts(&live, &last), ["30 pomp"]);
-                for _ in 0..1 + usize::from(chained) {
-                    undo_reopened(&mut live);
-                }
-                for (id, turns) in [(&a, ours), (&c, theirs)] {
-                    let fact = &live.topic(id).related[0];
-                    let mut left = earlier(&live, id);
-                    left.push(fact.turn_id);
-                    assert_eq!(left, turns[..turns.len() - 1]);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn superseded_readings_keep_their_citations_on_undo() {
-    let cited = |live: &Live, id: &str| {
-        let rows = live.topic(id).fields["timeline"].as_array().unwrap();
-        let turns = rows.iter().map(|v| v["turn_id"].as_u64().unwrap());
-        turns.collect::<Vec<_>>()
-    };
-    let (mut live, [a, b]) = numbers();
-    count(&mut live, &a, &[1]);
-    let own = live.fact(&b, 2, "pomp", "Mowa o pompach");
-    let last = party(&mut live);
-    merge::combine(&mut live.topics, &a, &b).unwrap();
-    merge::combine(&mut live.topics, &b, &last).unwrap();
-    // Corrections arrive while the topics are merged. One of them cites a
-    // caption that the other topic brought along.
-    let entry = |live: &Live, text: &str| {
-        let mut facts = live.topic(&last).related.iter();
-        facts.find(|h| h.text == text).unwrap().entry_id.clone()
-    };
-    for (old, text, turn, quote) in [
-        ("10 pomp", "20 pomp", 2, "Dwadzieścia"),
-        ("20 pomp", "40 pomp", 4, "Czterdzieści"),
-        ("Mowa o pompach", "Mowa o dziesięciu", 1, "Dziesięć"),
-    ] {
-        let entry = entry(&live, old);
-        let reply = live.board(
-            json!([{"op":"add_fact","topic_id":last,"kind":"observation",
-            "text":text,"turn_id":turn,"quote":quote,"replaces_entry_id":entry}]),
-        );
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    }
-    for _ in 0..2 {
-        undo_reopened(&mut live);
-    }
-    assert_eq!(earlier(&live, &a), [1, 2]);
-    assert_eq!(cited(&live, &a), [1, 2, 4]);
-    assert_eq!(live.topic(&b).related[0].entry_id, own);
-    assert!(cited(&live, &b).contains(&1));
-    // A later merge can place every reading.
-    let c = party(&mut live);
-    count(&mut live, &c, &[3, 4]);
-    merge::combine(&mut live.topics, &a, &c).unwrap();
-    assert_eq!(earlier(&live, &c), [1, 2, 3]);
-}
-
-#[test]
-fn superseded_undo_keeps_older_revisions_with_their_topic() {
-    // A caption of B lists its replaced wording the way older versions did.
-    // The corrected fact of A can be in either topic of the merge.
-    for into_b in [true, false] {
-        let (mut live, [a, b]) = numbers();
-        count(&mut live, &a, &[1]);
-        live.fact(&b, 2, "Dwadzieścia", "Tyle pomp zamówiono");
-        let at = live.topics.topics.iter().position(|t| t.title == "C");
-        let rows = live.topics.topics[at.unwrap()].fields.get_mut("timeline");
-        rows.unwrap()[0]["revisions"] = json!(["Zamówienie B"]);
-        let before = live.topic(&b).fields["timeline"].clone();
-        let (from, to) = if into_b { (&a, &b) } else { (&b, &a) };
-        merge::combine(&mut live.topics, from, to).unwrap();
-        let mut facts = live.topic(to).related.iter();
-        let entry = facts.find(|h| h.text == "10 pomp").unwrap();
-        let reply = live.board(json!([{"op":"add_fact","topic_id":to,"kind":"observation",
-            "text":"20 pomp","turn_id":2,"quote":"Dwadzieścia",
-            "replaces_entry_id":entry.entry_id}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        undo_reopened(&mut live);
-        let rows = live.topic(&a).fields["timeline"].as_array().unwrap();
-        let sources = rows.iter().map(|v| json!([v["turn_id"], v["quote"]]));
-        assert_eq!(
-            sources.collect::<Vec<_>>(),
-            [json!([1, "Dziesięć"]), json!([2, "Dwadzieścia"])]
-        );
-        assert!(rows.iter().all(|v| v["revisions"].is_null()), "{rows:?}");
-        assert_eq!(rows[1]["index"], before[0]["index"]);
-        assert_eq!(live.topic(&b).fields["timeline"], before);
-    }
-}
-
-#[test]
-fn superseded_undo_follows_a_citation_with_a_new_quote() {
-    // Both topics cite one caption, each with wording an older version listed.
-    // After an edit, the fact of `moved` gets a new quote while merged.
-    let (long, short) = ("Dwadzieścia pomp", "pomp");
-    for moved_cites_long in [true, false] {
-        for moved_is_source in [true, false] {
-            // An older version can have saved the merge only, or the new quote too.
-            for (chained, older, late) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (true, true, false),
-                (false, true, true),
-                (true, true, true),
-            ] {
-                let (mut live, [moved, other]) = numbers();
-                let (quote, other_quote, edited, new) = if moved_cites_long {
-                    // The new quote matches the one of the other topic.
-                    (long, short, "20 pomp", "pomp")
-                } else {
-                    (short, long, "Dwadzieścia", "Dwadzieścia")
-                };
-                live.fact(&moved, 2, quote, "Zamówiono pompy");
-                live.fact(&other, 2, other_quote, "Tyle sztuk jest w magazynie");
-                for topic in &mut live.topics.topics {
-                    let name = json!([topic.title]);
-                    topic.fields.get_mut("timeline").unwrap()[0]["revisions"] = name;
-                }
-                let before = [&moved, &other].map(|id| live.topic(id).fields["timeline"].clone());
-                let (from, to) = if moved_is_source {
-                    (&moved, &other)
-                } else {
-                    (&other, &moved)
-                };
-                merge::combine(&mut live.topics, from, to).unwrap();
-                let mut last = to.clone();
-                if chained {
-                    last = party(&mut live);
-                    merge::combine(&mut live.topics, to, &last).unwrap();
-                }
-                if older && !late {
-                    downgrade(&mut live);
-                    merge::link_shared(&mut live.topics);
-                }
-                live.rows[1].edit_wording(edited.into());
-                let mut facts = live.topic(&last).related.iter();
-                let entry = facts.find(|h| h.text == "Zamówiono pompy").unwrap();
-                let entry = entry.entry_id.clone();
-                let reply = live.board(json!([{"op":"revise_source","topic_id":last,
-                    "entry_id":entry,"turn_id":2,"quote":new,"reanchor":true}]));
-                assert_eq!(statuses(&reply), ["ok"], "{reply}");
-                if late {
-                    downgrade(&mut live);
-                }
-                for _ in 0..1 + usize::from(chained) {
-                    undo_reopened(&mut live);
-                }
-                let case = (moved_cites_long, moved_is_source, chained, older, late);
-                let mut expected = before.clone();
-                expected[0][0]["quote"] = json!(new);
-                for (id, rows) in [&moved, &other].into_iter().zip(expected) {
-                    assert_eq!(live.topic(id).fields["timeline"], rows, "{case:?}");
-                }
-                assert_eq!(live.topic(&moved).related[0].quote, new);
-            }
-        }
-    }
-}
-
-#[test]
-fn superseded_merge_links_stay_out_of_a_split_topic() {
-    let (mut live, [a, b]) = numbers();
-    let entry = live.fact(&a, 1, "Dziesięć", "10 pomp");
-    live.fact(&b, 2, "Dwadzieścia", "20 pomp");
-    merge::combine(&mut live.topics, &a, &b).unwrap();
-    let mut facts = live.topic(&b).related.iter();
-    let moved = facts
-        .find(|h| h.text == "10 pomp")
-        .unwrap()
-        .entry_id
-        .clone();
-    assert_ne!(moved, entry);
-    let reply = live.board(json!([{"op":"split_topic","source_topic_id":b,
-        "new_title":"Nowy","move_entry_ids":[moved]}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-    let split = reply["results"][0]["topic_id"].as_str().unwrap();
-    let rows = live.topic(split).fields["timeline"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["quote"], "Dziesięć");
-    assert!(rows[0]["merged_from"].is_null());
-}
-
-/// Topics A and B that cite one caption in different words, each with wording
-/// an older version listed on its row.
-fn listed() -> (Live, [String; 2]) {
-    let (mut live, ids) = numbers();
-    live.fact(&ids[0], 2, "Dwadzieścia pomp", "Fakt A");
-    live.fact(&ids[1], 2, "pomp", "Fakt B");
-    for (topic, name) in live.topics.topics.iter_mut().zip(["A", "B"]) {
-        topic.fields.get_mut("timeline").unwrap()[0]["revisions"] = json!([name]);
-    }
-    (live, ids)
-}
-
-fn entry_of(live: &Live, topic: &str, text: &str) -> String {
-    let mut facts = live.topic(topic).related.iter();
-    facts.find(|h| h.text == text).unwrap().entry_id.clone()
-}
-
-fn requote(live: &mut Live, topic: &str, text: &str, caption: &str, quote: &str) {
-    live.rows[1].edit_wording(caption.into());
-    let entry = entry_of(live, topic, text);
-    let reply = live.board(json!([{"op":"revise_source","topic_id":topic,
-        "entry_id":entry,"turn_id":2,"quote":quote,"reanchor":true}]));
-    assert_eq!(statuses(&reply), ["ok"], "{reply}");
-}
-
-/// The quote and the older wording of each timeline row.
-fn listings(live: &Live, topic: &str) -> Value {
-    let rows = live.topic(topic).fields["timeline"].as_array().unwrap();
-    rows.iter()
-        .map(|v| json!([v["quote"], v["revisions"]]))
-        .collect()
-}
-
-#[test]
-fn superseded_undo_tells_older_rows_apart_after_both_quotes_changed() {
-    for a_is_source in [true, false] {
-        let (mut live, [a, b]) = listed();
-        let (from, to) = if a_is_source { (&a, &b) } else { (&b, &a) };
-        merge::combine(&mut live.topics, from, to).unwrap();
-        // A now cites the words that B cited before.
-        requote(&mut live, to, "Fakt B", "Dwadzieścia", "Dwadzieścia");
-        requote(&mut live, to, "Fakt A", "20 pomp", "pomp");
-        downgrade(&mut live);
-        undo_reopened(&mut live);
-        assert_eq!(listings(&live, &a), json!([["pomp", ["A"]]]));
-        assert_eq!(listings(&live, &b), json!([["Dwadzieścia", ["B"]]]));
-    }
-    // The older version replaced B's fact and listed its wording.
-    let (mut live, [a, b]) = listed();
-    merge::combine(&mut live.topics, &b, &a).unwrap();
-    let entry = entry_of(&live, &a, "Fakt B");
-    live.board(
-        json!([{"op":"add_fact","topic_id":a,"replaces_entry_id":entry,
-        "kind":"observation","text":"Nowy fakt B","turn_id":2,"quote":"Dwadzieścia"}]),
-    );
-    let at = live.topics.topics.iter().position(|t| t.title == "A");
-    let rows = live.topics.topics[at.unwrap()].fields.get_mut("timeline");
-    for row in rows.unwrap().as_array_mut().unwrap() {
-        if row["quote"] == "pomp" {
-            row["revisions"] = json!(["B", "Fakt B"]);
-        }
-    }
-    downgrade(&mut live);
-    undo_reopened(&mut live);
-    let rows = listings(&live, &a);
-    assert!(!rows.to_string().contains("\"B\""), "{rows}");
-    assert_eq!(rows[0], json!(["Dwadzieścia pomp", ["A"]]));
-    assert_eq!(
-        listings(&live, &b),
-        json!([["pomp", ["B"]], ["Dwadzieścia", null]])
-    );
-}
-
-/// An older version joined rows of the last source that cite the same words.
-fn join_rows(live: &mut Live) {
-    let merge = live.topics.memory["merges"].as_array_mut().unwrap();
-    let evidence = &mut merge.last_mut().unwrap()["evidence"];
-    let topic = live
-        .topics
-        .topics
-        .iter_mut()
-        .find(|t| t.title == "Historia");
-    let timeline = topic.unwrap().fields.get_mut("timeline").unwrap();
-    for rows in [evidence, timeline] {
-        let rows = rows.as_array_mut().unwrap();
-        rows.dedup_by(|b, a| a["turn_id"] == b["turn_id"] && a["quote"] == b["quote"]);
-        assert_eq!(rows.len(), 1);
-    }
-}
-
-#[test]
-fn superseded_split_takes_the_row_of_its_own_topic() {
-    let cases = (0..24).map(|n| (n % 2 == 0, n / 2 % 2 == 0, n / 4 % 2, n / 8));
-    for (into_a, older, moved, chain) in cases {
-        let moved = ["A", "B"][moved];
-        let (mut live, [a, b]) = listed();
-        let (from, to) = if into_a { (&b, &a) } else { (&a, &b) };
-        merge::combine(&mut live.topics, from, to).unwrap();
-        // Both facts cite the same words, before or after a second merge.
-        let mut last = to.clone();
-        if chain == 1 {
-            requote(&mut live, to, "Fakt A", "20 pomp", "pomp");
-        }
-        if chain > 0 {
-            last = party(&mut live);
-            merge::combine(&mut live.topics, to, &last).unwrap();
-        }
-        if chain != 1 {
-            requote(&mut live, &last, "Fakt A", "20 pomp", "pomp");
-        }
-        if older {
-            if chain == 1 {
-                join_rows(&mut live);
-            }
-            downgrade(&mut live);
-            merge::link_shared(&mut live.topics);
-        }
-        let entry = entry_of(&live, &last, &format!("Fakt {moved}"));
-        let reply = live.board(json!([{"op":"split_topic","source_topic_id":last,
-            "new_title":"Nowy","move_entry_ids":[entry]}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
-        let split = reply["results"][0]["topic_id"].as_str().unwrap();
-        for _ in 0..1 + chain.min(1) {
-            undo_reopened(&mut live);
-        }
-        let case = format!("{moved} {into_a} {older} {chain}");
-        assert_eq!(listings(&live, split), json!([["pomp", [moved]]]), "{case}");
-        for (id, name) in [(&a, "A"), (&b, "B")] {
-            let rows = listings(&live, id);
-            assert_eq!(rows.as_array().unwrap().len(), 1, "{case}");
-            assert_eq!(rows[0][1], json!([name]), "{case}");
-        }
-    }
-    // One row serves both topics. Each fact takes its own older wording.
-    for moved in ["A", "B"] {
-        let (mut live, ids) = numbers();
-        for (id, name) in ids.iter().zip(["A", "B"]) {
-            live.fact(id, 2, "pomp", &format!("Fakt {name}"));
-            let at = live.topics.topics.iter().position(|t| t.related.len() == 1);
-            let topic = &mut live.topics.topics[at.unwrap() + usize::from(name == "B")];
-            topic.fields.get_mut("timeline").unwrap()[0]["revisions"] = json!([name]);
-        }
-        merge::combine(&mut live.topics, &ids[1], &ids[0]).unwrap();
-        let entry = entry_of(&live, &ids[0], &format!("Fakt {moved}"));
-        let reply = live.board(json!([{"op":"split_topic","source_topic_id":ids[0],
-            "new_title":"Nowy","move_entry_ids":[entry]}]));
-        let split = reply["results"][0]["topic_id"].as_str().unwrap();
-        assert_eq!(listings(&live, split), json!([["pomp", [moved]]]));
-    }
-}
-
-#[test]
-fn superseded_undo_of_an_older_merge_keeps_the_rows_of_the_destination() {
-    let listed_by = [
-        // The wording of a retracted source says nothing about this row.
-        (json!(["A"]), Value::Null),
-        // Both topics listed the same wording at first.
-        (json!(["X", "A"]), json!(["X"])),
-        (json!(["X"]), json!(["X"])),
-    ];
-    for (ours, theirs) in listed_by {
-        for corrected in [false, true] {
-            let (mut live, [a, b]) = listed();
-            for (topic, listed) in live.topics.topics.iter_mut().zip([&ours, &theirs]) {
-                topic.fields.get_mut("timeline").unwrap()[0]["revisions"] = listed.clone();
-            }
-            merge::combine(&mut live.topics, &b, &a).unwrap();
-            live.rows[1].edit_wording("Dwadzieścia".into());
-            let entry = entry_of(&live, &a, "Fakt B");
-            let reply = live.board(json!([{"op":"revise_source","topic_id":a,"entry_id":entry,
-                "turn_id":2,"quote":"Dwadzieścia","retract":true}]));
-            assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            requote(&mut live, &a, "Fakt A", "20 pomp", "pomp");
-            let mut expected = json!([["pomp", ours]]);
-            if corrected && ours != theirs {
-                // The older version listed the replaced wording of A's fact.
-                let entry = entry_of(&live, &a, "Fakt A");
-                live.board(
-                    json!([{"op":"add_fact","topic_id":a,"replaces_entry_id":entry,
-                    "kind":"observation","text":"Nowy","turn_id":3,"quote":"Trzydzieści"}]),
-                );
-                let topic = live.topics.topics.iter_mut().find(|t| t.title == "A");
-                let rows = topic.unwrap().fields.get_mut("timeline").unwrap();
-                let listed = rows[0]["revisions"].as_array_mut().unwrap();
-                listed.push(json!("Fakt A"));
-                expected = json!([["pomp", listed], ["Trzydzieści", null]]);
-            }
-            downgrade(&mut live);
-            undo_reopened(&mut live);
-            assert_eq!(listings(&live, &a), expected, "{ours} {theirs}");
-            assert_eq!(listings(&live, &b), json!([["pomp", theirs]]));
-            assert!(texts(&live, &b).is_empty());
-        }
-    }
-}
-
-#[test]
-fn superseded_split_finds_a_row_that_two_merged_topics_share() {
-    for nested in [false, true] {
-        for moved in ["A", "B", "C"] {
-            let (mut live, [a, b]) = listed();
-            let c = party(&mut live);
-            live.fact(&c, 2, "pomp", "Fakt C");
-            let topic = live.topics.topics.last_mut().unwrap();
-            topic.fields.get_mut("timeline").unwrap()[0]["revisions"] = json!(["C"]);
-            // B and C cite the same words, so a merge joins their rows.
-            let merges = if nested {
-                [(&c, &b), (&b, &a)]
-            } else {
-                [(&b, &a), (&c, &a)]
-            };
-            for (from, to) in merges {
-                merge::combine(&mut live.topics, from, to).unwrap();
-            }
-            requote(&mut live, &a, "Fakt A", "20 pomp", "pomp");
-            reopen(&mut live);
-            let entry = entry_of(&live, &a, &format!("Fakt {moved}"));
-            let reply = live.board(json!([{"op":"split_topic","source_topic_id":a,
-                "new_title":"Nowy","move_entry_ids":[entry]}]));
-            assert_eq!(statuses(&reply), ["ok"], "{reply}");
-            let split = reply["results"][0]["topic_id"].as_str().unwrap();
-            for _ in 0..2 {
-                undo_reopened(&mut live);
-            }
-            let case = format!("{moved} {nested}");
-            assert_eq!(listings(&live, split), json!([["pomp", [moved]]]), "{case}");
-            for (id, name) in [(&a, "A"), (&b, "B"), (&c, "C")] {
-                let rows = listings(&live, id);
-                assert_eq!(rows.as_array().unwrap().len(), 1, "{case}");
-                assert_eq!(rows[0][1], json!([name]), "{case}");
             }
         }
     }

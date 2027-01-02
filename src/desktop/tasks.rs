@@ -189,7 +189,7 @@ pub(super) fn apply(
 }
 
 /// A linked action is completed exactly while its question has an answer. This
-/// follows the board, so a withdrawal, merge, split or undo needs no bookkeeping.
+/// follows the board, so a withdrawal, merge or split needs no bookkeeping.
 /// Only an answer given after the action was recorded can be what it waited for.
 /// Results set by the user or proven by other speech stay as they are.
 pub(super) fn sync_follow_ups(board: &mut store::MeetingTopics) {

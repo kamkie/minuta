@@ -767,23 +767,11 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Value {
-        let current = self
-            .orientation()
-            .is_some_and(|delta| delta["state"]["board_rev"] == args["base_rev"]);
         let mut results = Vec::new();
         for op in args["ops"].as_array().into_iter().flatten() {
             let text = op["text"].as_str().unwrap_or_default().trim();
             let action = match op["op"].as_str() {
                 Some("dismiss_hints") => VoiceAction::DismissHints,
-                Some("undo_merge") if current => VoiceAction::UndoMerge,
-                Some("undo_merge") => {
-                    let message = tr(
-                        "The topics have changed. Repeat the command.",
-                        "Tematy się zmieniły. Powtórz polecenie.",
-                    );
-                    results.push(json!({"status":"stale","message":message}));
-                    continue;
-                }
                 Some("add_task") if !text.is_empty() => VoiceAction::AddAction,
                 Some("add_personal_note") if !text.is_empty() => VoiceAction::Note,
                 _ => {
@@ -1100,7 +1088,6 @@ fn command_result(answer: Option<String>, receipts: &Value) -> String {
                         Some("dismiss_hints") => tr("Hints dismissed", "Ukryto podpowiedzi"),
                         Some("add_task") => tr("Action added", "Dodano zadanie"),
                         Some("add_personal_note") => tr("Note added", "Dodano notatkę"),
-                        Some("undo_merge") => tr("Merge undone", "Cofnięto połączenie"),
                         _ => label,
                     }
                     .into(),

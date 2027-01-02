@@ -6889,7 +6889,7 @@ fn private_command_actions_run_once_and_topic_ask_cannot_mutate(cx: &mut gpui_ki
         server.answer("setup",&update(fields),100).await;
         let private=server.begin("commands").await;
         assert_eq!(p["outputSchema"],private["outputSchema"]);
-        let ops=json!([{"op":"undo_merge"},{"op":"dismiss_hints"},{"op":"add_personal_note","text":"My private note"},{"op":"add_task","text":"Book a van"}]);
+        let ops=json!([{"op":"dismiss_hints"},{"op":"add_personal_note","text":"My private note"},{"op":"add_task","text":"Book a van"}]);
         server.answer("commands",&update(json!({"command_ops":ops,"answer":"Ready."})),200).await;
         let ask=server.begin("ask").await;
         assert!(message(&ask).starts_with("### Private question"));
@@ -6912,7 +6912,7 @@ fn private_command_actions_run_once_and_topic_ask_cannot_mutate(cx: &mut gpui_ki
         v.dispatch_voice(
             3500,
             Destination::Command,
-            "Undo the merge, clear hints, add a note and a task.".into(),
+            "Clear hints, add a note and a task.".into(),
             v.voice_target(cx),
             w,
             cx,
@@ -6922,7 +6922,7 @@ fn private_command_actions_run_once_and_topic_ask_cannot_mutate(cx: &mut gpui_ki
     f.until(cx, idle);
     act(&f, cx, |v, w, cx| {
         let result = &v.session.command_feedback.as_ref().unwrap().1;
-        assert_eq!(v.topics.topics.len(), 2, "{result}");
+        assert_eq!(v.topics.topics.len(), 1, "{result}");
         assert!(v.hints.iter().all(|h| h.hidden), "{result}");
         assert_eq!(v.action_count(), 1, "{result}");
         assert!(v.get("manual", cx).ends_with("My private note"), "{result}");

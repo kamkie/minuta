@@ -63,15 +63,21 @@ fn board() -> Value {
         "board_rev",
         json!({
             "op":choice(json!(["create_topic","update_topic","split_topic","merge_topics","add_fact","open_question","update_question","revise_source"]),
-                "create_topic: title. update_topic: topic_id and title, status or summary. split_topic: source_topic_id, new_title, move_entry_ids. merge_topics: source_topic_ids, target_topic_id. add_fact: topic_id, kind, text, turn_id, quote. open_question: topic_id, text, intent, turn_ids. update_question: question_id, state, and for any state except open answer_turn_id with answer_quote. revise_source: after a caption correction, name topic_id, turn_id, an exact quote from the corrected visible caption and either question_id or entry_id. Set reanchor=true for a still valid item, text to replace its wording, or retract=true to remove it."),
+                "create_topic: title. update_topic: topic_id and title, status or summary. split_topic: source_topic_id and topics, the new topics that replace it. merge_topics: source_topic_ids, target_topic_id. Splits and merges are permanent. add_fact: topic_id, kind, text, turn_id, quote. open_question: topic_id, text, intent, turn_ids. update_question: question_id, state, and for any state except open answer_turn_id with answer_quote. revise_source: after a caption correction, name topic_id, turn_id, an exact quote from the corrected visible caption and either question_id or entry_id. Set reanchor=true for a still valid item, text to replace its wording, or retract=true to remove it."),
             "topic_id":text("Existing topic ID."),
             "title":text("Descriptive subject title, up to 180 characters."),
             "summary":text("Current account of the topic, up to 600 characters. Rewrite it when an answer arrives or a fact is replaced. Empty removes it."),
             "status":choice(json!(["open","covered","deferred"]), "Topic status. Settle its open questions before closing it."),
-            "source_topic_id":text("Topic to split."),
-            "new_title":text("Title of the topic split off."),
-            "new_summary":text("Summary of the topic split off."),
-            "move_entry_ids":list("string", "entry_id values to move. Accepts question_id values too."),
+            "source_topic_id":text("Topic to split. It is removed once its items are in the new topics, and its title is free again."),
+            "topics":{"type":"array","minItems":2,
+                "description":"New topics that replace the source topic. List the one that continues its main subject first. Together they take every fact and every question of the source topic, including settled questions, each exactly once.",
+                "items":{"type":"object","properties":{
+                    "title":text("Descriptive subject title, up to 180 characters."),
+                    "summary":{"anyOf":[text("Current account of this new topic, up to 600 characters."),{"type":"null"}]},
+                    "entry_ids":{"type":"array","minItems":1,"items":{"type":"string"},
+                        "description":"entry_id and question_id values that move to this topic. If an ID is missing, the result names it and changes nothing."},
+                    "ref":{"anyOf":[text("Your short name for this new topic, such as new-1."),{"type":"null"}]}},
+                    "required":["title","summary","entry_ids","ref"],"additionalProperties":false}},
             "source_topic_ids":list("string", "Topics that disappear into the target."),
             "target_topic_id":text("Topic that keeps its ID."),
             "combined_title":text("New title for the merged topic."),
@@ -263,7 +269,7 @@ pub(in crate::desktop) fn update() -> Value {
         "board_ops":list(&board(), &|p| vec![
             operation(p, "create_topic", &["title"], &["summary","ref"]),
             operation(p, "update_topic", &["topic_id"], &["title","status","summary"]),
-            operation(p, "split_topic", &["source_topic_id","new_title","move_entry_ids"], &["new_summary","ref"]),
+            operation(p, "split_topic", &["source_topic_id","topics"], &[]),
             operation(p, "merge_topics", &["source_topic_ids","target_topic_id"], &["combined_title"]),
             operation(p, "add_fact", &["topic_id","kind","text","turn_id","quote"], &["replaces_entry_id","owner","deadline","follow_up_question_id","ref"]),
             operation(p, "open_question", &["topic_id","text","intent","turn_ids"], &["known","gaps","ref"]),
@@ -287,7 +293,6 @@ pub(in crate::desktop) fn update() -> Value {
         "command_ops":{"type":"array","maxItems":super::MAX_OPS,"description":"Explicit private commands only. Otherwise empty.",
             "items":{"anyOf":[
                 operation(&Value::Null,"dismiss_hints",&[],&[]),
-                operation(&Value::Null,"undo_merge",&[],&[]),
                 operation(&json!({"text":text("Personal task requested by the user.")}),"add_task",&["text"],&[]),
                 operation(&json!({"text":text("Text to append to My notes.")}),"add_personal_note",&["text"],&[])
             ]}}

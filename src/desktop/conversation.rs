@@ -413,7 +413,15 @@ fn update_question(
         }
     }
     if let Some(i) = existing {
+        // The board also lists the question. Both keep one wording.
+        let (text, now) = (item.questions[i].text.clone(), q.text.clone());
         item.questions[i] = q;
+        if !item.questions.iter().any(|q| q.text == text) {
+            let entries = item.related.iter_mut();
+            for h in entries.filter(|h| h.kind == Kind::Question && h.text == text) {
+                h.text.clone_from(&now);
+            }
+        }
     } else {
         item.questions.push(q);
     }
@@ -459,23 +467,25 @@ pub(super) fn revise_source(
                 }
             }
         }
-        if let Some(history) = item
-            .fields
-            .get_mut("timeline")
-            .and_then(Value::as_array_mut)
-        {
-            history.retain_mut(|v| {
-                if !matches(v) {
-                    return true;
-                }
+    }
+    if let Some(Value::Array(history)) = item.fields.get_mut("timeline") {
+        if shared {
+            // The old words still support another item. This one needs a row
+            // of its own, or a split would leave it without evidence.
+            if let Some(quote) = replacement {
+                super::merge::cite(history, evidence(turn, quote));
+            }
+        } else {
+            let (revised, kept) = std::mem::take(history).into_iter().partition(matches);
+            *history = kept;
+            for mut row in Vec::<Value>::into_iter(revised) {
                 if let Some(quote) = replacement {
-                    v["quote"] = json!(quote);
-                    true
-                } else {
-                    false
+                    row["quote"] = json!(quote);
+                    super::merge::cite(history, row);
                 }
-            });
+            }
         }
+        history.sort_by_key(|v| v["index"].as_u64());
     }
     sync_questions(item);
 }
@@ -788,7 +798,7 @@ pub(super) fn merge(
             if !revised_key.is_empty()
                 && explicit.is_some_and(|id| {
                     item.fields.get("id").is_some_and(|v| *v == id)
-                        && !super::merge::reserved(memory, id)
+                        && !super::merge::combined(memory, id)
                 })
                 && old.is_some_and(|prior| {
                     prior.title == item.title

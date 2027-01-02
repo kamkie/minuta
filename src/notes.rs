@@ -423,7 +423,7 @@ Use check=audio for suspect insertions and omissions. Check whether a first-pers
                 "Classify this one muted microphone turn in any language. Use topic operations for clear commands to Minuta. Use ask only for a clear question directed to Minuta, hint for an explicit request for a suggestion, note for explicit dictation, add_action for an explicit personal task or reminder, add_topic for an explicit request to track a topic. For text preserve the original question, note or topic in the original language, including numbers. Ignore side conversations, incomplete or ambiguous speech, quoted commands and unrelated actions. For hint or ignore text may be empty."
             };
             format!(
-                "{input_kind} Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. For undo_merge use an empty list. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. For other actions return an empty topic_ids list. For merge_topics put the requested new title in text, or compose one concise combined title covering the named topics in their language. Use the first named existing topic as destination when the requested title is new. Use empty text for other topic operations."
+                "{input_kind} Use context.topics as the available topic IDs and titles. Execute consolidation with merge_topics and put the destination ID first in topic_ids, then all source IDs. When no direction is given keep the first named topic. Use cover_topic, defer_topic or reopen_topic with one matching ID for an explicit status change. Resolve spoken names by meaning, including transcription errors. For other actions return an empty topic_ids list. For merge_topics put the requested new title in text, or compose one concise combined title covering the named topics in their language. Use the first named existing topic as destination when the requested title is new. Use empty text for other topic operations."
             )
         }
         "memory" => {
@@ -657,7 +657,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         instructions.push_str("\nMatch the subject of the latest question. A question about app controls can have a different topic from the previous exchange. For an existing topic append a separate final line <!--minuta-topic:ID--> with its exact id. For a request to merge two identifiable topics, offer a preview via Review merge and end with <!--minuta-topic:SOURCE|DESTINATION--> using their exact distinct ids. The user applies the merge and keeps the destination name, evidence, tasks and private threads. When the direction is unclear ask which topic to keep.");
     }
     if mode == "ask" {
-        instructions.push_str("\nMinuta controls: Reply to this answer sets the parent for a private follow-up. Include in meeting note toggles selection for the meeting note, separately from editable My notes. Topics offers Merge into and Undo merge. Reinterpret this turn from audio opens a preview in the speaker menu.");
+        instructions.push_str("\nMinuta controls: Reply to this answer sets the parent for a private follow-up. Include in meeting note toggles selection for the meeting note, separately from editable My notes. Topics offers Merge into. Reinterpret this turn from audio opens a preview in the speaker menu.");
     }
     if mode == "ask" && !prompt.trim().is_empty() {
         instructions.push('\n');
@@ -816,13 +816,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         if prompt == "explicit" {
             actions.push("dismiss_hints");
         }
-        actions.extend([
-            "merge_topics",
-            "undo_merge",
-            "cover_topic",
-            "defer_topic",
-            "reopen_topic",
-        ]);
+        actions.extend(["merge_topics", "cover_topic", "defer_topic", "reopen_topic"]);
         let mut schema = json!({"type":"object","properties":{"action":{"type":"string","enum":actions},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false});
         schema["properties"]["topic_ids"] = json!({"type":"array","items":{"type":"string"}});
         schema["required"] = json!(["action", "text", "topic_ids"]);
@@ -1910,12 +1904,45 @@ mod tests {
                     "add_action",
                     "ignore",
                     "merge_topics",
-                    "undo_merge",
                     "cover_topic",
                     "defer_topic",
                     "reopen_topic"
                 ])
             );
+        }
+    }
+    #[test]
+    fn no_prompt_offers_to_undo_a_merge() {
+        let mut prompts = vec![
+            include_str!("quality/astra_agent.rs").to_owned(),
+            include_str!("quality/astra_delta.rs").to_owned(),
+            include_str!("quality/board_patch.txt").to_owned(),
+            include_str!("desktop/agent_tools/spec.rs").to_owned(),
+            include_str!("../docs/MEETING_TOOLS.md").to_owned(),
+        ];
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            for (mode, prompt) in [
+                ("ask", ""),
+                ("memory", ""),
+                ("hint", ""),
+                ("voice", ""),
+                ("voice", "explicit"),
+            ] {
+                let body =
+                    request_body(model, mode, prompt, "", "Test", "Kiedy?", &Extra::default());
+                prompts.push(body.unwrap().to_string());
+            }
+        }
+        for prompt in prompts {
+            let prompt = prompt.to_lowercase();
+            for old in [
+                "undo_merge",
+                "undo merge",
+                "undo a merge",
+                "undo the last topic merge",
+            ] {
+                assert!(!prompt.contains(old), "{old}");
+            }
         }
     }
     #[test]

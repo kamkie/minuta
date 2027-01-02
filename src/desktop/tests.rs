@@ -2760,7 +2760,7 @@ fn citation_history_sample(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>)
 }
 
 #[gpui_kit::test]
-fn superseded_shared_facts_of_an_older_merge_are_linked_on_opening(cx: &mut TestAppContext) {
+fn a_meeting_with_an_undo_journal_opens_without_it(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, false);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
@@ -2773,9 +2773,11 @@ fn superseded_shared_facts_of_an_older_merge_are_linked_on_opening(cx: &mut Test
     });
     f.until(cx, |v| v.busy.is_none() && v.id.as_deref() == Some(ID));
     f.run(cx, |entity, _, cx| {
-        let shared = &entity.read(cx).topics.memory["merges"][0]["shared"];
-        assert_eq!(shared[0][0], 1);
-        assert_eq!(shared[0][1]["entry_id"], "e3-0");
+        let v = entity.read(cx);
+        assert!(v.topic_error.is_none());
+        assert_eq!(v.topics.topics[0].related.len(), 3);
+        assert!(v.topics.memory["merges"].is_null());
+        assert_eq!(super::merge::canonical(&v.topics, "a"), "b");
     });
 }
 
@@ -5890,16 +5892,11 @@ fn voice_merge_names_both_subjects_and_resolves_only_matching_hints(cx: &mut Tes
         assert!(v.hints.last().unwrap().hidden);
         assert!(v.topics.memory["pins"].as_array().unwrap().iter().all(|p|p["intent"]!="combine"));
         assert_ne!(v.topics.memory["history"][0]["state"],"addressed");
-        v.execute_voice(Intent::parse(r#"{"action":"undo_merge","topic_ids":[],"text":""}"#).unwrap(),w,cx).unwrap();
-        assert_eq!(v.topics.memory["history"][i]["state"],"live");
-        assert!(!v.hints.last().unwrap().hidden);
-        assert!(v.hints.last().unwrap().pinned);
-        assert!(v.topics.topics.iter().any(|t|t.title=="Budget review"));
     }));
 }
 
 #[gpui_kit::test]
-fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppContext) {
+fn explicit_topic_commands_commit_atomically(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
         entity.update(cx, |v, cx| {
@@ -5938,25 +5935,17 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
                     .len(),
                 1
             );
-            for _ in 0..2 {
-                v.execute_voice(
-                    Intent::parse(r#"{"action":"undo_merge","topic_ids":[],"text":""}"#).unwrap(),
-                    w,
-                    cx,
-                )
-                .unwrap();
-            }
-            assert_eq!(v.hints[0].topic, "cost");
-            assert_eq!(v.topics.topics.len(), 3);
-            assert_eq!(v.command_topics(), topics);
-            assert!(super::merge::alias(&v.topics.memory,"budget review").is_none());
+            // Earlier builds accepted this command.
+            assert!(
+                Intent::parse(r#"{"action":"undo_merge","topic_ids":[],"text":""}"#).is_err()
+            );
             for (command, state) in [
                 ("cover_topic", "covered"),
                 ("defer_topic", "deferred"),
                 ("reopen_topic", "open"),
             ] {
                 let intent = Intent::parse(
-                    &serde_json::json!({"action":command,"topic_ids":["cost"],"text":""})
+                    &serde_json::json!({"action":command,"topic_ids":["budget"],"text":""})
                         .to_string(),
                 )
                 .unwrap();
@@ -5964,7 +5953,7 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
                 assert!(
                     v.command_topics()
                         .iter()
-                        .any(|t| t["id"] == "cost" && t["status"] == state)
+                        .any(|t| t["id"] == "budget" && t["status"] == state)
                 );
             }
         })
@@ -5972,7 +5961,39 @@ fn explicit_topic_commands_commit_atomically_and_can_be_undone(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn review_merge_preserves_links_through_save_and_undo(cx: &mut TestAppContext) {
+fn a_split_never_takes_the_id_of_a_removed_topic(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let mut live = super::agent_tools::tests::Live::new("[00:01] Ada · Rice and fish");
+            let fact = |id: &str, text: &str, quote: &str| json!({"kind":"observation",
+                "entry_id":id,"text":text,"turn_id":1,"quote":quote});
+            v.topics = serde_json::from_value(json!({"topics":[
+                {"id":"item-1","title":"Food","status":"open","automatic_title":true,
+                    "related":[fact("e1-0", "Rice", "Rice"), fact("e1-1", "Fish", "fish")]},
+                {"id":"item-2","title":"Venue","status":"open"}]}))
+            .unwrap();
+            v.click(A::DeleteTopic(1), w, cx);
+            live.topics = v.topics.clone();
+            let base = live.header()["board_rev"].clone();
+            let reply = live.call("board_apply", json!({"base_rev":base,"ops":[
+                {"op":"split_topic","source_topic_id":"item-1","topics":[
+                    {"title":"Rice","entry_ids":["e1-0"]},{"title":"Fish","entry_ids":["e1-1"]}]}]}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            v.topics = live.topics;
+            v.click(A::UndoTopic, w, cx);
+            let ids = v.topics.topics.iter().map(super::board::topic_key);
+            let ids = ids.collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(v.topics.topics.len(), 3);
+            assert_eq!(ids.len(), 3, "{ids:?}");
+            assert!(ids.contains("item-2"));
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn review_merge_preserves_links_through_save(cx: &mut TestAppContext) {
     use serde_json::json;
     let f = Fixture::new(cx, true);
     f.run(cx, |entity, w, cx| {
@@ -5994,10 +6015,10 @@ fn review_merge_preserves_links_through_save_and_undo(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         w.click("ApplyMerge", cx);
-        entity.update(cx, |v, cx| {
+        entity.update(cx, |v, _| {
             assert_eq!(v.topics.topics.len(), 2, "{}", v.message);
             assert_eq!(v.hints[0].topic, "budget");
-            let mut saved = crate::store::topics(&v.backend.root.join(ID)).unwrap();
+            let saved = crate::store::topics(&v.backend.root.join(ID)).unwrap();
             assert_eq!(super::merge::canonical(&saved, "cost"), "budget");
             assert_eq!(
                 super::merge::alias(&saved.memory, "cloud costs").as_deref(),
@@ -6007,16 +6028,10 @@ fn review_merge_preserves_links_through_save_and_undo(cx: &mut TestAppContext) {
                 saved.topics[1].fields["timeline"].as_array().unwrap().len(),
                 3
             );
-            saved.topics[1]
-                .fields
-                .insert("summary".into(), json!("Updated later."));
-            v.topics = saved;
-            v.click(A::UndoMerge, w, cx);
-            assert_eq!(v.topics.topics.len(), 3);
-            assert_eq!(v.topics.topics[2].fields["summary"], "Updated later.");
-            assert_eq!(v.hints[0].topic, "cost");
-            assert_eq!(super::merge::canonical(&v.topics, "cost"), "cost");
+            assert!(!json!(saved).to_string().contains("\"merges\""));
+            // A private thread keeps its original ID and follows the topic.
             assert_eq!(v.questions[0].topic_id.as_deref(), Some("cost"));
+            assert_eq!(super::merge::successor(&v.topics, "cost"), "budget");
         })
     });
 }
