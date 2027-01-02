@@ -10,15 +10,53 @@ permissions:
   contents: read
 
 jobs:
-  windows:
-    name: Windows x64
+  # Pull requests test the dev profile, which compiles in a fraction of the time and adds overflow
+  # checks. Pushes and release tags also test the optimized build. These are separate jobs because
+  # the result of a matrix can hide a cancelled leg from the Windows x64 check.
+  test-dev:
+    name: Windows tests / dev
     runs-on: windows-latest
+    env:
+      PROFILE: dev
+      # The workspace drive is faster than the system drive for unpacking crates.
+      CARGO_HOME: D:\cargo
+    steps: &test-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: rustup default stable
+      - run: cargo fmt --all --check
+      - run: python -I -B tests/speakers.py
+      - run: python -I -B tests/cohere.py
+      - run: python -I -B tests/test_bilingual.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Rust tests
+        run: |
+          New-Item -ItemType Directory -Force _scratch
+          cargo test --locked --profile $env:PROFILE
+
+  test-release:
+    name: Windows tests / release
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    env:
+      PROFILE: release
+      CARGO_HOME: D:\cargo
+    steps: *test-steps
+
+  build:
+    name: Windows lint and release build
+    runs-on: windows-latest
+    env:
+      CARGO_HOME: D:\cargo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install stable --profile minimal --component clippy
       - run: rustup default stable
       - name: Check version
         run: |
@@ -28,18 +66,8 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
             throw "Expected tag v$version, got $env:GITHUB_REF_NAME"
           }
-      - run: cargo fmt --all --check
-      - run: python -I -B tests/speakers.py
-      - run: python -I -B tests/cohere.py
-      - run: python -I -B tests/test_bilingual.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked --release --all-targets -- -D warnings
-      - name: Rust tests
-        run: |
-          New-Item -ItemType Directory -Force _scratch
-          cargo test --locked --release
       - name: Build and checksum
         id: build
         run: |
@@ -59,6 +87,25 @@ jobs:
             dist/${{ steps.build.outputs.exe }}.sha256
           if-no-files-found: error
 
+  windows:
+    # The branch rules require this name. Every Windows job must pass. Only pull requests may skip
+    # the release tests.
+    name: Windows x64
+    needs: [build, test-dev, test-release]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "build=$BUILD test-dev=$TEST_DEV test-release=$TEST_RELEASE event=$EVENT"
+          test "$BUILD" = success
+          test "$TEST_DEV" = success
+          test "$TEST_RELEASE" = success || test "$EVENT $TEST_RELEASE" = "pull_request skipped"
+        env:
+          EVENT: ${{ github.event_name }}
+          BUILD: ${{ needs.build.result }}
+          TEST_DEV: ${{ needs.test-dev.result }}
+          TEST_RELEASE: ${{ needs.test-release.result }}
+
   codeql:
     name: CodeQL / ${{ matrix.language }}
     runs-on: ubuntu-latest
@@ -77,6 +124,20 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
+          # CodeQL's own self-checks. They count internal inconsistencies, report no alerts and
+          # took several minutes per run.
+          config: |
+            query-filters:
+              - exclude:
+                  id:
+                    - rust/diagnostics/ast-consistency-counts
+                    - rust/diagnostics/cfg-consistency-counts
+                    - rust/diagnostics/data-flow-consistency-counts
+                    - rust/diagnostics/ssa-consistency-counts
+                    - rust/diagnostics/type-inference-consistency-counts
+                    - rust/summary/nodes-at-type-path-length-limit
+                    - rust/summary/reduced-summary-statistics
+                    - rust/summary/summary-statistics
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
 
   release:

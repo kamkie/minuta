@@ -20,6 +20,6 @@ After Stop, Astra Live and Astra Agent must produce three Markdown layers in ord
 
 Describe the user-visible change and how you tested it. For UI changes, show the affected view with sample meeting content. Include regression coverage for any behavior that changes. Commit changes to Cargo.lock with dependency updates.
 
-The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and release tags. It checks formatting and Clippy, runs the native tests on Windows, and scans Rust and Actions with CodeQL. The Windows job uploads the EXE and checksum as the `windows-x64` artifact. [Dependabot](.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and release tags. Parallel jobs check formatting and run the native tests on Windows, run Clippy and build the release EXE, and scan Rust and Actions with CodeQL. The required `Windows x64` check passes when every Windows job does. The build job uploads the EXE and checksum as the `windows-x64` artifact. [Dependabot](.github/dependabot.yml) checks Cargo and GitHub Actions weekly.
 
 Maintainers can find [release instructions](docs/DEVELOPMENT.md#publish-a-release) in the developer guide.
