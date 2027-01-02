@@ -459,6 +459,77 @@ fn delta_note_patches_sections_without_touching_the_rest() {
 }
 
 #[test]
+fn same_reply_citations_preserve_original_answers_in_live_and_agent() {
+    use crate::desktop::assistant::{MemoryContext, merge_memory};
+
+    let text = "[00:01] Ada · Who?\n[00:02] Ben · no, no, Ben brings the rice on Fridey. Łuka orders 15 trays and 20 cups.";
+    let fix = |heard: &str, likely: &str| {
+        json!({"op":"correct","turn_id":2,"heard":heard,"likely":likely,
+            "reason":"Audio","confidence":0.99})
+    };
+    let name = fix("Ben", "Benjamin");
+    let date = fix("Fridey", "Friday");
+    for (edits, quote, expected) in [
+        (json!([name]), "Ben", Some("Ben")),
+        (json!([fix("Łuka", "Łukasz")]), "Łuka", Some("Łuka")),
+        (json!([fix("15", "150")]), "15", Some("15")),
+        (json!([name]), "no", Some("no")),
+        (
+            json!([name, date]),
+            "brings the rice",
+            Some("brings the rice"),
+        ),
+        (
+            json!([date, name]),
+            "Benjamin brings the rice",
+            Some("Ben brings the rice"),
+        ),
+        (json!([name, date]), "on Friday", Some("on Fridey")),
+        (json!([fix("15", "20")]), "20", None),
+        (json!([fix("15", "150")]), "50 trays", None),
+    ] {
+        let mut agent = Live::new(text);
+        let opened = agent.board(json!([
+            {"op":"create_topic","title":"Food","ref":"food"},
+            {"op":"open_question","topic_id":"food","text":"Who?","intent":"owner","turn_ids":[1]}
+        ]));
+        let topic = &opened["results"][0]["topic_id"];
+        let question = &opened["results"][1]["question_id"];
+        let mut live = agent.topics.clone();
+        let reply = json!({"phase":"discussion","corrections":edits,"changes":[
+            {"id":topic,"intent":"owner","state":"answered","known":"Confirmed","turn_id":2,"quote":quote}
+        ]});
+        merge_memory(
+            &mut live,
+            text,
+            &agent.rows,
+            &reply.to_string(),
+            1..2,
+            MemoryContext {
+                live: None,
+                active: &[],
+                before: &agent.topics.topics,
+                notes: Some(""),
+            },
+        )
+        .unwrap();
+        let base = agent.rev("transcript_rev");
+        let patch = agent.call(spec::TRANSCRIPT, json!({"base_rev":base,"ops":edits}));
+        assert_eq!(patch["status"], "ok", "{patch}");
+        let result = agent.board(json!([{"op":"update_question","question_id":question,
+            "state":"answered","known":"Confirmed","answer_turn_id":2,"answer_quote":quote}]));
+        for (path, board) in [("Live", live), ("Agent", agent.topics)] {
+            let answer = &board.topics[0].questions[0].answer;
+            assert_eq!(
+                answer.as_ref().and_then(|a| a["quote"].as_str()),
+                expected,
+                "{path}: {reply} {result}"
+            );
+        }
+    }
+}
+
+#[test]
 fn delta_transcript_corrections_can_be_refined_but_never_override_people() {
     let text = "[00:01] Ada · We cook with Wasabi and soja souce today\n\
 [00:03] Ada · My own words\n[00:05] Ja (muted) · Secret souce\n[00:07] Ada · Repaired souce";

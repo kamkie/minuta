@@ -1682,6 +1682,124 @@ fn agent_applies_nothing_from_a_reply_outside_the_schema(cx: &mut gpui_kit::Test
 }
 
 #[gpui_kit::test]
+fn same_reply_citations_survive_reload_and_undo(cx: &mut gpui_kit::TestAppContext) {
+    use crate::desktop::{citations::Citations, conversation};
+    use crate::quality::{Action, Archive};
+
+    let (Recording { f, dir, context }, agent) = record(cx, AgentAudio::Off);
+    act(&f, cx, |v, _, _| {
+        v.topics.memory =
+            json!({"history":[{"state":"live","kind":"ask","text":"Who brings the rice?"}]});
+    });
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("live").await;
+        let reply = update(json!({
+            "board_ops":[
+                {"op":"create_topic","title":"Food","summary":null,"ref":"food"},
+                {"op":"open_question","topic_id":"food","text":"Who brings the rice?","intent":"rice",
+                    "turn_ids":[2],"known":null,"gaps":null,"ref":"who"},
+                {"op":"update_question","question_id":"who","state":"answered","known":null,"gaps":null,
+                    "answer":"Benjamin","answer_turn_id":3,"answer_quote":"Benjamin brings the rice","speaker_independent":null}
+            ],
+            "hint_ops":[{"op":"resolve","hint_id":"h-1","turn_id":3,"quote":"Benjamin brings the rice","resolution":"answered"}],
+            "transcript_ops":[
+                {"op":"correct","turn_id":3,"heard":"Ben","likely":"Benjamin",
+                    "reason":"Name","confidence":0.99,"vocabulary":null},
+                {"op":"correct","turn_id":3,"heard":"Friday","likely":"Saturday",
+                    "reason":"Date","confidence":0.99,"vocabulary":null}
+            ]
+        }));
+        server.answer("live", &reply, 100).await;
+        while server.receive().await.is_some() {}
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+
+    let check = |expected: &str| {
+        let doc = store::document(&dir).unwrap();
+        let mut board = store::topics(&dir).unwrap();
+        conversation::reconcile_turns(&mut board, &doc.transcript, &doc.turns);
+        let question = &board.topics[0].questions[0];
+        assert_eq!(question.state, store::AnswerState::Answered);
+        assert_eq!(question.known, "Benjamin");
+        let sources = Citations::new(&doc.turns);
+        for proof in [
+            question.answer.as_ref().unwrap(),
+            &board.memory["history"][0]["resolution"],
+        ] {
+            assert_eq!(proof["turn_id"], 3);
+            assert_eq!(proof["quote"], "Ben brings the rice");
+            assert_eq!(sources.resolution(proof), Some((expected.into(), Some(2))));
+        }
+        doc.transcript
+    };
+    let text = check("Benjamin brings the rice");
+    assert!(text.ends_with("on Saturday"));
+    let mut archive = Archive::load(&dir, &text, 40_000, "en").unwrap();
+    let before = archive.clone();
+    archive.edit(Action::Undo).unwrap();
+    archive.commit(&dir, &before, &text).unwrap();
+    assert_eq!(check("Ben brings the rice"), TALK);
+}
+
+#[gpui_kit::test]
+fn same_reply_citations_revise_the_source_as_seen_before_another_edit(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (Recording { f, context, .. }, agent) = record(cx, AgentAudio::Off);
+    let mut server = attach(&f, &agent, context.path());
+    let script = f.rt.spawn(async move {
+        server.persist().await;
+        server.begin("first").await;
+        let first = update(json!({
+            "board_ops":[
+                {"op":"create_topic","title":"Food","summary":null,"ref":"food"},
+                {"op":"add_fact","topic_id":"food","kind":"decision","text":"Salmon ordered","turn_id":1,
+                    "quote":"salmn","replaces_entry_id":null,"owner":null,"deadline":null}
+            ],
+            "transcript_ops":everything()["transcript_ops"]
+        }));
+        server.answer("first", &first, 100).await;
+        let next = server.begin("next").await;
+        let fact = &state(&next)["last_results"]["board_ops"][1];
+        let reply = update(json!({
+            "board_ops":[{"op":"revise_source","topic_id":fact["topic_id"],"turn_id":1,
+                "quote":"salmon","entry_id":fact["entry_id"],"question_id":null,
+                "text":null,"reanchor":true,"retract":false}],
+            "hint_ops":[{"op":"resolve","hint_id":"h-1","turn_id":1,"quote":"40 trays","resolution":"answered"}],
+            "transcript_ops":[{"op":"correct","turn_id":1,"heard":"salmon","likely":"tuna",
+                "reason":"Audio","confidence":0.99,"vocabulary":null}]
+        }));
+        server.answer("next", &reply, 200).await;
+        while server.receive().await.is_some() {}
+    });
+    spin(&f);
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, cx| {
+        v.topics.memory["history"] = json!([{"state":"live","kind":"ask","text":"How many?"}]);
+        say(v, LATER, 40_000, cx);
+    });
+    update_now(&f, cx);
+    f.until(cx, idle);
+    act(&f, cx, |v, _, _| {
+        assert!(v.turns[0].visible().ends_with("tuna"));
+        assert_eq!(v.topics.topics[0].related[0].quote, "salmon");
+        assert_eq!(
+            v.topics.memory["history"][0]["resolution"]["quote"],
+            "40 trays"
+        );
+    });
+    end(&f, cx, agent);
+    f.rt.block_on(script).unwrap();
+}
+
+#[gpui_kit::test]
 fn agent_text_thread_cannot_edit_captions_next_to_the_audio_lane(
     cx: &mut gpui_kit::TestAppContext,
 ) {

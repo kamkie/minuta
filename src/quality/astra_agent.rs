@@ -1753,9 +1753,10 @@ impl Agent {
         state: &mut State,
         turn: &str,
         update: &Value,
-        base: &Value,
+        delta: &Value,
         command: bool,
     ) -> Result<Versions, notes::Failure> {
+        let base = &delta["state"];
         self.watch.doing(Some(Activity::Applying));
         let separate = state.settings["capabilities"]["audio"] == "separate";
         let connection = state
@@ -1768,15 +1769,29 @@ impl Agent {
         let thread = connection.thread.clone();
         let mut results = Map::new();
         let mut own = Versions::new();
-        // Hints may name topics of the board operations, so those come first.
-        // Quotes refer to the captions as sent, so corrections come last.
-        for (field, tool, revision) in [
+        let mut calls = [
             ("command_ops", "private_command", "board_rev"),
             ("board_ops", "board_apply", "board_rev"),
             ("hint_ops", "hint", "hint_rev"),
             ("note_ops", "note_patch", "note_rev"),
             ("transcript_ops", "transcript_patch", "transcript_rev"),
-        ] {
+        ];
+        // A physical caption keeps its raw evidence through a wording edit.
+        // Source revisions, joined captions and speaker changes still need
+        // the original snapshot.
+        let ops = |field: &str| update[field].as_array().into_iter().flatten();
+        let cited = |id: &Value| ops("transcript_ops").any(|edit| edit["turn_id"] == *id);
+        if ops("transcript_ops").all(|edit| edit["op"] == "correct")
+            && (ops("board_ops").any(|op| cited(&op["answer_turn_id"]))
+                || ops("hint_ops").any(|op| cited(&op["turn_id"])))
+            && !ops("board_ops").any(|op| op["op"] == "revise_source" && cited(&op["turn_id"]))
+            && !spoken(delta.get("document"))
+                .iter()
+                .any(|row| row["resegmented"] == true && cited(&row["turn_id"]))
+        {
+            calls.rotate_right(1);
+        }
+        for (field, tool, revision) in calls {
             let mut ops = update[field].as_array().cloned().unwrap_or_default();
             if ops.is_empty() || (separate || command) && field == "transcript_ops" {
                 continue;
@@ -2176,8 +2191,7 @@ impl Agent {
             if spoken_command && heard.is_none() {
                 return Err(silent());
             }
-            self.apply(&mut state, &turn, &update, &delta["state"], true)
-                .await?;
+            self.apply(&mut state, &turn, &update, &delta, true).await?;
             if renewed {
                 // A verified thread alone cannot resolve a stalled model.
                 // Keep the scheduled process restart until a reply applies.
@@ -2440,13 +2454,7 @@ impl Agent {
             Ok((ended, charge)) => {
                 state.seeded = true;
                 let accepted = self
-                    .accept(
-                        &mut state,
-                        ended,
-                        &delta["state"],
-                        "memory",
-                        charge.as_ref(),
-                    )
+                    .accept(&mut state, ended, delta, "memory", charge.as_ref())
                     .await;
                 (accepted, charge)
             }
@@ -2588,7 +2596,7 @@ impl Agent {
         &self,
         state: &mut State,
         ended: Ended,
-        base: &Value,
+        delta: &Value,
         mode: &'static str,
         charge: Option<&Charge>,
     ) -> Result<bool, notes::Failure> {
@@ -2620,7 +2628,7 @@ impl Agent {
         };
         let collect = parsed.as_ref().is_some_and(|v| v["collect"] == true);
         let applied = match parsed {
-            Some(update) => self.apply(state, &turn, &update, base, false).await,
+            Some(update) => self.apply(state, &turn, &update, delta, false).await,
             None => {
                 #[cfg(test)]
                 self.shared.record(
@@ -2843,7 +2851,7 @@ impl Agent {
             .await?;
         state.check_compaction();
         if !self
-            .accept(state, ended, &delta["state"], "final", charge.as_ref())
+            .accept(state, ended, delta, "final", charge.as_ref())
             .await?
         {
             self.bill("final", charge.as_ref());

@@ -240,6 +240,8 @@ pub(super) struct Engine {
     // Names from the last board call, valid within its turn.
     refs: board::Refs,
     refs_turn: (String, String),
+    // Only the current reply's successful edits can supply new answer quotes.
+    corrected: BTreeMap<u64, String>,
     // Caption versions the agent has already received.
     delivered: BTreeMap<u64, u64>,
     /// This call comes from the separate audio lane, so the board agent has to
@@ -444,6 +446,7 @@ impl Engine {
         let turn = (call.thread_id.clone(), call.turn_id.clone());
         if !self.separate_editor && self.refs_turn != turn {
             self.refs = Default::default();
+            self.corrected.clear();
             self.refs_turn = turn;
         }
         // An isolated thread calls the same tools without a namespace.
@@ -533,6 +536,18 @@ impl Engine {
         json!({"status":status,"new_rev":rev,"results":results})
     }
 
+    fn anchor_answer(&self, m: &Meeting, op: &mut Value, id: &str, key: &str) {
+        if let Some(turn) = op[id].as_u64()
+            && let Some(text) = self.corrected.get(&turn)
+            && let Some(row) = m
+                .rows
+                .iter()
+                .find(|r| r.turn_id == turn && r.visible() == text)
+        {
+            super::citations::anchor_answer(row, &mut op[key]);
+        }
+    }
+
     fn board_apply(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
         let turns = turns(m.transcript, m.rows, 0);
         let mut current = m.topics.clone();
@@ -541,6 +556,7 @@ impl Engine {
         let mut refs = board::Refs::default();
         let results = self.batch(args, self.board.rev, |engine, base, mut op: Value| {
             refs.resolve(&mut op)?;
+            engine.anchor_answer(m, &mut op, "answer_turn_id", "answer_quote");
             let name = op["ref"].as_str().map(str::to_owned);
             if let Some(name) = &name {
                 refs.reserve(name, &current)?;
@@ -673,6 +689,11 @@ impl Engine {
             .map(|(new, _)| new.clone())
             .collect();
         if !out.transcript_changes.is_empty() {
+            if !self.separate_editor {
+                for row in &out.transcript_changes {
+                    self.corrected.insert(row.turn_id, row.visible().to_owned());
+                }
+            }
             let lines = rows
                 .iter()
                 .zip(m.rows)
@@ -712,6 +733,7 @@ impl Engine {
     pub fn preview(&mut self, m: &mut Meeting, prefix: &Value) {
         self.observe(m);
         self.refs = Default::default();
+        self.corrected.clear();
         let base = &prefix["base"];
         if base["board_rev"] != self.board.rev || base["hint_rev"] != self.hints.rev {
             return;
@@ -736,6 +758,7 @@ impl Engine {
     fn hint(&mut self, m: &mut Meeting, args: &Value, out: &mut Outcome) -> Value {
         let results = self.batch(args, self.hints.rev, |engine, base, mut op: Value| {
             engine.refs.resolve(&mut op)?;
+            engine.anchor_answer(m, &mut op, "turn_id", "quote");
             let op = cues::HintOp::deserialize(op)
                 .map_err(|e| Reject::invalid("invalid_params", e.to_string()))?;
             cues::apply(m, &engine.hints, base, op, false)

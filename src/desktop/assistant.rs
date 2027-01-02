@@ -82,6 +82,8 @@ pub(super) fn agent_turns(text: &str, rows: &[TranscriptTurn]) -> Vec<Value> {
     for (turn, row) in document.iter_mut().zip(rows) {
         if row.private_audio {
             *turn = json!({"hidden":true,"turn_id":row.turn_id,"index":turn["index"]});
+        } else if row.resegment.is_some() {
+            turn["resegmented"] = json!(true);
         }
     }
     document
@@ -335,6 +337,29 @@ fn merge_targeted(
         restrict_to_batch("corrections");
         restrict_to_batch("discoveries");
     }
+    let first = if context
+        .live
+        .is_some_and(|v| v.session.drafts.listener.is_some())
+    {
+        new.start.saturating_sub(12)
+    } else {
+        crate::notes::correction_start(new.start)
+    };
+    let recent = first..new.end;
+    let mut corrections = conversation::corrections(&data, &rows[recent.clone()]);
+    let mut anchor = |field: &str| {
+        if let Some(entries) = data.get_mut(field).and_then(Value::as_array_mut) {
+            for entry in entries {
+                if (field == "addressed" || entry["state"].is_string() && entry["state"] != "open")
+                    && let Some(row) = corrections.iter().find(|r| entry["turn_id"] == r.turn_id)
+                {
+                    super::citations::anchor_answer(row, &mut entry["quote"]);
+                }
+            }
+        }
+    };
+    anchor("addressed");
+    anchor("changes");
     let addressed = addressed_hints(&data, context.active, rows, new.clone());
     // Resolve the original cue on the staged board before merging its successor.
     if let Some(live) = context.live {
@@ -350,18 +375,8 @@ fn merge_targeted(
         context.notes,
     )
     .ok_or(bad)?;
-    let first = if context
-        .live
-        .is_some_and(|v| v.session.drafts.listener.is_some())
-    {
-        new.start.saturating_sub(12)
-    } else {
-        crate::notes::correction_start(new.start)
-    };
-    let recent = first..new.end;
     let mut audio_checks =
-        crate::quality::audio_checks(&data, turns.get(recent.clone()).unwrap_or_default());
-    let mut corrections = conversation::corrections(&data, &rows[recent]);
+        crate::quality::audio_checks(&data, turns.get(recent).unwrap_or_default());
     if new.len() == 1 || !targets.is_empty() {
         for i in new {
             if let Some(row) = rows.get(i)
@@ -6253,6 +6268,52 @@ mod tests {
         ] {
             assert_eq!(answers[0].valid(&[TranscriptTurn::new(1, words)]), valid);
             assert!(!answers[0].valid(&[TranscriptTurn::new(2, words)]));
+        }
+    }
+
+    #[test]
+    fn same_reply_citations_use_only_the_named_captions_complete_edit() {
+        let text = "[00:01] Ada · Order 15 trays and 20 cups.\n[00:02] Ben · Other order.";
+        let rows = TranscriptTurn::legacy(text);
+        let active = [(5, "How many?".into(), "count".into())];
+        for (replacement, id, quote, expected) in [
+            ("150", 1, "150 trays", Some("15 trays")),
+            ("150", 1, "Zamów 150 trays", Some("Order 15 trays")),
+            ("150", 1, "20 cups", Some("20 cups")),
+            ("150", 1, "15", Some("15")),
+            ("150", 1, "50 trays", None),
+            ("20", 1, "20", None),
+            ("20", 1, "20 trays", Some("15 trays")),
+            ("150", 1, "150 cups", None),
+            ("150", 2, "150 trays", None),
+        ] {
+            let reply = json!({"phase":"discussion","changes":[],
+                "corrections":[
+                    {"turn_id":1,"heard":"15","likely":replacement,"confidence":0.99,"reason":"Quantity"},
+                    {"turn_id":1,"heard":"Order","likely":"Zamów","confidence":0.99,"reason":"Wording"}
+                ],
+                "addressed":[{"index":0,"intent":"count","turn_id":id,"quote":quote,
+                    "reason":"Confirmed","resolution":"answered"}]
+            });
+            let update = merge_memory(
+                &mut store::MeetingTopics::default(),
+                text,
+                &rows,
+                &reply.to_string(),
+                0..2,
+                super::MemoryContext {
+                    live: None,
+                    active: &active,
+                    before: &[],
+                    notes: Some(""),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                update.addressed.first().map(|a| a.quote.as_str()),
+                expected,
+                "{reply}"
+            );
         }
     }
 
