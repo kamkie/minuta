@@ -167,7 +167,7 @@ struct Job {
 }
 
 impl Timeline {
-    fn frames(&self, start: u64, end: u64) -> Vec<i8> {
+    pub(crate) fn frames(&self, start: u64, end: u64) -> Vec<i8> {
         let base = start / 80;
         let mut frames = vec![0; (end.div_ceil(80) - base) as usize];
         let i = self.spans.partition_point(|&(_, b, _)| b <= start);
@@ -183,6 +183,47 @@ impl Timeline {
             }
         }
         frames
+    }
+}
+
+// Reuse the lightweight timed-only protocol after the live aligner has drained.
+#[derive(Default)]
+pub(crate) struct TimedVotes(Option<Process>);
+
+impl TimedVotes {
+    pub(crate) async fn labels(
+        &mut self,
+        start: u64,
+        duration: u64,
+        frames: &[i8],
+        words: &[crate::cohere::Word],
+    ) -> io::Result<WordLabels> {
+        if self.0.is_none() {
+            let root = nemotron::timed_runtime().ok_or(io::ErrorKind::NotFound)?;
+            self.0 = Some(launch(&root, None).await?);
+        }
+        let process = self.0.as_mut().unwrap();
+        let request =
+            serde_json::json!({"duration":duration,"shift":start%80,"frames":frames,"words":words});
+        process
+            .input
+            .write_all(format!("{request}\n").as_bytes())
+            .await?;
+        let reply = process
+            .output
+            .next_line()
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let labels: WordLabels = serde_json::from_str(&reply)?;
+        if labels.len() != words.len()
+            || labels
+                .iter()
+                .zip(words)
+                .any(|(&(ms, id), word)| ms != word.1 || id > 8)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(labels)
     }
 }
 

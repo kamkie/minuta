@@ -83,6 +83,27 @@ class Boundary(unittest.TestCase):
 
 
 class Cleanup(unittest.TestCase):
+    def test_only_the_stop_request_accepts_long_audio_and_never_uses_smart_turn(self):
+        numpy, speech, turn = MagicMock(), MagicMock(), MagicMock()
+        samples = numpy.frombuffer.return_value.__getitem__.return_value
+        samples.astype.return_value.reshape.return_value.T = (1, 2, 3)
+        speech.run.return_value = Phrase("Tak.", "Yes!")
+        with patch.dict(sys.modules, {"numpy": numpy}):
+            answer = runpy.run_path(str(SOURCE))["answer"]
+        for seconds in (20, 25, 30):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                answer(io.BytesIO(bytes(48000 * seconds)), struct.pack("<IB", 24000 * seconds, 4),
+                       speech, turn)
+            self.assertEqual(speech.run.call_args.kwargs, {"timestamps": "word"})
+            self.assertEqual(json.loads(output.getvalue())["words"],
+                             [["Tak.", 0, 2900], ["Yes!", 3000, 5900]])
+        turn.run.assert_not_called()
+        for seconds, flags in [(9, 0), (25, 2), (25, 5), (19, 4), (31, 4)]:
+            with self.assertRaises(ValueError):
+                answer(io.BytesIO(), struct.pack("<IB", 24000 * seconds, flags), speech, turn)
+        self.assertEqual(speech.run.call_count, 3)
+
     def test_remote_final_timing_is_independent_of_turn_assessment(self):
         numpy, speech, turn = MagicMock(), MagicMock(), MagicMock()
         samples = numpy.frombuffer.return_value.__getitem__.return_value

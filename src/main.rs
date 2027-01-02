@@ -975,12 +975,15 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let path = dir.join(&audio_file);
         let compression = audio.is_ok().then(|| tokio::task::spawn_blocking(move || recording::compress(&path)));
         let streamed = worker.await;
-        if let Some(engine) = engine {
+        let settings = _settings.borrow().clone();
+        let opt_in = std::env::var("MINUTA_COHERE_SECOND_PASS");
+        let pilot = quality::second_pass::enabled(&settings, opt_in.as_deref().ok());
+        let mut engine = engine;
+        if !pilot && let Some(engine) = engine.take() {
             app.cohere.park(engine);
         }
         let transcript = live::finish_transcript(&feed, &dir).await;
         let c = std::mem::take(&mut *feed.lock().unwrap());
-        let settings=_settings.borrow().clone();
         let mut compression_error = None;
         let mut file = audio_file;
         if let Some(task) = compression {
@@ -1021,17 +1024,27 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         .into_iter()
         .flatten()
         .collect();
-        let mut billing = app.billing.lock().unwrap();
-        if let Some((_, report)) = billing.as_mut() {
-            report.audio(c.sent_ms);
-            if c.recognition.commits != [0, 0] {
-                report.recognition = Some(c.recognition.clone());
+        {
+            let mut billing = app.billing.lock().unwrap();
+            if let Some((_, report)) = billing.as_mut() {
+                report.audio(c.sent_ms);
+                if c.recognition.commits != [0, 0] {
+                    report.recognition = Some(c.recognition.clone());
+                }
+                errors.extend(report.save(&dir).err());
             }
-            errors.extend(report.save(&dir).err());
         }
         let ready=quality.is_ok();
-        errors.extend(quality.err());
         errors.extend(store::export(&dir).err());
+        if let Some(engine) = engine {
+            if errors.is_empty() && !c.private && !meeting.private_meeting && let Ok(archive) = &quality {
+                quality::second_pass::run(&dir, &c, archive, &engine).await;
+            } else if !c.private && !meeting.private_meeting {
+                diagnostics::speech(&dir, "cohere_second_pass_skipped", 1, c.offset_ms, false);
+            }
+            app.cohere.park(engine);
+        }
+        errors.extend(quality.err());
         let warning = (!errors.is_empty()).then(|| errors.join(" "));
         let last_computer=c.spans.iter().filter_map(|(&(_,src),&(end,_))|(src==1).then_some(end)).max();
         let speakers=ready && use_speakers && last_computer.is_some();

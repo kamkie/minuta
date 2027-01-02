@@ -158,6 +158,7 @@ struct Slot {
 // Bits in the fifth byte of the worker request, independent even at Stop.
 const ASSESS: u8 = 1;
 const REMOTE_FINAL: u8 = 2;
+const SECOND_PASS: u8 = 4;
 pub(crate) type Word = (String, u64, u64);
 
 #[derive(serde::Deserialize)]
@@ -365,6 +366,25 @@ impl Engine {
         let engine = Self::new(Arc::new(|| Box::pin(Worker::start())));
         engine.slot.lock().await.worker = Some(Worker::start().await?);
         Ok(engine)
+    }
+
+    // Stop owns the drained engine. Never restart it for optional work.
+    // Cancellation drops the child with its unfinished pipe, before parking.
+    pub(crate) async fn second_pass(&self, pcm: &[i16]) -> Result<Vec<Word>> {
+        let mut slot = self.slot.try_lock().map_err(|_| failed())?;
+        let mut worker = slot.worker.take().ok_or_else(failed)?;
+        let reply = worker.decode(pcm, SECOND_PASS).await?;
+        slot.worker = Some(worker);
+        if reply.words.is_empty()
+            || !reply
+                .words
+                .iter()
+                .map(|w| w.0.trim())
+                .eq(reply.text.split_whitespace())
+        {
+            return Err(failed());
+        }
+        Ok(reply.words)
     }
 
     async fn decode(&self, pcm: &[i16], flags: u8) -> Result<Reading> {

@@ -20,6 +20,7 @@ mod nemotron;
 mod turns;
 pub use nemotron::{VoiceTrack, WordLabels, align, enhanced, timed_available};
 pub use turns::Preload;
+pub(crate) use turns::TimedVotes;
 
 fn legacy() -> Option<PathBuf> {
     let path = crate::runtime_dir("pyannote")?;
@@ -55,6 +56,10 @@ pub(crate) fn reusable(c: &crate::live::Captions, end: u64) -> bool {
 }
 
 impl Timeline {
+    pub(crate) fn voice_offset(&self) -> u64 {
+        self.offset
+    }
+
     pub(crate) fn complete_through(&self, end: u64) -> bool {
         self.separate
             && self.status == Some("ready")

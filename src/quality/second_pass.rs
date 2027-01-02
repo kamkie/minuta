@@ -1,0 +1,283 @@
+//! Opt-in Stop pilot. Work on a copy of the saved audio index, after both
+//! producers and live corrections finish. Only Archive::commit publishes it.
+use super::*;
+use crate::{cohere, diagnostics, speakers, voices};
+use std::{ops::Range, time::Duration};
+
+const MIN_MS: u64 = 20_000;
+const MAX_MS: u64 = 30_000;
+const LIMIT: usize = 4;
+
+pub(crate) fn enabled(settings: &Settings, opt_in: Option<&str>) -> bool {
+    settings.model == cohere::ID
+        && settings.voices
+        && !settings.private_meeting
+        && opt_in == Some("1")
+}
+
+fn eligible(t: &Turn, c: &Captions, file: &str) -> bool {
+    let Some(row) = &t.layer else { return false };
+    if t.file != file
+        || t.offset != c.offset_ms
+        || t.start < t.offset
+        || t.start >= t.end
+        || !t.can_attribute()
+        || t.private_audio
+        || t.filtered.is_some()
+        || t.estimated
+        || t.repaired
+        || row.private_audio
+        || row.speaker_locked
+        || row.manual_edit.is_some()
+        || row.correction.is_some()
+        || row.visible() != row.raw_text
+        || row.visible() != t.text()
+        || !speakers::automatic_label(t.speaker())
+        || row.span
+            != Some(store::TurnSpan {
+                start: t.start,
+                end: t.end,
+                source: 1,
+            })
+    {
+        return false;
+    }
+    let (a, b) = (t.start - t.offset, t.end - t.offset);
+    c.can_revise_voice(a)
+        && c.remote_name(a).is_none()
+        && c.voices.complete_through(b)
+        && !c.mute.exclusions(a, b).iter().any(|&(x, y)| x < b && y > a)
+}
+
+// Keep cuts on the physical recording clock. Never span a missing, excluded,
+// interrupted or edited row. A short tail remains exactly as it was.
+fn windows(archive: &Archive, c: &Captions) -> Vec<Range<usize>> {
+    let turns = &archive.sheet.turns;
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < turns.len() && result.len() < LIMIT {
+        if !eligible(&turns[i], c, &archive.latest) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < turns.len()
+            && turns[i].start == turns[i - 1].end
+            && turns[i].end.saturating_sub(turns[start].start) <= MAX_MS
+            && eligible(&turns[i], c, &archive.latest)
+        {
+            i += 1;
+        }
+        if (MIN_MS..=MAX_MS).contains(&(turns[i - 1].end - turns[start].start)) {
+            result.push(start..i);
+        }
+    }
+    result
+}
+
+// Count exclusive 80 ms frames by midpoint, separately in every gap,
+// including the leading and trailing edges. Overlap (-1) is not evidence.
+fn uncovered(words: &[cohere::Word], frames: &[i8], shift: u64, duration: u64) -> bool {
+    let mut from = shift;
+    for (a, b) in words
+        .iter()
+        .map(|w| (w.1, w.2))
+        .chain([(duration, duration)])
+    {
+        let to = shift + a;
+        let mut speech = 0;
+        for i in from / 80..to.div_ceil(80) {
+            if (from..to).contains(&(i * 80 + 40)) && frames[i as usize] > 0 {
+                speech += 80;
+                if speech >= 1000 {
+                    return true;
+                }
+            }
+        }
+        from = shift + b;
+    }
+    false
+}
+
+fn sentence_end(text: &str) -> bool {
+    text.trim_end_matches(['"', '”', '»', ')', ']'])
+        .ends_with(['.', '?', '!', '…'])
+}
+
+// Preserve the physical IDs, raw quotes and recording spans behind each
+// presentation. A word straddling a cut belongs to the side with its midpoint.
+fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offset: u64) -> bool {
+    let origin = turns[0].start;
+    let mut at = 0;
+    let mut ranges = Vec::new();
+    for t in turns.iter() {
+        let start = at;
+        while at < words.len() && origin + (words[at].1 + words[at].2) / 2 < t.end {
+            at += 1;
+        }
+        if at == start {
+            return false;
+        }
+        ranges.push(start..at);
+    }
+    for (t, range) in turns.iter_mut().zip(ranges) {
+        let text = words[range.clone()]
+            .iter()
+            .map(|w| w.0.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if t.text() != text {
+            t.apply_repair(text.clone());
+        }
+        t.live_checked = false;
+        let mut parts = Vec::new();
+        let mut start = range.start;
+        for i in range.clone() {
+            if i + 1 == range.end || sentence_end(words[i].0.trim()) {
+                let mut sentence = words[start..=i]
+                    .iter()
+                    .map(|w| w.0.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if i + 1 != range.end {
+                    sentence.push(' ');
+                }
+                let votes = labels[start..=i]
+                    .iter()
+                    .map(|&(ms, id)| ((origin + ms).max(t.start), id))
+                    .collect();
+                parts.extend(dialogue::speaker_parts(&sentence, votes, offset));
+                start = i + 1;
+            }
+        }
+        let speaker = if parts.len() == 1 {
+            parts.pop().unwrap().speaker
+        } else {
+            "Rozmówcy".into()
+        };
+        t.line = t.format_line(&speaker, &text);
+        t.layer.as_mut().unwrap().dialogue = parts;
+    }
+    // Join forced cuts only for an unambiguous single speaker. The existing
+    // overlay maps words back to their contributing spans and supports Undo.
+    let mut i = 0;
+    while i < turns.len() {
+        let first = i;
+        i += 1;
+        while i < turns.len()
+            && speakers::number(turns[first].speaker()).is_some()
+            && turns[i].speaker() == turns[first].speaker()
+            && !sentence_end(turns[i - 1].text())
+        {
+            i += 1;
+        }
+        if i > first + 1 {
+            let group: Vec<_> = turns[first..i]
+                .iter()
+                .map(|t| t.layer.as_ref().unwrap().turn_id)
+                .collect();
+            let mut text = turns[first..i]
+                .iter()
+                .map(Turn::text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            for t in &mut turns[first..i] {
+                t.line = t.format_line(t.speaker(), &text);
+                t.layer.as_mut().unwrap().resegment = Some(store::Resegmentation {
+                    group: group.clone(),
+                    text: std::mem::take(&mut text),
+                });
+            }
+        }
+    }
+    true
+}
+
+async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
+    dir: &Path,
+    c: &Captions,
+    archive: &mut Archive,
+    mut decode: impl FnMut(Vec<i16>) -> F,
+) -> Result<usize> {
+    let mut votes = voices::TimedVotes::default();
+    let mut accepted = 0;
+    for range in windows(archive, c) {
+        let turns = &mut archive.sheet.turns[range];
+        let start = turns[0].start - c.offset_ms;
+        let end = turns.last().unwrap().end - c.offset_ms;
+        let duration = end - start;
+        let path = dir.join(&archive.latest);
+        let pcm =
+            tokio::task::spawn_blocking(move || recording::computer_clip(&path, start, duration))
+                .await
+                .map_err(|e| e.to_string())??;
+        let words = decode(pcm).await?;
+        if words.is_empty()
+            || words
+                .iter()
+                .any(|(s, a, b)| s.split_whitespace().count() != 1 || a >= b || *b > duration)
+            || words.windows(2).any(|p| p[0].2 > p[1].1)
+        {
+            return Err(cohere::failed());
+        }
+        let frames = c.voices.frames(start, end);
+        if !frames.iter().any(|&v| v > 0) || uncovered(&words, &frames, start % 80, duration) {
+            diagnostics::speech(dir, "cohere_second_pass_gap", 1, start, false);
+            continue;
+        }
+        let offset = c.voices.voice_offset();
+        let labels = if let Some(id) = c.voices.number(start, end) {
+            words.iter().map(|w| (w.1, (id - offset) as u8)).collect()
+        } else if c.voices.mixed(start, end).is_some() {
+            votes
+                .labels(start, duration, &frames, &words)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            continue;
+        };
+        if apply(turns, &words, &labels, offset) {
+            accepted += 1;
+        } else {
+            diagnostics::speech(dir, "cohere_second_pass_empty_row", 1, start, false);
+        }
+    }
+    Ok(accepted)
+}
+
+async fn reconcile<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
+    dir: &Path,
+    c: &Captions,
+    before: &Archive,
+    budget: Duration,
+    decode: impl FnMut(Vec<i16>) -> F,
+) -> Result<&'static str> {
+    let old = c.transcript();
+    let mut archive = before.clone();
+    let result = tokio::time::timeout(budget, stage(dir, c, &mut archive, decode)).await;
+    let Ok(result) = result else {
+        return Ok("cohere_second_pass_timeout");
+    };
+    if result? == 0 {
+        return Ok("cohere_second_pass_kept");
+    }
+    let current = store::document(dir)?;
+    if current.transcript != old || current.turns != c.turns() {
+        return Ok("cohere_second_pass_conflict");
+    }
+    archive.commit(dir, before, &old)?;
+    Ok("cohere_second_pass_applied")
+}
+
+pub(crate) async fn run(dir: &Path, c: &Captions, before: &Archive, engine: &cohere::Engine) {
+    let status = reconcile(dir, c, before, Duration::from_secs(15), |pcm| async move {
+        engine.second_pass(&pcm).await
+    })
+    .await
+    .unwrap_or("cohere_second_pass_failed");
+    diagnostics::speech(dir, status, 1, c.offset_ms, false);
+}
+
+#[cfg(test)]
+mod tests;

@@ -44,7 +44,9 @@ def answer(pipe, header, speech, turn, pool=None):
     """Read and decode one phrase. Its words and audio go away with this call."""
     count, flags = struct.unpack("<IB", header)
     assess, remote_final = flags & 1, flags & 2
-    if not 0 < count <= 8 * 24000:
+    second_pass = flags == 4
+    valid = 20 * 24000 <= count <= 30 * 24000 if second_pass else 0 < count <= 8 * 24000
+    if not valid or flags > 4:
         raise ValueError("Invalid sample count")
     pcm = np.frombuffer(pipe.read(count * 2), dtype="<i2", count=count)
     a, b, c = pcm[:count // 3 * 3].astype(np.int32).reshape(-1, 3).T
@@ -54,7 +56,7 @@ def answer(pipe, header, speech, turn, pool=None):
         audio = np.pad(audio, (0, 16000 - len(audio)))
     # Full windows already need timing for sentence carry on either input.
     full = count == 8 * 24000
-    timed = full or remote_final
+    timed = full or remote_final or second_pass
     # On Vulkan, overlap the independent Smart Turn session with the timed
     # decode. Full windows need that session for sentence gaps first.
     pending = None

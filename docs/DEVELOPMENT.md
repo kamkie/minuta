@@ -104,6 +104,18 @@ Recording starts before the recognizer is ready. Up to 90 seconds of audio per s
 
 With computer audio and speaker detection enabled, Minuta starts loading the first supported alignment model in the background a second after startup. This only loads local model files. It does not record audio. The model stays available for the first recording for up to ten idle minutes. Starting sooner reuses the load in progress. Later recordings load the model on demand.
 
+### Cohere pilot after Stop
+
+Set `$env:MINUTA_COHERE_SECOND_PASS = '1'` in PowerShell before starting Minuta with local Cohere and Nemotron speaker detection. The pilot is off by default. To turn it off for the next launch, run `Remove-Item Env:MINUTA_COHERE_SECOND_PASS`.
+
+After saving the live transcript, Minuta gives the drained recognizer up to 15 seconds total to reread the first four eligible 20–30 second windows of computer audio. It uses consecutive whole captions from the latest recording segment. Short tails, private meetings, microphone audio, muted intervals, edited rows and assigned speakers stay out of the pass. A missing recording, failed worker, timeout or competing edit leaves the live transcript in place.
+
+Word timestamps and Nemotron votes split sentences and speakers. A gap before, between or after words with at least one second of exclusive speech keeps that whole window unchanged. This check can miss shorter omissions or words missed by both passes. Accepted wording reaches the saved transcript and final notes through the existing audio repair and Undo workflow.
+
+Look in `app.log` for `cohere_second_pass_applied`, `cohere_second_pass_kept` (no accepted windows), `cohere_second_pass_skipped`, `cohere_second_pass_timeout`, `cohere_second_pass_failed` or `cohere_second_pass_conflict`. Window events ending in `_gap` or `_empty_row` identify suspect coverage by recording time.
+
+For a local replay, set `MINUTA_TEST_HOME` to the directory containing the installed `cohere` and `speakers` runtimes and `MINUTA_SECOND_PASS_FIXTURES` to a directory of synthetic 24 kHz mono little-endian PCM16 `.pcm` clips in 50 ms packets. Run `cargo test offline_second_pass_replay -- --ignored --nocapture`. The test prints both transcripts and requires at least one accepted window.
+
 ## Live analysis internals
 
 The [meeting controls](MEETING_TOOLS.md) describe the experience these mechanisms support.

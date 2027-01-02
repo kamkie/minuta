@@ -19,6 +19,7 @@ mod astra_api;
 mod astra_codex;
 mod astra_delta;
 mod listener;
+pub(crate) mod second_pass;
 pub use astra::{read_clip, reinterpret_astra, rolling::Rolling};
 pub use astra_agent::{
     Activity, Agent, AgentAudio, AgentOptions, Command, Config as AgentConfig, DrainReview,
@@ -1339,7 +1340,7 @@ pub fn remember_speaker(dir: &Path, original: &str, index: usize, updated: &str)
     archive.save(dir)
 }
 
-pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Result<()> {
+pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Result<Archive> {
     let mut archive = Archive::load(dir, &c.prefix, c.offset_ms, &settings.languages.join(","))?;
     let text = c.transcript();
     let mut lines = text.lines().skip(c.prefix.lines().count());
@@ -1427,7 +1428,8 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
         let original = store::physical_text(&text, rows);
         store::keep_original(dir, &original)?;
     }
-    archive.save(dir)
+    archive.save(dir)?;
+    Ok(archive)
 }
 
 // Independently check the local recording for speech skipped during disconnection,
