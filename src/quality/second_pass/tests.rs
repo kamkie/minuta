@@ -370,6 +370,35 @@ async fn concurrent_edit_wins_even_if_the_text_did_not_change() {
 }
 
 #[tokio::test]
+async fn automatic_speaker_finish_preserves_pass_one_undo_but_manual_edit_does_not() {
+    for automatic in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (c, a) = fixture(dir, 4);
+        wav(dir, std::iter::repeat_n(42, 480000));
+        reconcile(dir, &c, &a, BUDGET, |_| async { Ok(words()) })
+            .await
+            .unwrap();
+        let text = store::document(dir).unwrap().transcript;
+        let before = Archive::load(dir, &text, 80000, "pl").unwrap();
+        let mut next = before.clone();
+        let t = &mut next.sheet.turns[2];
+        t.line = t.format_line("Ada", t.text());
+        if automatic {
+            next.finish_speakers(dir, &before, &text).unwrap();
+        } else {
+            next.commit(dir, &before, &text).unwrap();
+        }
+        let mut saved = Archive::load(dir, &next.sheet.render(), 80000, "pl").unwrap();
+        saved.edit(Action::Undo).unwrap();
+        assert_eq!(
+            saved.sheet.render(),
+            if automatic { c.transcript() } else { text }
+        );
+    }
+}
+
+#[tokio::test]
 async fn saved_pass_feeds_notes_preserving_original_ids_ranges_and_undo() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

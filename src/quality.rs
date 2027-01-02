@@ -911,9 +911,17 @@ pub struct Archive {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     voice_tracks: std::collections::BTreeMap<u64, crate::voices::VoiceTrack>,
     undo: Option<Sheet>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    second_pass_undo: bool,
     languages: Vec<String>,
     latest: String,
     model: String,
+}
+#[derive(PartialEq)]
+enum Commit {
+    Edit,
+    SecondPass,
+    FinishSpeakers,
 }
 // Older turn files have no recording times. Use the existing audio index only
 // when it still describes this transcript and the timestamps are measured.
@@ -997,6 +1005,7 @@ impl Archive {
                 }
             }
             data.undo = None;
+            data.second_pass_undo = false;
             // A previous stop may have saved the resumed transcript but
             // failed to index the additional segment. Preserve the known prefix.
             let tail = lines.collect::<Vec<_>>().join("\n");
@@ -1021,6 +1030,9 @@ impl Archive {
             .filter(|t| !t.line.is_empty())
             .zip(layers)
         {
+            if t.layer.as_ref() != Some(&row) {
+                data.second_pass_undo = false;
+            }
             t.layer = Some(row);
         }
         if data.undo.is_none() {
@@ -1412,6 +1424,7 @@ pub fn capture(dir: &Path, c: &Captions, file: &str, settings: &Settings) -> Res
     archive.languages = settings.languages.clone();
     archive.model = settings.model.clone();
     archive.undo = archive.before_live_corrections(c);
+    archive.second_pass_undo = false;
     if let Some(earlier) = &archive.undo {
         let rows = earlier
             .turns
@@ -2010,6 +2023,14 @@ impl Archive {
         Ok(())
     }
     pub fn commit(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
+        self.commit_as(dir, before, old, Commit::Edit)
+    }
+
+    pub fn finish_speakers(&mut self, dir: &Path, before: &Self, old: &str) -> Result<()> {
+        self.commit_as(dir, before, old, Commit::FinishSpeakers)
+    }
+
+    fn commit_as(&mut self, dir: &Path, before: &Self, old: &str, kind: Commit) -> Result<()> {
         for t in &mut self.sheet.turns {
             t.astra_done = false;
         }
@@ -2078,7 +2099,11 @@ impl Archive {
                                     })
                             })
                     });
-        if !spelling_only && (self.undo.is_some() || before.undo.is_none()) {
+        // An automatic speaker refinement belongs to the same Stop. Any
+        // intervening edit or new recording retires the shared Undo slot.
+        let finishing_pass = kind == Commit::FinishSpeakers && before.second_pass_undo;
+        self.second_pass_undo = kind == Commit::SecondPass;
+        if !finishing_pass && !spelling_only && (self.undo.is_some() || before.undo.is_none()) {
             self.undo = Some(before.sheet.clone());
         }
         let prior_view = store::dialogue(old, &current.turns);

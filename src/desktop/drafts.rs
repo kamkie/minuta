@@ -318,7 +318,7 @@ impl Desktop {
                 self.refine_in_parallel(w, cx);
                 return Ok(());
             }
-            work.after.commit(&dir, &work.before, &work.text)?;
+            work.after.finish_speakers(&dir, &work.before, &work.text)?;
             store::document(&dir)?
         };
         self.review = work.after.view();

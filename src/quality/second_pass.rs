@@ -314,7 +314,7 @@ async fn reconcile<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
     if current.transcript != old || current.turns != c.turns() {
         return Ok("cohere_second_pass_conflict");
     }
-    archive.commit(dir, before, &old)?;
+    archive.commit_as(dir, before, &old, Commit::SecondPass)?;
     Ok("cohere_second_pass_applied")
 }
 

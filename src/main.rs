@@ -1549,6 +1549,7 @@ async fn quality_check(
         let mut astra_warning = None;
         let mut cleanup_warning = false;
         let mut run_speakers = speakers;
+        let finish_speakers = matches!(&action, quality::Action::FinishSpeakers);
         let astra = matches!(&action, quality::Action::Astra { .. } | quality::Action::ApplyReview(_));
         let action = if let quality::Action::Astra {
             backend,
@@ -1705,7 +1706,11 @@ async fn quality_check(
             )
             .into());
         }
-        archive.commit(&dir, &before, &expected)?;
+        if finish_speakers {
+            archive.finish_speakers(&dir, &before, &expected)?;
+        } else {
+            archive.commit(&dir, &before, &expected)?;
+        }
         if let (Some(prior), Some(current)) = (old_cost, costs::Report::load(&dir))
             && (prior.repair_ms != current.repair_ms || proofreader.is_some() || astra)
         {
