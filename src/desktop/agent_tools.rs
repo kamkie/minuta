@@ -571,6 +571,7 @@ impl Engine {
         let mut turns = turns(m.transcript, m.rows, 0);
         conversation::trace_joins(&mut turns, m.rows);
         let mut current = m.topics.clone();
+        let mut hints = m.hints.clone();
         // A structured update cannot wait for new IDs. It names a new item with
         // ref and uses that name in later operations.
         let mut refs = board::Refs::default();
@@ -621,6 +622,8 @@ impl Engine {
                 replaced.extend(conversation::replaced_facts(&current.topics, &next.topics));
             }
             current = next;
+            // The next operation can remove the saved pin that a card follows.
+            hints.iter_mut().for_each(|h| h.follow(&current));
             if summarizes
                 && result["existing"] != true
                 && let Some(id) = result["topic_id"].as_str()
@@ -691,7 +694,7 @@ impl Engine {
         }
         if accepted(&results) > 0 {
             *m.topics = current;
-            m.hints.iter_mut().for_each(|h| h.follow(m.topics));
+            *m.hints = hints;
             out.board = true;
             self.observe(m);
         }

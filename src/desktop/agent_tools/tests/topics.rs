@@ -824,7 +824,8 @@ fn equal_facts_that_replaced_different_actions_stay_apart() {
 #[test]
 fn a_merge_suggestion_follows_a_topic_merged_before_the_split() {
     // A pinned card can also come from a board without its history.
-    for (chained, recorded) in [(true, true), (true, false), (false, true), (false, false)] {
+    for case in 0..8 {
+        let [chained, recorded, batched] = [1, 2, 4].map(|bit| case & bit != 0);
         let (mut live, id, [food, cost, ask]) = plan();
         let made = live.board(json!([{"op":"create_topic","title":"Budget"},
             {"op":"create_topic","title":"Prices"}]));
@@ -848,25 +849,29 @@ fn a_merge_suggestion_follows_a_topic_merged_before_the_split() {
                 "target_topic_id":id}]));
             assert_eq!(statuses(&reply), ["ok"], "{reply}");
         }
-        let [_, costs] = split(
-            &mut live,
-            &id,
-            [
-                ("Food", json!([food, ask, "q-1", "q-2"])),
-                ("Costs", json!([cost])),
-            ],
-        );
-        let targets = json!([costs, budget]);
-        assert_eq!(live.topics.memory["pins"][0]["targets"], targets);
-        assert_eq!(json!(live.hints[0].merge_targets), targets);
-        if recorded {
-            let row = &opportunities::history(&live.topics)[0];
-            assert_eq!(row["targets"], targets);
+        let food = json!([food, ask, "q-1", "q-2"]);
+        if batched {
+            let reply = live.board(json!([
+                {"op":"split_topic","source_topic_id":id,"topics":[
+                    {"title":"Food","entry_ids":food},
+                    {"title":"Costs","entry_ids":[cost],"ref":"costs"}]},
+                {"op":"merge_topics","source_topic_ids":["costs"],"target_topic_id":budget}]));
+            assert_eq!(statuses(&reply), ["ok", "ok"], "{reply}");
+        } else {
+            let parts = [("Food", food), ("Costs", json!([cost]))];
+            let [_, costs] = split(&mut live, &id, parts);
+            let targets = json!([costs, budget]);
+            assert_eq!(live.topics.memory["pins"][0]["targets"], targets);
+            assert_eq!(json!(live.hints[0].merge_targets), targets);
+            if recorded {
+                let row = &opportunities::history(&live.topics)[0];
+                assert_eq!(row["targets"], targets);
+            }
+            assert!(!live.hints[0].hidden);
+            let reply = live.board(json!([{"op":"merge_topics","source_topic_ids":[costs],
+                "target_topic_id":budget}]));
+            assert_eq!(statuses(&reply), ["ok"], "{reply}");
         }
-        assert!(!live.hints[0].hidden);
-        let reply = live.board(json!([{"op":"merge_topics","source_topic_ids":[costs],
-            "target_topic_id":budget}]));
-        assert_eq!(statuses(&reply), ["ok"], "{reply}");
         assert_eq!(live.topics.memory["pins"], json!([]));
         assert!(live.hints[0].hidden && !live.hints[0].pinned);
         if recorded {
