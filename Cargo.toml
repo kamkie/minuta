@@ -3,6 +3,8 @@ name = "minuta"
 version = "0.14.0"
 edition = "2024"
 publish = false
+# src/main.rs includes tests/build_version.rs.
+autotests = false
 
 [build-dependencies]
 embed-resource = "3"
@@ -47,3 +49,12 @@ gpui-kit = { version = "1.0.0", features = ["test-support"] }
 [profile.release]
 strip = true
 opt-level = 2
+
+# Clicks, text layout and JSON run in dependencies. Optimizing only those speeds up the tests
+# without slowing rebuilds after an edit. Line tables keep file and line in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

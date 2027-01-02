@@ -22,6 +22,10 @@ mod teams;
 mod updates;
 mod voices;
 mod whisper;
+// An integration test would make every `cargo test` link the whole app a second time.
+#[cfg(test)]
+#[path = "../tests/build_version.rs"]
+mod build_version_tests;
 
 use audio::Recorder;
 struct ReplyStream<T> {

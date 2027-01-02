@@ -71,9 +71,11 @@ Run the following commands at the repository root in PowerShell 7.
 ```powershell
 New-Item -ItemType Directory -Force _scratch, target | Out-Null
 cargo fmt --all --check
-cargo clippy --locked --release --all-targets -- -D warnings
-cargo test --locked --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
+
+The dev profile optimizes dependencies but not Minuta, which keeps rebuilds short. CI runs Clippy on the release profile. It tests pull requests in the dev profile, and pushes to `main` and release tags in both. Add `--release` to reproduce a failure that appears only in the optimized build.
 
 The Rust suite covers native window interactions and includes local WebSocket servers, a synthetic Win32 panel for Teams, archive round trips, and a disposable copy of the running executable for replacement tests. [The native interaction tests](../src/desktop/tests.rs) run inside the GPUI test window.
 
