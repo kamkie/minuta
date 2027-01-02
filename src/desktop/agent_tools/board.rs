@@ -10,6 +10,7 @@ use crate::store::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// A structural size limit. It says nothing about what the facts mean.
 pub(super) const SPLIT_FACTS: usize = 12;
@@ -845,17 +846,37 @@ pub(super) fn apply(
                         .iter()
                         .position(|q| q.question_id == *key && q.pending())
                         .ok_or_else(|| Reject::invalid("unknown_open_question", ""))?;
-                    let q = &mut item.questions[n];
-                    let source = q
-                        .sources
-                        .iter_mut()
-                        .find(|s| s["turn_id"] == turn_id)
-                        .ok_or_else(rejected)?;
-                    let old = source["quote"].as_str().ok_or_else(rejected)?.to_owned();
-                    revised(&old)?;
+                    let before = item.questions[n].clone();
+                    let cited = |q: &SpokenQuestion| {
+                        let source = q.sources.iter().find(|s| s["turn_id"] == turn_id)?;
+                        Some(source["quote"].as_str()?.to_owned())
+                    };
+                    revised(&cited(&before).ok_or_else(rejected)?)?;
+                    // Another topic can have asked the same elsewhere, or in
+                    // words that still stand.
+                    let moves = |q: &SpokenQuestion| {
+                        cited(q)
+                            .filter(|old| retract || text.is_some() || !row.visible().contains(old))
+                    };
+                    let found = std::cell::RefCell::new(Vec::<SpokenQuestion>::new());
+                    let holders = sides::askers(memory, &id, &before, &|q| {
+                        let moves = moves(q).is_some();
+                        if moves {
+                            found.borrow_mut().push(q.clone());
+                        }
+                        moves
+                    });
+                    let found = found.into_inner();
+                    let quotes = found.iter().filter_map(moves).collect::<BTreeSet<_>>();
+                    let moved = quotes.into_iter().map(|old| {
+                        let same = |q: &SpokenQuestion| moves(q).as_ref() == Some(&old);
+                        let holders = sides::askers(memory, &id, &before, &same);
+                        (old, holders)
+                    });
+                    let moved = moved.collect::<Vec<_>>();
                     // Keep the board entry that mirrors the spoken question in sync.
                     item.related.retain_mut(|h| {
-                        if h.kind != Kind::Question || h.text != q.text {
+                        if h.kind != Kind::Question || !found.iter().any(|q| q.text == h.text) {
                             return true;
                         }
                         let mut mirror = |h: &mut Highlight| {
@@ -867,27 +888,31 @@ pub(super) fn apply(
                             }
                             !retract
                         };
-                        sides::revise(memory, &id, &h.clone(), &mut mirror);
-                        mirror(h)
+                        sides::mirror(memory, &id, h, &holders, &mut mirror)
                     });
-                    let holders = sides::question(memory, &id, key);
-                    if retract {
-                        sides::withdraw(memory, &holders, key);
-                        item.questions.remove(n);
-                    } else {
-                        source["quote"] = json!(quote);
-                        if let Some(text) = &text
-                            && q.text != *text
+                    let revise = |q: &mut SpokenQuestion| {
+                        if moves(q).is_none() {
+                            return true;
+                        }
+                        if let Some(source) = q.sources.iter_mut().find(|s| s["turn_id"] == turn_id)
                         {
-                            changed = true;
+                            source["quote"] = json!(quote);
+                        }
+                        if let Some(text) = text.as_ref().filter(|text| q.text != **text) {
                             q.text.clone_from(text);
                             q.state = AnswerState::Open;
                             q.answer = None;
                             q.gaps.clear();
                             q.known.clear();
                         }
+                        !retract
+                    };
+                    sides::revise_question(memory, &id, &before, &revise);
+                    changed |= text.as_ref().is_some_and(|text| before.text != *text);
+                    if !revise(&mut item.questions[n]) {
+                        item.questions.remove(n);
                     }
-                    vec![(old, holders)]
+                    moved
                 }
                 (None, Some(key)) => {
                     ledger.fresh(&fact_item(&id, key), base)?;

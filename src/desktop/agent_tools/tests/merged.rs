@@ -1218,3 +1218,170 @@ fn undo_returns_the_progress_of_an_answer_beside_a_deferred_question() {
         }
     }
 }
+
+#[test]
+fn a_question_that_both_topics_asked_is_revised_in_both() {
+    let mut live = aligned(&[
+        "Where is the hall?",
+        "It costs 40 euro",
+        "Where is the hall?",
+    ]);
+    let topics = create(&mut live, ["Budget", "Venue", "Other"]);
+    let [budget, venue, other] = &topics;
+    for topic in &topics {
+        add(
+            &mut live,
+            topic,
+            "observation",
+            "Costs 40 euro",
+            2,
+            "40 euro",
+        );
+    }
+    // Each list has the caption in which a topic asked, or 0 if it did not.
+    for turns in [[1, 1, 0], [1, 1, 1], [1, 3, 0], [3, 1, 1]] {
+        let mut live = copy(&live);
+        for (topic, turn) in topics.iter().zip(turns).filter(|(_, turn)| *turn > 0) {
+            ask(&mut live, topic, "Where is the hall?", turn);
+        }
+        for order in [
+            [venue, budget, other],
+            [budget, venue, other],
+            [other, venue, budget],
+        ] {
+            for (chained, older) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut joined = copy(&live);
+                let [from, to, next] = order;
+                merge::combine(&mut joined.topics, from, to).unwrap();
+                let mut last = to;
+                if chained {
+                    merge::combine(&mut joined.topics, to, next).unwrap();
+                    last = next;
+                }
+                if older {
+                    without_sides(&mut joined);
+                }
+                // The merged topic shows the first of the questions it joined.
+                let asked = &joined.topic(last).questions;
+                let shown = asked.iter().find(|q| q.sources[0]["turn_id"] == 1);
+                let Some(shown) = shown.map(|q| q.question_id.clone()) else {
+                    continue;
+                };
+                for way in [
+                    json!({"reanchor":true}),
+                    json!({"text":"Where is the hotel?"}),
+                    json!({"retract":true}),
+                ] {
+                    let (mut merged, mut apart) = (copy(&joined), copy(&live));
+                    hear(&mut merged, 1, "hall", "hotel");
+                    hear(&mut apart, 1, "hall", "hotel");
+                    let revise = |live: &mut Live, topic: &str, id: &str| {
+                        let mut op = json!({"op":"revise_source","topic_id":topic,
+                            "question_id":id,"turn_id":1,"quote":"Where is the hotel?"});
+                        let fields = way.as_object().unwrap().clone();
+                        op.as_object_mut().unwrap().extend(fields);
+                        ok(live, json!([op]));
+                    };
+                    revise(&mut merged, last, &shown);
+                    let joined = if chained { &order[..] } else { &order[..2] };
+                    for topic in joined {
+                        let asked = &apart.topic(topic).questions;
+                        let id = asked.first().filter(|q| q.sources[0]["turn_id"] == 1);
+                        if let Some(id) = id.map(|q| q.question_id.clone()) {
+                            revise(&mut apart, topic, &id);
+                        }
+                    }
+                    same_as_apart(&mut merged, &apart, joined);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_keeps_partial_progress_that_rests_on_gaps() {
+    let mut live = aligned(&[
+        "It costs 40 euro",
+        "Somewhere in town",
+        "In the park",
+        "When?",
+    ]);
+    let [budget, venue] = create(&mut live, ["Budget", "Venue"]);
+    add(
+        &mut live,
+        &budget,
+        "observation",
+        "Costs 40 euro",
+        1,
+        "40 euro",
+    );
+    add(&mut live, &venue, "observation", "In town", 2, "in town");
+    let note = |live: &mut Live, topic: &str| {
+        let entry = entry_of(live, topic, "In town");
+        listen(
+            live,
+            3,
+            json!({"id":topic,"replaces_id":entry,"kind":"observation","text":"In the park",
+                "quote":"the park","state":"partial","known":"The park",
+                "gaps":["Which entrance?"],"summary":""}),
+        );
+    };
+    for (from, to) in [(&venue, &budget), (&budget, &venue)] {
+        for (older, during, pending) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
+            let (mut merged, mut apart) = (copy(&live), copy(&live));
+            for live in [&mut merged, &mut apart] {
+                if pending {
+                    ask(live, &budget, "When?", 4);
+                }
+                if !during {
+                    note(live, &venue);
+                }
+            }
+            merge::combine(&mut merged.topics, from, to).unwrap();
+            if older {
+                without_sides(&mut merged);
+            }
+            if during {
+                note(&mut merged, to);
+                note(&mut apart, &venue);
+            }
+            same_as_apart(&mut merged, &apart, &[&budget, &venue]);
+            let venue = merged.topic(&venue);
+            assert_eq!(venue.fields["progress"], "partial");
+            assert_eq!(venue.fields["gaps"], json!(["Which entrance?"]));
+            assert_ne!(
+                merged.topic(&budget).fields.get("progress"),
+                Some(&json!("partial"))
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_returns_the_status_beside_a_question_that_two_topics_asked() {
+    let mut live = aligned(&["Where?", "When?", "In the park"]);
+    let [a, b, c] = create(&mut live, ["A", "B", "C"]);
+    ask(&mut live, &a, "Where?", 1);
+    for topic in [&b, &c] {
+        ask(&mut live, topic, "When?", 2);
+    }
+    for older in [false, true] {
+        let (mut merged, mut apart) = (copy(&live), copy(&live));
+        merge::combine(&mut merged.topics, &b, &a).unwrap();
+        merge::combine(&mut merged.topics, &a, &c).unwrap();
+        if older {
+            without_sides(&mut merged);
+        }
+        for (live, topic) in [(&mut merged, &c), (&mut apart, &a)] {
+            listen(
+                live,
+                3,
+                json!({"id":topic,"quote":"In the park","intent":"Where?",
+                    "state":"answered","known":"The park","gaps":[]}),
+            );
+        }
+        same_as_apart(&mut merged, &apart, &[&a, &b, &c]);
+        assert_eq!(status(&merged, &a), "covered");
+        assert_eq!(status(&merged, &b), "open");
+    }
+}
