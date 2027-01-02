@@ -904,7 +904,7 @@ impl Engine {
                         row["facts"] = t
                             .related
                             .iter()
-                            .filter(|h| h.kind != crate::store::Kind::Question)
+                            .filter(|h| board::stands_alone(t, h))
                             .map(|h| {
                                 json!({"entry_id":h.entry_id,"kind":h.kind,"text":h.text,
                                     "turn_id":h.turn_id,"owner":h.owner,"deadline":h.deadline})

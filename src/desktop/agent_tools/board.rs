@@ -263,7 +263,7 @@ pub(in crate::desktop) fn ensure_ids(board: &mut MeetingTopics) {
                     break id;
                 }
             };
-            if h.kind == Kind::Action {
+            if h.has_task() {
                 // Its result is stored under the ID it had by position.
                 let task = tasks::task_id(topic, h, i);
                 topic.fields.entry("task_origins").or_insert(json!({}))[&id] = json!(task);
@@ -702,9 +702,8 @@ pub(super) fn apply(
             }
             let mut change = json!({"id":id,"kind":kind,"text":text,"turn_id":turn_id,"quote":quote,
                 "owner":owner,"deadline":deadline});
-            if let Some((i, n)) = follow_up_question_id.and_then(|q| question(board, &q))
-                && i == at
-            {
+            let linked = follow_up_question_id.and_then(|q| question(board, &q));
+            if let Some((i, n)) = linked.filter(|(i, _)| *i == at) {
                 change["follow_up"] = json!(board.topics[i].questions[n].intent);
             }
             let target = replaces_entry_id
@@ -718,15 +717,31 @@ pub(super) fn apply(
                 ledger.fresh(&fact_item(&id, entry), base)?;
                 change["replaces_id"] = json!(entry);
             }
+            // A split can have moved the question to another topic. A revision
+            // that names it again keeps the link.
+            let kept = linked.filter(|(i, _)| *i != at && kind == Kind::Action);
+            let kept = kept.and_then(|_| {
+                let old = board.topics[at].related.iter().find(|h| match target {
+                    Some(entry) => h.entry_id == entry,
+                    None => hint_key(&h.text) == hint_key(&text),
+                });
+                let old = old.map(|h| h.follow_up.clone())?;
+                (question(board, &old) == linked).then_some(old)
+            });
             propose(m, board, turns, change);
             let item = &mut board.topics[at];
             let entry = item
                 .related
-                .iter()
+                .iter_mut()
                 // Another entry can already say the same in the same words.
                 .filter(|h| target.is_none_or(|id| h.entry_id == id))
                 .find(|h| h.turn_id == turn_id && h.text == text && h.quote == quote)
-                .map(|h| (h.entry_id.clone(), h.follow_up.clone()))
+                .map(|h| {
+                    if let Some(kept) = kept {
+                        h.follow_up = kept;
+                    }
+                    (h.entry_id.clone(), h.follow_up.clone())
+                })
                 .ok_or_else(rejected)?;
             anchor(item, kind, turn, quote);
             let (entry, follow_up) = entry;
@@ -1082,13 +1097,12 @@ pub(super) fn apply(
 const MANUAL: &str = "manual";
 const PROGRESS: &str = "progress";
 
-/// Every fact and question of a topic with its ID and text. The board also
-/// lists a question among the facts. That entry follows the question.
+/// Every fact and question of a topic with its ID and text.
 fn members(topic: &Topic) -> Vec<(&str, &str)> {
     let facts = topic
         .related
         .iter()
-        .filter(|h| asked_by(topic, h).is_none())
+        .filter(|h| stands_alone(topic, h))
         .map(|h| (h.entry_id.as_str(), h.text.as_str()));
     let questions = topic
         .questions
@@ -1096,9 +1110,26 @@ fn members(topic: &Topic) -> Vec<(&str, &str)> {
         .map(|q| (q.question_id.as_str(), q.text.as_str()));
     facts.chain(questions).collect()
 }
+/// The question that an entry of the board repeats. The entry goes wherever
+/// its question does. One with older wording is known by where it was asked.
 fn asked_by<'a>(topic: &'a Topic, h: &Highlight) -> Option<&'a SpokenQuestion> {
-    let mut questions = topic.questions.iter();
-    questions.find(|q| h.kind == Kind::Question && q.text == h.text)
+    if h.kind != Kind::Question {
+        return None;
+    }
+    let asked = |q: &&SpokenQuestion| q.sources.iter().any(|s| s["turn_id"] == h.turn_id);
+    let listed = |q: &SpokenQuestion| {
+        let mut entries = topic.related.iter();
+        entries.any(|e| (e.kind, e.turn_id, &e.text) == (h.kind, h.turn_id, &q.text))
+    };
+    let questions = || topic.questions.iter();
+    questions()
+        .find(|q| q.text == h.text)
+        .or_else(|| questions().filter(asked).find(|q| !listed(q)))
+        .or_else(|| questions().find(asked))
+}
+/// Whether a split has to place this entry by its own ID.
+pub(super) fn stands_alone(topic: &Topic, h: &Highlight) -> bool {
+    asked_by(topic, h).is_none()
 }
 
 /// The new topic of every item. A refusal names the items that are wrong, for
@@ -1111,7 +1142,7 @@ fn assign(topic: &Topic, parts: &[Part]) -> Result<BTreeMap<String, usize>, Reje
         for id in part.entry_ids.iter().map(|id| id.trim()) {
             if !members.iter().any(|(member, _)| *member == id) {
                 unknown.push(id);
-            } else if homes.insert(id.to_owned(), n).is_some_and(|old| old != n) {
+            } else if homes.insert(id.to_owned(), n).is_some() {
                 repeated.push(id);
             }
         }
@@ -1131,7 +1162,7 @@ fn assign(topic: &Topic, parts: &[Part]) -> Result<BTreeMap<String, usize>, Reje
         ("unknown_entry", format!("Not in this topic: {ids}."))
     } else if !repeated.is_empty() {
         let ids = repeated.join(", ");
-        ("duplicate_entry", format!("In more than one topic: {ids}."))
+        ("duplicate_entry", format!("Named more than once: {ids}."))
     } else if !missing.is_empty() {
         let rule = "Every item needs one of the new topics.";
         ("unassigned_entries", rule.to_owned())
@@ -1198,9 +1229,12 @@ fn divide(item: &Topic, parts: &mut [Topic], turns: &[Value]) {
     for ((part, mut list), asked) in parts.iter_mut().zip(lists).zip(asked) {
         // Every item keeps its own evidence, also if the old topic listed
         // other words from that caption only.
-        for h in part.related.iter().filter(|h| h.kind != Kind::Question) {
+        let facts = part.related.iter().filter(|h| h.kind != Kind::Question);
+        for h in facts.flat_map(|h| std::iter::once(h).chain(&h.superseded)) {
             if !list.iter().any(|row| merge::cites(h, row))
-                && let Some(turn) = turns.iter().find(|t| t["turn_id"] == h.turn_id)
+                && let Some(turn) = turns
+                    .iter()
+                    .find(|t| t["turn_id"] == h.turn_id && t["muted"] != true)
             {
                 list.push(conversation::evidence(turn, &h.quote));
             }
@@ -1311,7 +1345,7 @@ fn split(
         let part = &mut parts[homes[home]];
         let address = |topic: &str| (topic.to_owned(), h.entry_id.clone());
         moved.push([address(&from), address(&topic_key(part))]);
-        if h.kind == Kind::Action {
+        if h.has_task() {
             // A completed task keeps its result under the original task ID.
             part.fields.entry("task_origins").or_insert(json!({}))[&h.entry_id] =
                 json!(tasks::task_id(&item, h, i));

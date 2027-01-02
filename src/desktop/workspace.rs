@@ -879,6 +879,7 @@ impl Desktop {
                     .unwrap_or_default();
                 removed.push(json!(hint_key(&item.title)));
                 updated.memory["removed"] = json!(removed);
+                merge::retire(&mut updated.memory, &board::topic_key(&item));
                 self.commit_topics(updated, cx)?;
                 self.session.undo_topic = Some(TopicUndo::Removed(i, Box::new(item)));
                 self.session.selected = None;

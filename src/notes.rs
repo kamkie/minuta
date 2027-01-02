@@ -657,7 +657,7 @@ When topics is empty, every topic is new. Group its changes by repeating the sam
         instructions.push_str("\nMatch the subject of the latest question. A question about app controls can have a different topic from the previous exchange. For an existing topic append a separate final line <!--minuta-topic:ID--> with its exact id. For a request to merge two identifiable topics, offer a preview via Review merge and end with <!--minuta-topic:SOURCE|DESTINATION--> using their exact distinct ids. The user applies the merge and keeps the destination name, evidence, tasks and private threads. When the direction is unclear ask which topic to keep.");
     }
     if mode == "ask" {
-        instructions.push_str("\nMinuta controls: Reply to this answer sets the parent for a private follow-up. Include in meeting note toggles selection for the meeting note, separately from editable My notes. Topics offers Merge into and Undo merge. Reinterpret this turn from audio opens a preview in the speaker menu.");
+        instructions.push_str("\nMinuta controls: Reply to this answer sets the parent for a private follow-up. Include in meeting note toggles selection for the meeting note, separately from editable My notes. Topics offers Merge into. Reinterpret this turn from audio opens a preview in the speaker menu.");
     }
     if mode == "ask" && !prompt.trim().is_empty() {
         instructions.push('\n');
@@ -1909,6 +1909,40 @@ mod tests {
                     "reopen_topic"
                 ])
             );
+        }
+    }
+    #[test]
+    fn no_prompt_offers_to_undo_a_merge() {
+        let mut prompts = vec![
+            include_str!("quality/astra_agent.rs").to_owned(),
+            include_str!("quality/astra_delta.rs").to_owned(),
+            include_str!("quality/board_patch.txt").to_owned(),
+            include_str!("desktop/agent_tools/spec.rs").to_owned(),
+            include_str!("../docs/MEETING_TOOLS.md").to_owned(),
+        ];
+        for model in ["gpt-test", "gemini-test", "claude-test"] {
+            for (mode, prompt) in [
+                ("ask", ""),
+                ("memory", ""),
+                ("hint", ""),
+                ("voice", ""),
+                ("voice", "explicit"),
+            ] {
+                let body =
+                    request_body(model, mode, prompt, "", "Test", "Kiedy?", &Extra::default());
+                prompts.push(body.unwrap().to_string());
+            }
+        }
+        for prompt in prompts {
+            let prompt = prompt.to_lowercase();
+            for old in [
+                "undo_merge",
+                "undo merge",
+                "undo a merge",
+                "undo the last topic merge",
+            ] {
+                assert!(!prompt.contains(old), "{old}");
+            }
         }
     }
     #[test]

@@ -5961,6 +5961,38 @@ fn explicit_topic_commands_commit_atomically(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_split_never_takes_the_id_of_a_removed_topic(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let f = Fixture::new(cx, true);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            let mut live = super::agent_tools::tests::Live::new("[00:01] Ada · Rice and fish");
+            let fact = |id: &str, text: &str, quote: &str| json!({"kind":"observation",
+                "entry_id":id,"text":text,"turn_id":1,"quote":quote});
+            v.topics = serde_json::from_value(json!({"topics":[
+                {"id":"item-1","title":"Food","status":"open","automatic_title":true,
+                    "related":[fact("e1-0", "Rice", "Rice"), fact("e1-1", "Fish", "fish")]},
+                {"id":"item-2","title":"Venue","status":"open"}]}))
+            .unwrap();
+            v.click(A::DeleteTopic(1), w, cx);
+            live.topics = v.topics.clone();
+            let base = live.header()["board_rev"].clone();
+            let reply = live.call("board_apply", json!({"base_rev":base,"ops":[
+                {"op":"split_topic","source_topic_id":"item-1","topics":[
+                    {"title":"Rice","entry_ids":["e1-0"]},{"title":"Fish","entry_ids":["e1-1"]}]}]}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            v.topics = live.topics;
+            v.click(A::UndoTopic, w, cx);
+            let ids = v.topics.topics.iter().map(super::board::topic_key);
+            let ids = ids.collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(v.topics.topics.len(), 3);
+            assert_eq!(ids.len(), 3, "{ids:?}");
+            assert!(ids.contains("item-2"));
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn review_merge_preserves_links_through_save(cx: &mut TestAppContext) {
     use serde_json::json;
     let f = Fixture::new(cx, true);

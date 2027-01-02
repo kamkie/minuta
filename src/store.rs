@@ -218,6 +218,12 @@ impl Highlight {
             && (&self.owner, &self.deadline) == (&other.owner, &other.deadline)
     }
 
+    /// Whether this is an action, or was one and can become it again.
+    pub fn has_task(&self) -> bool {
+        let mut readings = std::iter::once(self).chain(&self.superseded);
+        readings.any(|h| h.kind == Kind::Action)
+    }
+
     /// Whether this reading can apply again, going by its own turn.
     pub fn stands(&self, rows: &[TranscriptTurn]) -> bool {
         rows.iter()

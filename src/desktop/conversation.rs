@@ -413,7 +413,15 @@ fn update_question(
         }
     }
     if let Some(i) = existing {
+        // The board also lists the question. Both keep one wording.
+        let (text, now) = (item.questions[i].text.clone(), q.text.clone());
         item.questions[i] = q;
+        if !item.questions.iter().any(|q| q.text == text) {
+            let entries = item.related.iter_mut();
+            for h in entries.filter(|h| h.kind == Kind::Question && h.text == text) {
+                h.text.clone_from(&now);
+            }
+        }
     } else {
         item.questions.push(q);
     }

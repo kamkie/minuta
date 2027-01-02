@@ -11,6 +11,7 @@ use super::{
 /// Each retired topic ID with the one its content moved to.
 const MERGED: &str = "merged_topics";
 const SPLIT: &str = "split_topics";
+const REMOVED: &str = "removed_topics";
 /// Former titles of a merged topic, normalized, with its ID.
 const TITLES: &str = "merged_titles";
 
@@ -39,12 +40,21 @@ pub(super) fn canonical<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
 pub(super) fn successor<'a>(board: &'a MeetingTopics, id: &'a str) -> &'a str {
     follow(&board.memory, id, &[MERGED, SPLIT])
 }
-/// Whether an ID was retired or has to stay with the topic that replaced it.
+/// Whether an ID was retired, or has to stay with the topic that replaced it.
 pub(super) fn reserved(memory: &Value, id: &str) -> bool {
-    [MERGED, SPLIT].iter().any(|list| {
-        let mut moves = memory[*list].as_object().into_iter().flatten();
-        moves.any(|(from, to)| from == id || to == id)
-    })
+    let mut removed = memory[REMOVED].as_array().into_iter().flatten();
+    removed.any(|old| old == id)
+        || [MERGED, SPLIT].iter().any(|list| {
+            let mut moves = memory[*list].as_object().into_iter().flatten();
+            moves.any(|(from, to)| from == id || to == id)
+        })
+}
+/// Keep the ID of a topic the user removed. They can still bring it back.
+pub(super) fn retire(memory: &mut Value, id: &str) {
+    if !memory[REMOVED].is_array() {
+        memory[REMOVED] = json!([]);
+    }
+    memory[REMOVED].as_array_mut().unwrap().push(json!(id));
 }
 /// Whether other topics were merged into this one. It keeps its title then.
 pub(super) fn combined(memory: &Value, id: &str) -> bool {
@@ -102,8 +112,8 @@ pub(super) fn retire_journal(board: &mut MeetingTopics) {
     }
 }
 
-/// Point saved hints about a retired topic to the one that has their subject.
-fn redirect(memory: &mut Value, from: &str, home: impl Fn(&Value) -> String) {
+/// Change every saved hint about a topic. The key holds its topic ID.
+fn each_hint(memory: &mut Value, topic: &str, mut change: impl FnMut(&mut Value, &str)) {
     for (list, key) in [
         ("history", "id"),
         ("pins", "id"),
@@ -111,11 +121,20 @@ fn redirect(memory: &mut Value, from: &str, home: impl Fn(&Value) -> String) {
     ] {
         let rows = memory.get_mut(list).and_then(Value::as_array_mut);
         for row in rows.into_iter().flatten() {
-            if row[key] == from {
-                row[key] = json!(home(row));
+            if row[key] == topic {
+                change(row, key);
             }
         }
     }
+}
+/// Hints name their question by intent. Follow intents that a merge changed.
+fn relink(memory: &mut Value, topic: &str, renamed: &[(String, String)]) {
+    each_hint(memory, topic, |row, _| {
+        let intent = row["question_intent"].as_str().or(row["intent"].as_str());
+        if let Some((_, now)) = renamed.iter().find(|(old, _)| intent == Some(old)) {
+            row["question_intent"] = json!(now);
+        }
+    });
 }
 
 /// Replace a topic with the ones it was split into, in the same place. The
@@ -149,7 +168,25 @@ pub(super) fn replace(board: &mut MeetingTopics, at: usize, parts: Vec<Topic>) {
     if !board.memory.is_object() {
         board.memory = json!({});
     }
-    redirect(&mut board.memory, &from, home);
+    each_hint(&mut board.memory, &from, |row, key| {
+        row[key] = json!(home(row));
+    });
+    // An offer to merge the old topic means the part with its subject.
+    let rows = board
+        .memory
+        .get_mut("history")
+        .and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten() {
+        let part = json!(home(row));
+        let targets = row.get_mut("targets").and_then(Value::as_array_mut);
+        for target in targets.into_iter().flatten().filter(|id| **id == from) {
+            *target = part.clone();
+        }
+    }
+    let offer = board.memory["merge_offer"].as_array();
+    if offer.is_some_and(|pair| pair.iter().any(|id| *id == from)) {
+        board.memory["merge_offer"] = Value::Null;
+    }
     // The former titles now name only a part of their subject, if any.
     let memory = &board.memory;
     let stale = memory[TITLES].as_object().into_iter().flatten();
@@ -217,21 +254,7 @@ fn separate_intents(board: &mut MeetingTopics, from: usize, to: usize) {
             renamed.push((std::mem::replace(&mut q.intent, intent.clone()), intent));
         }
     }
-    for row in board
-        .memory
-        .get_mut("history")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter(|row| row["id"] == source)
-    {
-        if let Some((_, intent)) = renamed
-            .iter()
-            .find(|(old, _)| row["question_intent"] == *old)
-        {
-            row["question_intent"] = json!(intent);
-        }
-    }
+    relink(&mut board.memory, &source, &renamed);
 }
 
 /// Whether two questions ask the same thing. Symbols can carry the meaning.
@@ -307,7 +330,8 @@ pub(super) fn cites(h: &store::Highlight, row: &Value) -> bool {
 }
 pub(super) fn same_source(a: &Value, b: &Value) -> bool {
     // Evidence from before turns had IDs only has its position.
-    a["turn_id"] == b["turn_id"]
+    a.is_object()
+        && a["turn_id"] == b["turn_id"]
         && a["quote"] == b["quote"]
         && (a["turn_id"].is_u64() || a["index"] == b["index"])
 }
@@ -316,8 +340,11 @@ pub(super) fn timeline(topic: &Topic) -> impl Iterator<Item = &Value> {
     rows.into_iter().flatten()
 }
 /// Add a citation unless the same words are listed already. Older versions
-/// kept replaced wording on the row.
+/// kept replaced wording on the row. A damaged row is dropped.
 pub(super) fn cite(rows: &mut Vec<Value>, mut row: Value) {
+    if !row.is_object() {
+        return;
+    }
     let Some(known) = rows.iter_mut().find(|v| same_source(v, &row)) else {
         rows.push(row);
         return;
@@ -404,6 +431,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
     let mut results = Vec::new();
     let mut aliases = Vec::new();
     let mut reworded = Vec::new();
+    let mut folded = Vec::new();
     let mut settled = false;
     let mut counter = dest
         .fields
@@ -427,6 +455,9 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
             aliases.push((q.question_id.clone(), same.question_id.clone()));
         }
         reworded.push((q.text.clone(), same.text.clone()));
+        if !q.intent.is_empty() && q.intent != same.intent {
+            folded.push((q.intent.clone(), same.intent.clone()));
+        }
         if replaces(&q, same) {
             settled |= deferred(same);
             same.state = q.state;
@@ -468,7 +499,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
                 }
             }
             let twin = &dest.related[at];
-            if h.kind == store::Kind::Action {
+            if h.has_task() {
                 results.push((task, tasks::task_id(dest, twin, at)));
             }
             twin.entry_id.clone()
@@ -483,7 +514,7 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
                 }
             }
             let entry = copy.entry_id.clone();
-            if copy.kind == store::Kind::Action {
+            if copy.has_task() {
                 dest.fields.entry("task_origins").or_insert(json!({}))[&entry] = json!(task);
             }
             dest.related.push(copy);
@@ -564,7 +595,8 @@ pub(super) fn combine(board: &mut MeetingTopics, from: &str, to: &str) -> Result
         row["state"] = json!(Stage::Addressed);
         row["completed_merge"] = json!(true);
     }
-    redirect(&mut board.memory, from, |_| to.to_owned());
+    relink(&mut board.memory, from, &folded);
+    each_hint(&mut board.memory, from, |row, key| row[key] = json!(to));
     board.memory[MERGED][from] = json!(to);
     board.memory[TITLES][hint_key(&source.title)] = json!(to);
     board.memory["merge_offer"] = Value::Null;
@@ -830,6 +862,10 @@ impl Hint {
             Some(id) => id.to_owned(),
             None => successor(board, &self.topic).to_owned(),
         };
+        if let Some(targets) = row.and_then(|row| row["targets"].as_array()) {
+            let targets = targets.iter().filter_map(Value::as_str);
+            self.merge_targets = targets.map(str::to_owned).collect();
+        }
     }
 }
 #[cfg(test)]
