@@ -1036,9 +1036,10 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         }
         let ready=quality.is_ok();
         errors.extend(store::export(&dir).err());
+        let mut second_pass_applied = false;
         if let Some(engine) = engine {
             if errors.is_empty() && !c.private && !meeting.private_meeting && let Ok(archive) = &quality {
-                quality::second_pass::run(&dir, &c, archive, &engine).await;
+                second_pass_applied = quality::second_pass::run(&dir, &c, archive, &engine).await;
             } else if !c.private && !meeting.private_meeting {
                 diagnostics::speech(&dir, "cohere_second_pass_skipped", 1, c.offset_ms, false);
             }
@@ -1049,7 +1050,7 @@ async fn stop(app: &App, manual: String) -> Result<serde_json::Value> {
         let last_computer=c.spans.iter().filter_map(|(&(_,src),&(end,_))|(src==1).then_some(end)).max();
         let speakers=ready && use_speakers && last_computer.is_some();
         let live_track=speakers && last_computer.is_some_and(|end|voices::reusable(&c, end));
-        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"live_track":live_track,"ms":meeting.duration,"astra_failed":rolling_error.is_some()}))
+        Ok(serde_json::json!({"error":warning,"suggestions":c.discovery.candidates(),"quality":ready,"speakers":speakers,"live_track":live_track,"ms":meeting.duration,"astra_failed":rolling_error.is_some(),"second_pass_applied":second_pass_applied}))
     }
     .await;
     *app.processing.lock().unwrap() = false;

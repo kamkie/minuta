@@ -142,17 +142,22 @@ fn corrected_guidance(
         );
     }
     guidance["corrected_turn"] = json!(row.turn_id);
-    guidance["original_asr"] = json!(row.raw_text);
+    guidance["original_asr"] = json!(row.original_wording(rows));
     guidance["corrected_text"] = json!(row.visible());
+    let contributed = |id| {
+        id == row.turn_id
+            || row
+                .resegment
+                .as_ref()
+                .is_some_and(|s| s.group.contains(&id))
+    };
     // Older entries may have fallen outside the compact live topic window.
     guidance["affected_entries"] = json!(
         topics
             .iter()
-            .flat_map(
-                |t| t.related.iter().filter(|h| h.turn_id == row.turn_id).map(
-                    move |h| json!({"id":board::topic_key(t),"entry_id":h.entry_id,"text":h.text})
-                )
-            )
+            .flat_map(|t| t.related.iter().filter(|h| contributed(h.turn_id)).map(
+                move |h| json!({"id":board::topic_key(t),"entry_id":h.entry_id,"text":h.text})
+            ))
             .collect::<Vec<_>>()
     );
     guidance["review"] = json!(
@@ -161,14 +166,27 @@ fn corrected_guidance(
     guidance["affected_topics"] = json!(
         topics
             .iter()
-            .filter(|t| t.related.iter().any(|h| h.turn_id == row.turn_id)
+            .filter(|t| t.related.iter().any(|h| contributed(h.turn_id))
                 || t.fields
                     .get("timeline")
                     .and_then(Value::as_array)
-                    .is_some_and(|events| events.iter().any(|e| e["turn_id"] == row.turn_id)))
+                    .is_some_and(|events| events
+                        .iter()
+                        .any(|e| e["turn_id"].as_u64().is_some_and(contributed))))
             .map(board::topic_key)
             .collect::<Vec<_>>()
     );
+}
+
+// A repair on a hidden contributor needs the complete visible reading.
+pub(super) fn repaired_caption(row: &TranscriptTurn, rows: &[TranscriptTurn]) -> bool {
+    !row.hidden()
+        && (row.automatically_repaired()
+            || row.resegment.as_ref().is_some_and(|join| {
+                rows.iter().any(|r| {
+                    r.hidden() && join.group.contains(&r.turn_id) && r.automatically_repaired()
+                })
+            }))
 }
 
 // The intervening transcript is context, not another batch of new speech.
@@ -191,7 +209,7 @@ fn repair_batch(
             break;
         }
         queue.pop_front();
-        if row.manual_edit.is_none() && !live::muted_line(line) && row.automatically_repaired() {
+        if row.manual_edit.is_none() && !live::muted_line(line) && repaired_caption(row, rows) {
             if ids.is_empty() {
                 bytes = line.len();
             }

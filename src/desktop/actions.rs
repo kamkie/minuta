@@ -1225,6 +1225,7 @@ impl Desktop {
                     .map_or(true, |s| s["error"].as_str().is_some_and(|e| !e.is_empty()));
                 if let Ok(status) = r {
                     v.meter["ms"] = status["ms"].clone();
+                    v.session.second_pass_reload = status["second_pass_applied"] == true;
                     let reuse=v.mode().reuse_live_track(&status);
                     v.session.pending_speakers = status["speakers"] == true && !reuse;
                     v.log_fields(json!({"kind":"stop_speakers","reuse_live":reuse,"full_pass":v.session.pending_speakers}));
@@ -1282,6 +1283,12 @@ impl Desktop {
                     if !v.recording {
                         v.summary = saved.document.summary;
                         v.meter["costs"] = json!(saved.document.costs);
+                        if std::mem::take(&mut v.session.second_pass_reload)
+                            && v.analysis_enabled()
+                            && (v.prefs.automatic || v.prefs.auto_notes)
+                        {
+                            v.queue_repairs(&saved.document.turns);
+                        }
                         v.update_captions(saved.document.transcript, saved.document.turns, cx);
                     }
                 }
@@ -1744,8 +1751,8 @@ impl Desktop {
         self.session.repair_rechecks = rows
             .iter()
             .filter(|r| {
-                r.automatically_repaired()
-                    && (rolling && pending.contains(&r.turn_id)
+                assistant::repaired_caption(r, rows)
+                    && ((rolling || self.session.finishing) && pending.contains(&r.turn_id)
                         || before.get(&r.turn_id).is_some_and(|old| {
                             *old != r.visible()
                                 && (!astra(r)

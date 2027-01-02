@@ -118,6 +118,7 @@ pub(super) struct MeetingSession {
     pub quality_filter: String,
     pub gap: Option<usize>,
     pub pending_repair: bool,
+    pub second_pass_reload: bool,
     pub pending_astra: Option<crate::quality::AstraBackend>,
     pub pending_speakers: bool,
     pub drafts: drafts::Drafts,

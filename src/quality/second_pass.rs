@@ -318,13 +318,19 @@ async fn reconcile<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
     Ok("cohere_second_pass_applied")
 }
 
-pub(crate) async fn run(dir: &Path, c: &Captions, before: &Archive, engine: &cohere::Engine) {
+pub(crate) async fn run(
+    dir: &Path,
+    c: &Captions,
+    before: &Archive,
+    engine: &cohere::Engine,
+) -> bool {
     let status = reconcile(dir, c, before, Duration::from_secs(15), |pcm| async move {
         engine.second_pass(&pcm).await
     })
     .await
     .unwrap_or("cohere_second_pass_failed");
     diagnostics::speech(dir, status, 1, c.offset_ms, false);
+    status == "cohere_second_pass_applied"
 }
 
 #[cfg(test)]
