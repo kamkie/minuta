@@ -50,28 +50,35 @@ fn eligible(t: &Turn, c: &Captions, file: &str) -> bool {
         && !c.mute.exclusions(a, b).iter().any(|&(x, y)| x < b && y > a)
 }
 
-// Keep cuts on the physical recording clock. Never span a missing, excluded,
-// interrupted or edited row. A short tail remains exactly as it was.
+// Ranges address the combined archive, but only computer captions determine
+// continuity. Interleaved microphone rows stay in place and break joins.
 fn windows(archive: &Archive, c: &Captions) -> Vec<Range<usize>> {
     let turns = &archive.sheet.turns;
     let mut result = Vec::new();
+    let remote: Vec<_> = turns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (t.source == 1).then_some(i))
+        .collect();
     let mut i = 0;
-    while i < turns.len() && result.len() < LIMIT {
-        if !eligible(&turns[i], c, &archive.latest) {
+    while i < remote.len() && result.len() < LIMIT {
+        let start = remote[i];
+        if !eligible(&turns[start], c, &archive.latest) {
             i += 1;
             continue;
         }
-        let start = i;
+        let mut last = start;
         i += 1;
-        while i < turns.len()
-            && turns[i].start == turns[i - 1].end
-            && turns[i].end.saturating_sub(turns[start].start) <= MAX_MS
-            && eligible(&turns[i], c, &archive.latest)
+        while let Some(&next) = remote.get(i)
+            && turns[next].start == turns[last].end
+            && turns[next].end.saturating_sub(turns[start].start) <= MAX_MS
+            && eligible(&turns[next], c, &archive.latest)
         {
+            last = next;
             i += 1;
         }
-        if (MIN_MS..=MAX_MS).contains(&(turns[i - 1].end - turns[start].start)) {
-            result.push(start..i);
+        if (MIN_MS..=MAX_MS).contains(&(turns[last].end - turns[start].start)) {
+            result.push(start..last + 1);
         }
     }
     result
@@ -112,7 +119,7 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
     let origin = turns[0].start;
     let mut at = 0;
     let mut ranges = Vec::new();
-    for t in turns.iter() {
+    for (index, t) in turns.iter().enumerate().filter(|(_, t)| t.source == 1) {
         let start = at;
         while at < words.len() && origin + (words[at].1 + words[at].2) / 2 < t.end {
             at += 1;
@@ -120,9 +127,12 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
         if at == start {
             return false;
         }
-        ranges.push(start..at);
+        ranges.push((index, start..at));
     }
-    for (t, range) in turns.iter_mut().zip(ranges) {
+    let mut joinable = vec![false; turns.len()];
+    for (index, range) in ranges {
+        let t = &mut turns[index];
+        let original = speakers::number(t.speaker());
         let text = words[range.clone()]
             .iter()
             .map(|w| w.0.trim())
@@ -156,8 +166,12 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
         } else {
             "Rozmówcy".into()
         };
+        let row = t.layer.as_mut().unwrap();
+        joinable[index] =
+            !row.mixed_voices && original.is_some() && original == speakers::number(&speaker);
+        row.dialogue = parts;
         t.line = t.format_line(&speaker, &text);
-        t.layer.as_mut().unwrap().dialogue = parts;
+
     }
     // Join forced cuts only for an unambiguous single speaker. The existing
     // overlay maps words back to their contributing spans and supports Undo.
@@ -166,7 +180,8 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
         let first = i;
         i += 1;
         while i < turns.len()
-            && speakers::number(turns[first].speaker()).is_some()
+            && joinable[first]
+            && joinable[i]
             && turns[i].speaker() == turns[first].speaker()
             && !sentence_end(turns[i - 1].text())
         {

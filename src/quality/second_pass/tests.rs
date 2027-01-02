@@ -153,6 +153,30 @@ fn sentence_and_speaker_boundaries_keep_absolute_word_times() {
     assert_eq!(speakers::number(&parts[2].speaker), Some(6));
 }
 
+#[test]
+fn interleaved_microphone_does_not_break_decode_or_join_the_sides() {
+    let temp = tempfile::tempdir().unwrap();
+    let (c, mut a) = fixture(temp.path(), 4);
+    let mic = Turn {
+        start: 64000,
+        end: 64600,
+        source: 0,
+        line: "[01:04] Ja · Mhm.".into(),
+        ..Default::default()
+    };
+    a.sheet.turns.insert(1, mic.clone());
+    assert_eq!(windows(&a, &c).first(), Some(&(0..5)));
+    assert!(apply(
+        &mut a.sheet.turns,
+        &words(),
+        &[(0, 1), (5000, 1), (10000, 1), (15000, 1)],
+        0
+    ));
+    assert!(a.sheet.turns[1] == mic);
+    assert_eq!(a.sheet.turns[0].text(), "Nowa");
+    assert_eq!(a.sheet.turns[2].text(), "wersja.");
+}
+
 #[tokio::test]
 async fn failures_and_a_dropped_english_turn_preserve_pass_one() {
     let temp = tempfile::tempdir().unwrap();
