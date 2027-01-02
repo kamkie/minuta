@@ -2760,6 +2760,102 @@ fn citation_history_sample(v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>)
 }
 
 #[gpui_kit::test]
+fn superseded_shared_facts_of_an_older_merge_are_linked_on_opening(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx, false);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            use super::agent_tools::tests::{LECTURE, LEGACY_MERGE};
+            let dir = v.backend.root.join(ID);
+            crate::store::recover_transcript(&dir, LECTURE).unwrap();
+            std::fs::write(dir.join("topics.json"), LEGACY_MERGE).unwrap();
+            v.click(A::Open(ID.into()), w, cx);
+        })
+    });
+    f.until(cx, |v| v.busy.is_none() && v.id.as_deref() == Some(ID));
+    f.run(cx, |entity, _, cx| {
+        let shared = &entity.read(cx).topics.memory["merges"][0]["shared"];
+        assert_eq!(shared[0][0], 1);
+        assert_eq!(shared[0][1]["entry_id"], "e3-0");
+    });
+}
+
+#[gpui_kit::test]
+fn superseded_reading_is_labeled_apart_after_a_caption_join(cx: &mut TestAppContext) {
+    use crate::store::{Resegmentation, TranscriptTurn};
+    let f = Fixture::new(cx, true);
+    f.resize(cx, 1400., 1080.);
+    f.run(cx, |entity, w, cx| {
+        entity.update(cx, |v, cx| {
+            v.recording = true;
+            v.begin_session();
+            v.sidebar = false;
+            v.prefs.analysis = true;
+            v.ui.no_hints = true;
+            let mut rows = vec![
+                TranscriptTurn::new(1, "No date was given."),
+                TranscriptTurn::new(2, "It opened in 1921."),
+                TranscriptTurn::new(3, "I read 1923."),
+            ];
+            for (row, text) in rows
+                .iter_mut()
+                .zip(["No date was given. It opened in 1921.", ""])
+            {
+                row.resegment = Some(Resegmentation {
+                    group: vec![1, 2],
+                    text: text.into(),
+                });
+            }
+            let lines = rows
+                .iter()
+                .map(|r| format!("[17:2{}] Ada · {}", r.turn_id, r.visible()))
+                .collect::<Vec<_>>();
+            v.update_captions(lines.join("\n"), rows, cx);
+            v.topics = serde_json::from_value(serde_json::json!({"topics":[{
+                "title":"Opening","id":"opening","status":"open",
+                "related":[
+                    {"kind":"observation","entry_id":"e1","turn_id":2,"text":"Opened in 1921","quote":"1921",
+                     "superseded":[{"kind":"observation","entry_id":"e1","turn_id":1,"text":"Date not given","quote":"No date"}]},
+                    {"kind":"observation","entry_id":"e2","turn_id":3,"text":"Ada read 1923","quote":"1923"}],
+                "timeline":[{"turn_id":1,"quote":"No date"},{"turn_id":2,"quote":"1921"},{"turn_id":3,"quote":"1923"}]
+            }]}))
+            .unwrap();
+            v.session.topic_history.insert("opening".into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Without a summary the card shows each current fact once.
+        assert_eq!(w.find("topic-fact-0-0").label(), Some("Opened in 1921"));
+        assert_eq!(w.find("topic-fact-0-1").label(), Some("Ada read 1923"));
+        assert_eq!(w.find("topic-0/current-1").label(), Some("Opened in 1921"));
+        assert_eq!(
+            w.find("topic-0/earlier-1-0").label(),
+            Some("Earlier version · Date not given")
+        );
+        assert_eq!(w.find("topic-0/current-3").label(), Some("Ada read 1923"));
+        assert!(w.find_all("topic-0/earlier-3-0").is_empty());
+        w.click(r#"TopicQuote("opening", 1)"#, cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("topic-0/earlier-1-0").label(),
+            Some("Earlier version · Date not given\n“No date”")
+        );
+        entity.update(cx, |v, cx| {
+            let summary = "Opened in 1921. Ada read 1923.";
+            v.topics.topics[0]
+                .fields
+                .insert("summary".into(), summary.into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("topic-summary", 0usize)).label(),
+            Some("Opened in 1921. Ada read 1923.")
+        );
+        assert!(w.find_all("topic-fact-0-0").is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn timeline_citations_show_revisions_without_an_ambiguous_jump(cx: &mut TestAppContext) {
     let f = Fixture::new(cx, true);
     f.resize(cx, 1400., 1080.);
@@ -2773,7 +2869,7 @@ fn timeline_citations_show_revisions_without_an_ambiguous_jump(cx: &mut TestAppC
         assert_eq!(w.find_all("quote-0-1").len(), 1);
         assert_eq!(
             w.find("topic-0/revisions-0").label(),
-            Some("Review pending · Review complete")
+            Some("Earlier version · Review pending\nEarlier version · Review complete")
         );
         for id in [3, 4] {
             assert!(

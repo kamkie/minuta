@@ -193,6 +193,51 @@ pub struct Highlight {
     pub owner: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub deadline: String,
+    /// Readings this entry replaced, oldest first, each with its own source.
+    /// They belong to the entry, so a split, merge, Undo or save moves both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<Highlight>,
+}
+
+impl Highlight {
+    /// Repeats a statement apart from spacing and a final full stop. Signs,
+    /// units and letter case can carry meaning, so they count as a change.
+    pub fn restates(&self, old: &Highlight) -> bool {
+        let words = |s: &str| {
+            let text = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.trim_end_matches('.').to_owned()
+        };
+        words(&self.text) == words(&old.text)
+            && (&self.owner, &self.deadline) == (&old.owner, &old.deadline)
+    }
+
+    /// The same statement from the same words, under any entry ID.
+    pub fn same_reading(&self, other: &Highlight) -> bool {
+        (self.turn_id, self.kind, &self.quote, &self.text)
+            == (other.turn_id, other.kind, &other.quote, &other.text)
+            && (&self.owner, &self.deadline) == (&other.owner, &other.deadline)
+    }
+
+    /// Remove readings that another topic contributed. Returns false if
+    /// nothing else is left.
+    pub fn disown(&mut self, foreign: &[Highlight]) -> bool {
+        let theirs = |h: &Highlight| foreign.iter().any(|f| f.same_reading(h));
+        self.superseded.retain(|h| !theirs(h));
+        !theirs(self) || self.withdraw()
+    }
+
+    /// Without its evidence the latest earlier reading stands again under the
+    /// same entry ID. Returns false if there is none.
+    pub fn withdraw(&mut self) -> bool {
+        let Some(mut earlier) = self.superseded.pop() else {
+            return false;
+        };
+        earlier.superseded = std::mem::take(&mut self.superseded);
+        // A merge can have renumbered the entry since that reading.
+        earlier.entry_id = std::mem::take(&mut self.entry_id);
+        *self = earlier;
+        true
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

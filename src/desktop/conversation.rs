@@ -4,7 +4,7 @@ use super::{
     store::{AnswerState, Highlight, Kind, MeetingTopics, SpokenQuestion, Topic, TopicStatus},
 };
 use serde_json::{Value, json};
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 fn field(v: &Value, key: &str, limit: usize) -> String {
     v[key]
@@ -480,6 +480,32 @@ pub(super) fn revise_source(
     sync_questions(item);
 }
 
+/// Topics in which a later statement took the place of a fact. A summary
+/// written before that hides the current fact on the card.
+pub(super) fn replaced_facts(before: &[Topic], after: &[Topic]) -> BTreeSet<String> {
+    let mut topics = BTreeSet::new();
+    for topic in after {
+        let id = super::board::topic_key(topic);
+        let Some(prior) = before.iter().find(|t| super::board::topic_key(t) == id) else {
+            continue;
+        };
+        let replaced = |h: &Highlight| match prior.related.iter().find(|o| o.entry_id == h.entry_id)
+        {
+            Some(old) => !h.restates(old),
+            // Recorded and replaced in one update.
+            None => !h.superseded.is_empty(),
+        };
+        if topic
+            .related
+            .iter()
+            .any(|h| h.kind != Kind::Question && replaced(h))
+        {
+            topics.insert(id);
+        }
+    }
+    topics
+}
+
 pub(super) fn sync_questions(item: &mut Topic) {
     if item.fields.get("manual") == Some(&Value::Bool(true)) {
         return;
@@ -642,7 +668,20 @@ pub(super) fn merge(
     memory.as_object_mut()?.remove("reviews");
     let mut proposals = vec![];
     let prior_len = state.topics.len();
-    let mut updated = std::collections::BTreeSet::new();
+    let mut updated = BTreeSet::new();
+    // A summary that changed while this reply was prepared is newer than it.
+    let newer = state
+        .topics
+        .iter()
+        .filter(|t| {
+            let id = super::board::topic_key(t);
+            before.iter().any(|old| {
+                super::board::topic_key(old) == id
+                    && old.fields.get("summary") != t.fields.get("summary")
+            })
+        })
+        .map(super::board::topic_key)
+        .collect::<BTreeSet<_>>();
     for change in changes {
         let turn = if let Some(id) = change["turn_id"].as_u64() {
             available.iter().find(|t| t["turn_id"] == id)
@@ -995,7 +1034,7 @@ pub(super) fn merge(
             rows.sort_by_key(|r| r["index"].as_u64());
         }
         let summary = field(change, "summary", 600);
-        if change["summary"].is_string() {
+        if change["summary"].is_string() && !newer.contains(&super::board::topic_key(&item)) {
             if summary.is_empty() {
                 item.fields.remove("summary");
             } else {
@@ -1061,6 +1100,7 @@ pub(super) fn merge(
                     quote: quote.clone(),
                     owner: detail("owner"),
                     deadline: detail("deadline"),
+                    superseded: vec![],
                 },
                 proof.clone(),
             );
@@ -1290,13 +1330,25 @@ pub(super) fn reconcile_turns(
         if changed {
             topic.fields.remove("summary");
         }
-        topic.related.retain(|h| {
+        let cited = |h: &Highlight| {
             rows.iter().any(|r| {
                 !muted.contains(&r.turn_id)
                     && r.turn_id == h.turn_id
                     && (r.supports(&h.quote) || r.visible().contains(&h.quote))
             })
+        };
+        let mut withdrawn = false;
+        topic.related.retain_mut(|h| {
+            h.superseded.retain(cited);
+            cited(h) || {
+                let stands = h.withdraw();
+                withdrawn |= stands;
+                stands
+            }
         });
+        if withdrawn {
+            topic.fields.remove("summary");
+        }
         if let Some(rows_history) = topic
             .fields
             .get_mut("timeline")
@@ -1912,10 +1964,14 @@ mod tests {
         assert_eq!(item.related[0].text, "Prefer Shift");
         assert_eq!(item.related[1].text, "Other proposal");
         assert!(!item.fields.contains_key("summary"));
+        let earlier = &item.related[0].superseded;
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].text, "Shift or Ctrl");
         assert_eq!(
-            item.fields["timeline"][0]["revisions"],
-            json!(["Shift or Ctrl"])
+            (earlier[0].turn_id, earlier[0].quote.as_str()),
+            (33, "Shift or Ctrl")
         );
+        assert!(item.related[1].superseded.is_empty());
     }
 
     #[test]

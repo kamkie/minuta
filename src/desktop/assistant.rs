@@ -393,6 +393,7 @@ fn merge_targeted(
     }
     let mut turns = turns(transcript, &rows[..new.end], 0);
     conversation::trace_joins(&mut turns, rows);
+    let prior = topics.topics.clone();
     conversation::merge(
         topics,
         context.before,
@@ -402,6 +403,26 @@ fn merge_targeted(
         context.notes,
     )
     .ok_or(bad)?;
+    let rewritten = data["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| change["summary"].is_string())
+        .filter_map(|change| change["id"].as_str())
+        .map(|id| merge::destination(&topics.memory, id).to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    let replaced = conversation::replaced_facts(&prior, &topics.topics);
+    for topic in &mut topics.topics {
+        let id = board::topic_key(topic);
+        // A summary that changed after this request was sent is newer.
+        let sent = context.before.iter().find(|t| board::topic_key(t) == id);
+        if replaced.contains(&id)
+            && !rewritten.contains(&id)
+            && sent.is_some_and(|t| t.fields.get("summary") == topic.fields.get("summary"))
+        {
+            topic.fields.remove("summary");
+        }
+    }
     let mut audio_checks =
         crate::quality::audio_checks(&data, turns.get(recent).unwrap_or_default());
     if new.len() == 1 || !targets.is_empty() {
@@ -1684,6 +1705,9 @@ impl Desktop {
             topic
                 .related
                 .retain(|fact| fact.kind != store::Kind::Question || topic.questions.is_empty());
+            for fact in &mut topic.related {
+                fact.superseded.clear();
+            }
             let limit = 8;
             if topic.related.len() > limit {
                 topic.related.drain(..topic.related.len() - limit);
@@ -5720,6 +5744,91 @@ mod tests {
                 assert_eq!(super::batch(&v.transcript,&v.turns,&v.topics.memory).1,1);
                 assert_eq!(v.topics.topics[0].quote,"Balmatros Towers");
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn superseded_fact_without_a_new_summary_drops_the_old_one(cx: &mut gpui_kit::TestAppContext) {
+        let f = crate::desktop::tests::Fixture::new(cx, true);
+        f.run(cx, |entity, _, cx| {
+            entity.update(cx, |v, cx| {
+                let text = "[00:02] Ada · No date given\n[00:09] Ada · It opened in 1921";
+                v.captions(text.into(), cx);
+                v.session.update_highlights = true;
+                let board = json!({"topics":[{"id":"a","title":"Opening","status":"open",
+                    "summary":"The date will follow.","related":[{"kind":"observation","entry_id":"e1",
+                    "text":"Date unknown","turn_id":1,"quote":"No date"}]}]});
+                for (summary, expected) in [
+                    (None, None),
+                    (Some("Opened in 1921."), Some("Opened in 1921.")),
+                    (Some("The date will follow."), Some("The date will follow.")),
+                ] {
+                    v.topics = serde_json::from_value(board.clone()).unwrap();
+                    let mut change = json!({"id":"a","kind":"observation","replaces_id":"e1",
+                        "text":"Opened in 1921","turn_id":2,"quote":"1921"});
+                    if let Some(summary) = summary {
+                        change["summary"] = json!(summary);
+                    }
+                    let sent = super::Sent {
+                        mode: "memory",
+                        tag: super::RequestTag {
+                            meeting_generation: v.generation,
+                            request_id: 7,
+                            snapshot_revision: v.session.revision,
+                        },
+                        snapshot: v.transcript.clone(),
+                        rows: v.turns.clone(),
+                        before: v.topics.topics.clone(),
+                        goal: String::new(),
+                        active: vec![],
+                        first: 1,
+                        cursor: vec![1, 2],
+                        more: false,
+                    };
+                    let reply = json!({"phase":"discussion","changes":[change]});
+                    v.complete_memory(sent, reply.to_string(), None, cx);
+                    let item = &v.topics.topics[0];
+                    assert_eq!(item.related.len(), 1);
+                    assert_eq!(item.related[0].text, "Opened in 1921");
+                    assert_eq!(item.related[0].superseded[0].text, "Date unknown");
+                    assert_eq!(item.related[0].superseded[0].quote, "No date");
+                    let shown = item.fields.get("summary").and_then(|s| s.as_str());
+                    assert_eq!(shown, expected);
+                }
+                // A summary written while the request was running stays.
+                let sent: store::MeetingTopics = serde_json::from_value(board).unwrap();
+                for late in [None, Some("Opened in 1921."), Some("")] {
+                let mut now = sent.clone();
+                now.topics[0].fields["summary"] = json!("Newer account.");
+                let mut change = json!({"id":"a","kind":"observation","replaces_id":"e1",
+                    "text":"Opened in 1921","turn_id":2,"quote":"1921"});
+                if let Some(summary) = late {
+                    change["summary"] = json!(summary);
+                }
+                // A second entry for the topic is no newer than the first.
+                let mut second = json!({"id":"a","kind":"observation","text":"It opened",
+                    "turn_id":2,"quote":"opened"});
+                second["summary"] = change["summary"].clone();
+                let changes = json!([change, second]);
+                super::merge_memory(
+                    &mut now,
+                    &v.transcript,
+                    &v.turns,
+                    &json!({"phase":"discussion","changes":changes}).to_string(),
+                    1..2,
+                    super::MemoryContext {
+                        live: None,
+                        active: &[],
+                        before: &sent.topics,
+                        notes: Some(""),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(now.topics[0].related[0].text, "Opened in 1921");
+                assert_eq!(now.topics[0].related.len(), 2);
+                assert_eq!(now.topics[0].fields["summary"], "Newer account.");
+                }
+            })
         });
     }
 

@@ -78,18 +78,33 @@ pub(super) enum BoardOp {
     },
 }
 
+impl BoardOp {
+    /// Whether the operation writes a summary, going by its own fields only.
+    pub fn summarizes(&self) -> bool {
+        match self {
+            Self::CreateTopic { summary, .. } | Self::UpdateTopic { summary, .. } => {
+                summary.is_some()
+            }
+            Self::SplitTopic { new_summary, .. } => new_summary.is_some(),
+            _ => false,
+        }
+    }
+}
+
 /// Names that the board operations of one call give to their new items. Later
 /// calls of the same turn may use them too.
 #[derive(Clone, Default)]
 pub(super) struct Refs {
     known: std::collections::BTreeMap<String, String>,
+    // An entry ID means something only within its topic.
+    facts: std::collections::BTreeMap<String, (String, String)>,
     // Names whose item was refused, or could mean two things.
     unclear: std::collections::BTreeSet<String>,
 }
 
 impl Refs {
     /// Replace names announced by earlier operations with the assigned IDs.
-    pub fn resolve(&self, op: &mut Value) -> Result<(), Reject> {
+    pub fn resolve(&self, op: &mut Value, board: &MeetingTopics) -> Result<(), Reject> {
         let swap = |value: &mut Value| {
             let Some(name) = value.as_str() else {
                 return Ok(());
@@ -117,7 +132,43 @@ impl Refs {
                     .try_for_each(swap)?;
             }
         }
-        Ok(())
+        let Some(owner) = op["topic_id"].as_str().or(op["source_topic_id"].as_str()) else {
+            return Ok(());
+        };
+        let owner = merge::canonical(board, owner.trim()).to_owned();
+        let swap = |value: &mut Value| {
+            let Some((home, entry)) = value.as_str().and_then(|name| self.facts.get(name)) else {
+                return Ok(());
+            };
+            // A merge renumbers the fact. After a split or a removal the name
+            // must not reach whatever else the topic holds.
+            let (_, entry) = merge::current_entry(&board.memory, home, entry)
+                .filter(|(home, entry)| {
+                    *home == owner
+                        && topic(board, home).is_ok_and(|at| {
+                            let facts = &board.topics[at].related;
+                            facts.iter().any(|h| h.entry_id == *entry)
+                        })
+                })
+                .ok_or_else(|| {
+                    Reject::invalid(
+                        "moved_ref",
+                        "This topic does not hold the fact with this ref. Use the fact's current topic and entry ID.",
+                    )
+                })?;
+            *value = json!(entry);
+            Ok(())
+        };
+        for (key, value) in op.as_object_mut().into_iter().flatten() {
+            if key.ends_with("_id") {
+                swap(value)?;
+            }
+        }
+        op.get_mut("move_entry_ids")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .try_for_each(swap)
     }
 
     /// Refuse a name that already means something else. It stays unusable
@@ -131,7 +182,8 @@ impl Refs {
                 .flat_map(|t| &t.related)
                 .any(|h| h.entry_id == name);
         let first = self.unclear.insert(name.to_owned());
-        if !taken && first && !self.known.contains_key(name) {
+        let named = self.known.contains_key(name) || self.facts.contains_key(name);
+        if !taken && first && !named {
             return Ok(());
         }
         Err(if taken {
@@ -143,6 +195,12 @@ impl Refs {
 
     pub fn name(&mut self, name: &str, id: &str) {
         self.known.insert(name.to_owned(), id.to_owned());
+        self.unclear.remove(name);
+    }
+
+    pub fn name_fact(&mut self, name: &str, topic: &str, entry: &str) {
+        self.facts
+            .insert(name.to_owned(), (topic.to_owned(), entry.to_owned()));
         self.unclear.remove(name);
     }
 }
@@ -209,6 +267,10 @@ pub(super) fn topic(board: &MeetingTopics, id: &str) -> Result<usize, Reject> {
 fn topic_item(id: &str) -> String {
     format!("topic:{id}")
 }
+/// A rename or a new status leaves the summary as it was.
+pub(super) fn summary_item(id: &str) -> String {
+    format!("summary:{id}")
+}
 fn fact_item(topic: &str, entry: &str) -> String {
     format!("fact:{topic}/{entry}")
 }
@@ -253,7 +315,9 @@ pub(super) fn items(board: &MeetingTopics) -> impl Iterator<Item = (String, u64)
                 fingerprint(&(&q.text, q.state, &q.known, &q.gaps, sources, answer)),
             )
         });
-        std::iter::once((topic_item(&id), meta))
+        let summary = fingerprint(&t.fields.get("summary"));
+        [(topic_item(&id), meta), (summary_item(&id), summary)]
+            .into_iter()
             .chain(facts)
             .chain(questions)
             .collect::<Vec<_>>()
@@ -586,11 +650,11 @@ pub(super) fn apply(
             {
                 change["follow_up"] = json!(board.topics[i].questions[n].intent);
             }
-            if let Some(entry) = replaces_entry_id
+            let target = replaces_entry_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(entry) = target {
                 if !board.topics[at].related.iter().any(|h| h.entry_id == entry) {
                     return Err(Reject::invalid("unknown_entry", ""));
                 }
@@ -602,6 +666,8 @@ pub(super) fn apply(
             let entry = item
                 .related
                 .iter()
+                // Another entry can already say the same in the same words.
+                .filter(|h| target.is_none_or(|id| h.entry_id == id))
                 .find(|h| h.turn_id == turn_id && h.text == text && h.quote == quote)
                 .map(|h| (h.entry_id.clone(), h.follow_up.clone()))
                 .ok_or_else(rejected)?;
@@ -805,7 +871,12 @@ pub(super) fn apply(
                     revised(&fact.quote)?;
                     let old = fact.quote.clone();
                     if retract {
-                        item.related.remove(n);
+                        // Other readings of this caption need their words in it.
+                        fact.superseded
+                            .retain(|h| h.turn_id != turn_id || row.visible().contains(&h.quote));
+                        if !fact.withdraw() {
+                            item.related.remove(n);
+                        }
                     } else {
                         if let Some(text) = &text {
                             changed = fact.text != *text;
@@ -990,7 +1061,6 @@ fn split(
         .partition(|q| ids.contains(&q.question_id));
     item.questions = kept;
     let mut stay = Vec::new();
-    let mut moved = Vec::new();
     for (i, h) in std::mem::take(&mut item.related).into_iter().enumerate() {
         // The board also lists a question among the topic's entries.
         let asked = h.kind == Kind::Question && gone.iter().any(|q| q.text == h.text);
@@ -1003,7 +1073,6 @@ fn split(
             let id = tasks::task_id(item, &h, i);
             target.fields.entry("task_origins").or_insert(json!({}))[&h.entry_id] = json!(id);
         }
-        moved.push(h.entry_id.clone());
         target.related.push(h);
     }
     item.related = stay;
@@ -1018,34 +1087,20 @@ fn split(
         target.fields.insert("next_entry".into(), next.clone());
     }
     // Copy the cited history. The source still shows how its account evolved.
-    let cited = |row: &Value| {
-        target
-            .related
-            .iter()
-            .any(|h| row["turn_id"] == h.turn_id && row["quote"] == h.quote)
+    let current = |row: &Value| {
+        target.related.iter().any(|h| merge::cites(h, row))
             || target
                 .questions
                 .iter()
                 .flat_map(|q| q.sources.iter().chain(&q.answer))
                 .any(|proof| row["turn_id"] == proof["turn_id"])
     };
-    let mut timeline = Vec::new();
-    for row in item
-        .fields
-        .get("timeline")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .chain(item.fields.get("evidence"))
-    {
-        if cited(row) && !timeline.contains(row) {
-            timeline.push(row.clone());
-        }
-    }
+    let mut timeline = merge::split_rows(&board.memory, item, &target);
     timeline.sort_by_key(|row| row["index"].as_u64());
-    if let Some(proof) = timeline.last() {
-        target.fields.insert("evidence".into(), proof.clone());
+    let proof = timeline.iter().rfind(|row| current(row)).cloned();
+    if let Some(proof) = proof {
         target.quote = proof["quote"].as_str().unwrap_or_default().into();
+        target.fields.insert("evidence".into(), proof);
         let kind = target.related.last().map_or(Kind::Question, |h| h.kind);
         target.fields.insert("kind".into(), json!(kind));
     }
@@ -1059,8 +1114,8 @@ fn split(
         .map(merge::asked)
         .collect::<Vec<_>>();
     board.topics.push(target);
-    // Undoing an earlier merge must leave these entries here.
-    merge::moved_out(&mut board.memory, &from, &moved, &asked);
+    // Undoing an earlier merge must leave these questions here.
+    merge::moved_out(&mut board.memory, &from, &asked);
     Ok(
         json!({"topic_id":to,"source_topic_id":from,"moved":ids.len(),
         "fact_count":count,"source_fact_count":left}),
