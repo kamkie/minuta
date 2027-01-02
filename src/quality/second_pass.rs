@@ -115,7 +115,7 @@ fn sentence_end(text: &str) -> bool {
 
 // Preserve the physical IDs, raw quotes and recording spans behind each
 // presentation. A word straddling a cut belongs to the side with its midpoint.
-fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offset: u64) -> bool {
+fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], c: &Captions) -> bool {
     let origin = turns[0].start;
     let mut at = 0;
     let mut ranges = Vec::new();
@@ -157,8 +157,19 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
                     .iter()
                     .map(|&(ms, id)| ((origin + ms).max(t.start), id))
                     .collect();
-                parts.extend(dialogue::speaker_parts(&sentence, votes, offset));
+                parts.extend(dialogue::speaker_parts(
+                    &sentence,
+                    votes,
+                    c.voices.voice_offset(),
+                ));
                 start = i + 1;
+            }
+        }
+        let row = t.layer.as_mut().unwrap();
+        for (i, part) in parts.iter_mut().enumerate() {
+            if let Some(name) = c.part_name(row.turn_id, i, part) {
+                part.speaker.clone_from(name);
+                row.speaker_locked = true;
             }
         }
         let speaker = if parts.len() == 1 {
@@ -166,12 +177,10 @@ fn apply(turns: &mut [Turn], words: &[cohere::Word], labels: &[(u64, u8)], offse
         } else {
             "Rozmówcy".into()
         };
-        let row = t.layer.as_mut().unwrap();
         joinable[index] =
             !row.mixed_voices && original.is_some() && original == speakers::number(&speaker);
         row.dialogue = parts;
         t.line = t.format_line(&speaker, &text);
-
     }
     // Join forced cuts only for an unambiguous single speaker. The existing
     // overlay maps words back to their contributing spans and supports Undo.
@@ -272,9 +281,8 @@ async fn stage<F: Future<Output = Result<Vec<cohere::Word>>> + Send>(
             diagnostics::speech(dir, "cohere_second_pass_gap", 1, start, false);
             continue;
         }
-        let offset = c.voices.voice_offset();
         let labels = window_labels(c, turns, &frames, &words, &mut votes).await?;
-        if apply(turns, &words, &labels, offset) {
+        if apply(turns, &words, &labels, c) {
             accepted += 1;
         } else {
             diagnostics::speech(dir, "cohere_second_pass_empty_row", 1, start, false);

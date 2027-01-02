@@ -133,7 +133,8 @@ fn exclusive_midpoints_in_one_gap_including_both_edges() {
 #[test]
 fn sentence_and_speaker_boundaries_keep_absolute_word_times() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, mut a) = fixture(dir.path(), 1);
+    let (mut c, mut a) = fixture(dir.path(), 1);
+    c.voices = voices::Timeline::resume("[00:00] Speaker 4 (?) · Earlier");
     let w = vec![
         ("Tak.".into(), 10, 300),
         ("Tak".into(), 420, 900),
@@ -143,7 +144,7 @@ fn sentence_and_speaker_boundaries_keep_absolute_word_times() {
         &mut a.sheet.turns,
         &w,
         &[(10, 1), (420, 1), (1800, 2)],
-        4
+        &c
     ));
     let t = &a.sheet.turns[0];
     let parts = t.layer.as_ref().unwrap().parts(&t.line);
@@ -175,7 +176,7 @@ async fn overlap_and_short_replies_use_word_votes_not_the_dominant_speaker() {
             .await
             .unwrap();
         assert_eq!(labels[1].1, id as u8);
-        assert!(apply(turns, &w, &labels, 0));
+        assert!(apply(turns, &w, &labels, &c));
         assert_eq!(speakers::number(turns[1].speaker()), expected);
         assert!(
             turns
@@ -183,6 +184,36 @@ async fn overlap_and_short_replies_use_word_votes_not_the_dominant_speaker() {
                 .all(|t| t.layer.as_ref().unwrap().resegment.is_none())
         );
     }
+}
+
+#[tokio::test]
+async fn timed_split_of_an_unsplit_mixed_turn_keeps_the_named_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, mut a) = with_voices(
+        dir.path(),
+        4,
+        vec![(0, 2000, 1), (2000, 4960, 2), (5040, 20000, 1)],
+    );
+    c.name_voice(dir.path(), 2, "Jan").unwrap();
+    assert!(c.voices.mixed(0, 5000).is_some());
+    assert_eq!(windows(&a, &c).first(), Some(&(0..4)));
+    let mut w = words();
+    w[0].2 = 2000;
+    w.insert(1, ("Yes.".into(), 2000, 4960));
+    let turns = &mut a.sheet.turns;
+    let labels = window_labels(
+        &c,
+        turns,
+        &c.voices.frames(0, 20000),
+        &w,
+        &mut voices::TimedVotes::without_models().await,
+    )
+    .await
+    .unwrap();
+    assert!(apply(turns, &w, &labels, &c));
+    let row = turns[0].layer.as_ref().unwrap();
+    assert_eq!(row.dialogue[1].speaker, "Jan");
+    assert!(row.speaker_locked);
 }
 
 #[test]
@@ -202,7 +233,7 @@ fn interleaved_microphone_does_not_break_decode_or_join_the_sides() {
         &mut a.sheet.turns,
         &words(),
         &[(0, 1), (5000, 1), (10000, 1), (15000, 1)],
-        0
+        &c
     ));
     assert!(a.sheet.turns[1] == mic);
     assert_eq!(a.sheet.turns[0].text(), "Nowa");

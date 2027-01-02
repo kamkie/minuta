@@ -176,7 +176,7 @@ impl Captions {
         }
     }
 
-    pub(super) fn part_name(&self, turn: u64, index: usize, part: &SpeakerPart) -> Option<&String> {
+    pub(crate) fn part_name(&self, turn: u64, index: usize, part: &SpeakerPart) -> Option<&String> {
         let id = speakers::number(&part.speaker)?;
         let evidence = self
             .identities
